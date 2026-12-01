@@ -849,8 +849,63 @@ class _Track:
                 return n, geo
         if b is None and not ents:
             return 0, False
+        if b is not None and b.ents and ents:
+            done = self._splice(key, b, ents)
+            if done is not None:
+                return done, True
         self._new(key, b, ents)
         return len(ents), True
+
+    def _splice(self, key, b, ents):
+        """Another layout, but the entries at the start and at the end are the same objects as before (the eraser cut
+        a few painting strokes of an object, a stroke came or went): only the entries in between are processed - the
+        regions arrays before them stay, those after them move along (indices shifted). On the graphics card only from
+        the first other entry on. -> number of entries processed, or None (nothing the same: _new)."""
+        old = b.ents
+        n_old, n_new = len(old), len(ents)
+        p, top = 0, min(n_old, n_new)
+        while p < top and old[p] is ents[p]:
+            p += 1
+        q = 0
+        while q < top - p and old[n_old - 1 - q] is ents[n_new - 1 - q]:
+            q += 1
+        if p + q == 0:
+            return None
+        counts = np.diff(b.at)
+        valid = np.concatenate([[0], np.cumsum(counts > 0)])  # entries with >= 2 points before each entry
+        A, B = int(b.at[p]), int(b.at[n_old - q])  # points of the old middle
+        sa, sb = 4 * (A - int(valid[p])), 4 * (B - int(valid[n_old - q]))  # its segment indices
+        ea, eb = 2 * int(valid[p]), 2 * int(valid[n_old - q])  # its ends
+        mid = ents[p:n_new - q]
+        data = stroke_data(mid, self.r._transform_row) if mid else None
+        if data is None:
+            data = (np.zeros((0, common_mod.SHAPE_FLOATS), "f4"), np.zeros((0, common_mod.WIDTH_FLOATS), "f4"),
+                    np.zeros(0), np.zeros(0, "i4"), np.zeros(0, "i4"))
+        m = len(data[0])
+        nb = _Range()
+        nb.ents = ents
+        n = np.array([len(e[0]) if len(e[0]) >= 2 else 0 for e in mid], np.int64)
+        nb.at = np.concatenate([b.at[:p + 1], A + np.cumsum(n), b.at[n_old - q + 1:] - B + A + m])
+        nb.shape = np.concatenate([b.shape[:A], data[0], b.shape[B:]])
+        nb.wid = np.concatenate([b.wid[:A], data[1], b.wid[B:]])
+        nb.arcl = np.concatenate([b.arcl[:A], data[2], b.arcl[B:]])
+        nb.seg = np.concatenate([b.seg[:sa], data[3] + A, b.seg[sb:] - B + A + m]).astype("i4")
+        nb.ends = np.concatenate([b.ends[:ea], data[4] + A, b.ends[eb:] - B + A + m]).astype("i4")
+        if len(nb.shape) <= b.vn and len(nb.seg) <= b.inn and len(nb.ends) <= b.en:  # fits into its region
+            nb.v0, nb.vn, nb.i0, nb.inn, nb.e0, nb.en = b.v0, b.vn, b.i0, b.inn, b.e0, b.en
+            self.ranges[key] = nb
+            seg, ends = self._indices(nb)
+            if len(nb.shape) > A:
+                self.bufs.pts.write(nb.shape[A:], offset=(nb.v0 + A) * common_mod.SHAPE_FLOATS * 4)
+                self.bufs.wid.write(nb.wid[A:], offset=(nb.v0 + A) * common_mod.WIDTH_FLOATS * 4)
+            if nb.inn > sa:
+                self.bufs.seg.write(seg[sa:], offset=(nb.i0 + sa) * 4)
+            if nb.en > ea:
+                self.bufs.end.write(ends[ea:], offset=(nb.e0 + ea) * 4)
+            counters.C["strich_teil_neu"] += len(mid)
+            return len(mid)
+        self._place(key, b, nb)  # (grew beyond its air: a new region)
+        return len(mid)
 
     def gone(self, key):
         b = self.ranges.pop(key, None)
@@ -911,6 +966,11 @@ class _Track:
             self.ranges[key] = nb
             self._write(nb)
             return
+        self._place(key, b, nb)
+
+    def _place(self, key, b, nb):
+        """The processed region nb of the object key (replacing b, or new) at a new place: at the end of the buffers, or
+        everything anew."""
         if b is not None:
             self._kill(b)
         nb.vn, nb.inn, nb.en = _air(len(nb.shape)), _air(len(nb.seg), 4), _air(len(nb.ends))

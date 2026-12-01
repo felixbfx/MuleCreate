@@ -1,11 +1,46 @@
 """Undo history of the scene: a step collects the old references of every object written since the last step;
 undo/redo swap them back. Mixed into model.Scene (HistoryMixin)."""
+import time
+
 import numpy as np
 
 from . import model
 
 
+MERGE = 0.3  # seconds: picks closer together than this belong to one action (arrow keys, quick outliner clicks, a frame)
+clock = time.monotonic
+
+
+class Pick:
+    """A selection change in the history list (between the scene steps, so the order is right): before/after are
+    opaque, immutable states handed in by the viewer – the core does not know what a selection is and is not written
+    (no rev, nothing dirty). Undo/redo hand the state back (Scene.restored)."""
+    __slots__ = ("before", "after", "time")
+
+    def __init__(self, before, after):
+        self.before, self.after, self.time = before, after, clock()
+
+
 class HistoryMixin:
+    restored = None  # after undo/redo: the selection state of a Pick that was played back, else None
+
+    def pick(self, before, after):
+        """Record a selection change as its own light entry. Picks that follow each other within MERGE seconds with no
+        scene step between them are one action and one entry (arrow keys, quick outliner clicks, a frame that selects
+        several times); separate clicks stay separate entries, as in Blender. No entry in the middle of a gesture
+        (open step) and none for an unchanged selection. Redo stays: a selection is no scene change (only step()
+        discards what was undone, as in Blender)."""
+        if self._open or before == after:
+            return
+        if self._undo and isinstance(self._undo[-1], Pick) and self._undo[-1].after == before                 and clock() - self._undo[-1].time <= MERGE:
+            first = self._undo[-1].before
+            if first == after:  # back at the start: nothing left to undo
+                self._undo.pop()
+            else:
+                self._undo[-1] = Pick(first, after)  # (new time: the window slides with the action)
+            return
+        self._undo.append(Pick(before, after))
+
     def _remember(self, oid, parts):
         if not self._open:
             self._order = tuple(self.objects)  # order before the step: once per step (audit A7)
@@ -101,10 +136,21 @@ class HistoryMixin:
             self.objects = {oid: self.objects[oid] for oid in order}
         return against
 
-    def undo(self):
+    def undo(self, picks=True):
+        """Play back the last entry. picks=False: selection entries on top are dropped first (a caller that takes back
+        its own scene step, not what the user selected since)."""
         self.step()
+        self.restored = None
+        if not picks:
+            while self._undo and isinstance(self._undo[-1], Pick):
+                self._undo.pop()
         if self._undo:
-            self._redo.append(self._swap(self._undo.pop()))
+            entry = self._undo.pop()
+            if isinstance(entry, Pick):
+                self._redo.append(entry)
+                self.restored = entry.before
+                return True
+            self._redo.append(self._swap(entry))
             if model.CHECK:
                 self.check(strict=True)
             return True
@@ -112,8 +158,14 @@ class HistoryMixin:
 
     def redo(self):
         self.step()  # (an open step that changed something discards redo)
+        self.restored = None
         if self._redo:
-            self._undo.append(self._swap(self._redo.pop()))
+            entry = self._redo.pop()
+            if isinstance(entry, Pick):
+                self._undo.append(entry)
+                self.restored = entry.after
+                return True
+            self._undo.append(self._swap(entry))
             if model.CHECK:
                 self.check(strict=True)
             return True

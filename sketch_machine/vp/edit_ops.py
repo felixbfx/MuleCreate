@@ -19,6 +19,8 @@ class EditOpsMixin:
         t = time.monotonic()
         self.ws.selection_pivot = None  # geometry jumps back: pivot anew from the bounding box
         if fn():
+            if self.scene.core.restored is not None:  # a selection entry: the selection comes back (_changed drops what is gone)
+                self._pick_apply(self.scene.core.restored)
             self._changed()
             self.repaint()  # image now, not only after the queued presses
         self.ws._undo_busy = (time.monotonic(), time.monotonic() - t)

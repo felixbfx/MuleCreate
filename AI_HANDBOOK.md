@@ -4414,6 +4414,7 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - Recipe-Ordner wählen (mit recipe.toml) → Choose the recipe folder (with recipe.toml)
 - Recipe-Ordner öffnen → Open recipe folder
 - Referenzobjekt → Reference Object
+- Reichweite des Doppelklicks → Double-click reach
 - Review absenden → Send Review
 - Review beenden → Stop Review
 - Review starten → Start Review

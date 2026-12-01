@@ -344,7 +344,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         core = self.scene.core
         if core.rev != rev or core._open:
             return  # moved (or something else happened since): the copy stays
-        core.undo()
+        core.undo(picks=False)
         self.edge_selection = [r for r in self.edge_selection if r not in refs]
         self._changed()
         self.notify(tr("Copy not moved – it lay exactly on the original and was removed again"))
@@ -1092,6 +1092,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._band_select(QRectF(self._press_pos, pos).normalized(), self._press_how)
             self._band_end = None
         elif self._mode == "selpending" and clicked:
+            self._before_click = self._operation_state()  # (a double-click that follows decides from before it)
             self._component_click(pos, self._press_how)
         elif self._mode == "gizmo" and clicked:
             axis = self._gizmo_hit(pos)
@@ -1133,8 +1134,9 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             return
         if self.select_mode and e.button() == Qt.LeftButton and not (e.modifiers() & Qt.AltModifier):
             how = self._how(e.modifiers())
-            # point/edge mode: double-click on another object jumps there, on the edited one selects the loop
-            if self.ws.component == "face" or not self.jump_to_object(e.position(), how):
+            self._take_back_click()  # (its first click has already acted)
+            # every mode: double-click on another object (backdrop too) jumps there, on the edited one selects the loop
+            if not self.jump_to_object(e.position(), how):
                 self.select_loop(e.position(), how)
                 if self.ws.component != "face":  # point/edge mode: the same as points or edges
                     self._convert_selection(self.ws.component)

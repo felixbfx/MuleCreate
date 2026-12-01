@@ -52,14 +52,66 @@ def test_undo_of_an_operation_brings_the_line_back(h: H):
     assert all(read.line(h.sc.core, r[2]) is not None for r in h.v.edge_selection), "no stale selection"
 
 
-def test_selection_clicks_do_not_push_out_work(h: H):
-    """Selecting is no undo step: 60 clicks leave the history as it was (decision 4c) – nothing pushes out work."""
+def test_selection_in_undo(h: H):
+    """A selection change is its own light entry in the undo history: Ctrl+Z / Ctrl+Shift+Z bring the selection back;
+    the scene is not written."""
     lines = _three_lines(h)
     h.edit_mode("edge")
-    undo = len(h.sc.core._undo)
+    h.click(h.scr(lines[0].points[5]))
+    a = _edge_ids(h)
+    core = h.sc.core
+    rev = core.rev
+    from sketch_machine.core import history
+    old, history.MERGE = history.MERGE, 0.0  # two separate clicks (the test clicks faster than a hand)
+    try:
+        h.click(h.scr(lines[1].points[5]), Qt.ShiftModifier)
+    finally:
+        history.MERGE = old
+    b = _edge_ids(h)
+    assert b != a
+    h.key(Qt.Key_Z, Qt.ControlModifier)
+    assert _edge_ids(h) == a, "undo goes back to the first click, no scene step needed"
+    h.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+    assert _edge_ids(h) == b, "redo restores the selection"
+    assert core.rev == rev, "the scene was not written"
+
+
+def test_selection_undo_merges_and_keeps_redo(h: H):
+    from sketch_machine.core.history import Pick
+    lines = _three_lines(h)
+    h.edit_mode("edge")
+    h.click(h.scr(lines[0].points[5]))
+    core = h.sc.core
+    steps = len(core._undo)
     for k in range(60):
         h.click(h.scr(lines[k % 3].points[5]))
-    assert len(h.sc.core._undo) == undo, len(h.sc.core._undo) - undo
+    assert len(core._undo) <= steps + 1 and isinstance(core._undo[-1], Pick), "clicking through is one entry"
+    h.key(Qt.Key_Delete)  # scene step
+    h.key(Qt.Key_Z, Qt.ControlModifier)
+    assert len(h.curves()) == 3 and core._redo
+    h.click(h.scr(lines[0].points[5]))
+    assert core._redo, "a new selection does not discard redo"
+    h.key(Qt.Key_Z, Qt.ControlModifier)  # the selection
+    h.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)  # selection again
+    h.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)  # the delete
+    assert len(h.curves()) == 2
+
+
+def test_selection_undo_drops_deleted_objects(h: H):
+    lines = _three_lines(h)
+    h.edit_mode("edge")
+    h.click(h.scr(lines[1].points[5]))
+    h.key(Qt.Key_Delete)  # scene step: the selection is empty
+    h.click(h.scr(lines[0].points[5]))  # pick entry
+    h.key(Qt.Key_Z, Qt.ControlModifier)  # back to the empty selection
+    h.key(Qt.Key_Z, Qt.ControlModifier)  # delete undone
+    h.key(Qt.Key_Z, Qt.ControlModifier)  # the first pick: selection empty before it
+    h.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+    assert all(read.line(h.sc.core, r[2]) is not None for r in h.v.edge_selection)
+    # a selection pointing at lines that no longer exist is cut down to the existing ones
+    h.v._pick_apply((tuple(h.v.selection), (("line", 1, 99999),), (), ()))
+    h.v._changed()
+    assert not h.v.edge_selection
 
 
 def test_double_click_on_surface_fast(h: H):

@@ -5,13 +5,26 @@ references ("line", object id, line id), self.point_selection ("pt", object id, 
 self.seg_selection ("seg", object id, line id, a, b)."""
 from .common import *  # noqa: F401,F403
 from .. import fill, instances
-from .. import keymap
+from .. import keymap, prefs
 from ..i18n import tr
 from ..core import selection, gizmo_target, read, model
 from ..core import fill_surface as ff
 from ..core.tool import node as node_from
 
 SELECTABLE = ("lines", "null", "plane", "mesh")  # kinds of core objects a selection can hold (besides surfaces)
+
+
+def _records_pick(fn):
+    """A change of the selection is its own entry in the undo history (core.pick) – one rule for every way of
+    selecting. The core scene is not written."""
+    def wrapped(self, *a, **k):
+        before = self._pick_state()
+        try:
+            return fn(self, *a, **k)
+        finally:
+            self.scene.core.pick(before, self._pick_state())
+    wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+    return wrapped
 
 
 class SelectionMixin:
@@ -300,6 +313,14 @@ class SelectionMixin:
         k = int(np.argmin(d))
         return pts[k].copy() if d[k] < PIVOT_SNAP_PX else None
 
+    def _pick_state(self):
+        return (tuple(self.selection), tuple(self.edge_selection), tuple(self.point_selection),
+                tuple(self.seg_selection))
+
+    def _pick_apply(self, state):
+        self.selection, self.edge_selection, self.point_selection, self.seg_selection = (list(x) for x in state)
+
+    @_records_pick
     def set_selection(self, ids, activate=True):
         """Select these ids (outliner) - what does not exist or is not allowed in this mode drops out."""
         core = self.scene.core
@@ -333,6 +354,7 @@ class SelectionMixin:
             return "remove"
         return "add" if mods & Qt.ShiftModifier else "replace"
 
+    @_records_pick
     def _apply_selection(self, ids=(), refs=(), how="replace", activate=True, pts=(), segs=()):
         """Select objects (ids), lines (refs), points (pts) and sub-edges (segs) ("replace"),
         add ("add") or deselect ("remove"). References to the same point (one row of the point table) count as one."""
@@ -416,12 +438,12 @@ class SelectionMixin:
         self.toggles_changed.emit()
         self._changed()
 
-    def _edge_under(self, pos, tolerance=PICK_PX, visible=False):
+    def _edge_under(self, pos, tolerance=PICK_PX, visible=False, only=None):
         """(ref, piece, 3D point) of the nearest line within tolerance pixels, otherwise None - piece: which
                 piece of the line is hit. The search is in the core (core/selection.py).
                 visible: lines behind a surface do not count (except X-ray) - otherwise on double-click
                 a see-through line far behind wins just because it is 1 px closer to the cursor (harbor test 09 Nov)."""
-        tr = self._line_hit(pos, tolerance, visible)
+        tr = self._line_hit(pos, tolerance, visible, only=only)
         return None if tr is None else (("line", tr.object, tr.part), tr.position, tr.point)
 
     def _select_click(self, id, how):
@@ -575,10 +597,12 @@ class SelectionMixin:
         return visible
 
     def _edges_in_rect(self, rect):
-        """[(ref, pieces in the box)] of all lines that touch the rectangle - only visible ones (except X-ray)."""
+        """[(ref, pieces in the box)] of the lines of the edited objects that touch the rectangle - only visible ones
+        (except X-ray). The backdrop never (as in point mode): it is reached by double-click only."""
         frame = (rect.left(), rect.top(), rect.right(), rect.bottom())
         # (the depth image is read only when there are any lines in the box at all)
         found = selection.lines_in_frame(self._vis(), self._cam_projection(), frame, through=self.xray,
+                                         only=self._active_strokes() or None,
                                          visible=lambda xy, pts: self._rect_visible(rect)(xy, pts))
         return [(("line", oid, lid), st) for oid, lid, st in found]
 
@@ -627,27 +651,122 @@ class SelectionMixin:
         self._apply_selection(ids, lines, how, activate=False, segs=segs)
 
     # --- Double-click: jump to another object, loops ---
-    def jump_to_object(self, pos, how):
-        """Double-click on another object (point/edge mode and drawing): it becomes the edited one - selected in the
-        outliner and viewport, active, its points appear (_jump_target). False if there is nothing to jump to (then
-        the double-click is meant for the loop)."""
+    def jump_to_object(self, pos, how, components=True):
+        """Double-click on another object (every mode: point, edge, surface, drawing): it becomes the edited one -
+        active, its points appear (_jump_target). Point/edge mode (components): the point or edge that was hit is
+        selected (Del removes it at once - the object itself is not selected, Del would take all of it); otherwise
+        the object is selected in the outliner and viewport. One selection entry in the undo history. False if there is
+        nothing to jump to (then the double-click is meant for the loop)."""
         target = self._jump_target(pos)
         if target is None:
             return False
-        ids, surface, text = target
-        self._apply_selection(ids, (), how)
+        ids, surface, text, hit = target
+        comp = self._jump_component(pos, hit) if components and self.select_mode else None
+        if comp is not None:
+            pts, refs, segs = comp
+            self._apply_selection((), refs, how, pts=pts, segs=segs)
+        else:
+            self._apply_selection(ids, (), how)
         if surface is not None:
             self._activate(surface)  # drawing surface as with a click in draw mode, line object stays active
         self.notify(text)
         return True
 
+    def _jump_hit(self, pos):
+        """What a double-click at pos lands on: the nearest point, line or paint stroke in the image within the reach
+        (Preferences → Input, jump_reach_px) over ALL visible objects - the backdrop too, so a lone point or a short
+        stroke far away is hit. -> (kind "point" | "line" | "paint", object id, part id, position) or None.
+        Not what lies clearly behind a surface (except X-ray). If a surface or mesh lies under the cursor, a hit beside
+        the cursor counts only if it lies in front of it - its own border and the lines drawn on it count only exactly
+        under the cursor (LINE_EXACT_PX), otherwise the double-click is meant for the surface."""
+        si, proj, x, y = self._vis(), self._cam_projection(), pos.x(), pos.y()
+        reach = float(prefs.get("jump_reach_px"))
+        through = self.xray
+        front = None if through else self._mesh_under(pos)[2]
+        margin = 0.0 if front is None else max(0.01 * abs(front), 4.0 * proj.world_per_pixel(abs(front)))
+        found = []  # (pixels, depth along the view ray - as the surface's -, kind, object id, part id, position)
+        u, r = proj.ray(x, y)
+
+        def take(kind, oid, part, position, point, px):
+            depth = float((point - u) @ r)
+            if not through and selection.occluded(si, proj, point):
+                return
+            if front is not None and px > LINE_EXACT_PX and depth >= front - margin:
+                return  # beside the cursor and not in front of the surface under it
+            found.append((px, depth, kind, oid, part, position))
+
+        for cand in selection.lines_near(si, proj, x, y, reach):
+            t = selection.hit_from(proj, cand, x, y)
+            take("line", t.object, t.part, t.position, t.point, t.px)
+        t = selection.point_under(si, proj, x, y, reach, through=True)
+        if t is not None:
+            take("point", t.object, t.part, t.position, t.point, t.px)
+        for px, oid, sid, point in self._paint_near(pos, reach):
+            take("paint", oid, sid, 0, point, px)
+        if not found:
+            return None
+        px, depth, kind, oid, part, position = min(found, key=lambda f: (f[0], f[1]))
+        return kind, oid, part, position
+
+    def _paint_near(self, pos, reach):
+        """[(pixels, object id, stroke id, world point)] of the shown paint strokes within reach of pos - per stroke
+        the nearest place (a stroke of one point is a point)."""
+        p = np.array([pos.x(), pos.y()], float)
+        out = []
+        for o, s in self._shown_lines(include_paint=True):
+            if not read.is_paint(s):
+                continue
+            pts = read.points(o, s)
+            if pts is None or not len(pts):
+                continue
+            xy, ok = self.project(pts)
+            if len(pts) == 1:
+                d, k, w = float(np.linalg.norm(xy[0] - p)) if ok[0] else np.inf, 0, pts[0]
+            else:
+                a, ab = xy[:-1], xy[1:] - xy[:-1]
+                with np.errstate(invalid="ignore"):
+                    t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-9), 0, 1)
+                    dd = np.linalg.norm(a + ab * t[:, None] - p, axis=1)
+                dd[~(ok[:-1] & ok[1:]) | np.isnan(dd)] = np.inf
+                k = int(np.argmin(dd))
+                d, w = float(dd[k]), pts[k] + (pts[k + 1] - pts[k]) * t[k]
+            if d < reach:
+                out.append((d, o.id, s.id, w))
+        return out
+
+    def _jump_component(self, pos, hit):
+        """Point/edge mode: what of the object hit by a double-click (_jump_hit) is selected - (points, edges,
+        sub-edges) or None (surface mode, paint stroke, nothing near). Point mode: its nearest point; edge mode: its
+        nearest edge (a line of a single point: that line)."""
+        comp = self.ws.component
+        if hit is None or hit[0] == "paint" or comp not in ("point", "edge"):
+            return None
+        kind, oid, part, position = hit
+        si, proj, x, y = self._vis(), self._cam_projection(), pos.x(), pos.y()
+        reach = float(prefs.get("jump_reach_px"))
+        if comp == "point":
+            if kind != "point":
+                t = selection.point_under(si, proj, x, y, reach, only={oid}, through=True)
+                if t is None:
+                    return None
+                part, position = t.part, t.position
+            return [("pt", oid, part, position)], [], []
+        if kind == "point":
+            t = selection.line_under(si, proj, x, y, reach, only={oid}, through=True)
+            if t is None:
+                return [], [("line", oid, part)], []
+            part, position = t.part, t.position
+        ref = self._edge_component(("line", oid, part), position)
+        return ([], [], [ref]) if ref[0] == "seg" else ([], [ref], [])
+
     def _jump_target(self, pos):
         """Where a double-click at pos jumps: (ids to select - the last one becomes active, drawing surface or
-        None, message) - None if nothing lies there or it is already being edited. Line: its line object; surface: the
-        surface together with its line object (a surface belongs to the object of its lines); mesh: the mesh;
-        instance: its source (whoever edits an instance edits all)."""
+        None, message, hit of _jump_hit or None) - None if nothing lies there or it is already being edited. Point,
+        line or paint stroke (_jump_hit, generous reach): its line object; surface: the surface together with its line
+        object (a surface belongs to the object of its lines); mesh: the mesh; instance: its source (whoever edits an
+        instance edits all)."""
         core = self.scene.core
-        hit = self._edge_under(pos, tolerance=LINE_EXACT_PX, visible=True)
+        hit = self._jump_hit(pos)
         surface = self._mesh_under(pos)[0] if hit is None else None
         if hit is None and surface is None:
             inst = core.objects.get(self._instance_surface_under(pos) or self._instance_line_under(pos))
@@ -657,9 +776,9 @@ class SelectionMixin:
             return [src.id], None, keymap.fmt(tr('Instance: you are editing the source „{0}“ – each of its {1} '
             'instance(s) changes with it. To make one independent: select the '
             'instance, {key:object.convert}.')).format(
-                src.name, len(instances.of_source(core, src)))
+                src.name, len(instances.of_source(core, src))), None
         if hit is not None:
-            strokes = [hit[0][1]]
+            strokes = [hit[1]]
         else:
             o, fl = read.find(core, surface)
             strokes = [o.id] if fl is not None else []
@@ -670,7 +789,7 @@ class SelectionMixin:
             return None
         ids = ([surface] if surface is not None else []) + strokes
         names = ", ".join(read.name(core, i) for i in ids)
-        return ids, surface if strokes else None, tr("Now editing: {0} – double-click something else to jump on").format(names)
+        return ids, surface if strokes else None, tr("Now editing: {0} – double-click something else to jump on").format(names), hit
 
     def _draw_click(self, pos, how):
         """A click while drawing (pen, brush, painting) chooses what is drawn on: the plane, surface or mesh under it
@@ -698,24 +817,37 @@ class SelectionMixin:
         the edited one (jump_to_object), the surface the drawing surface. Qt delivers a double-click only after its
         first click was released - that click has already acted (_draw_click); its effect is taken back first, so the
         double-click leaves nothing of it behind. Nothing to jump to (it is already being edited): one click. Never a
-        stroke, never an undo step (the session's handling is not in the core)."""
-        self._restore_operation_state(self._before_click)
-        self._before_click = None
+        stroke, never a scene step (the session's handling is not in the core); the selection change of both clicks
+        together is one selection entry in the undo history."""
+        self._take_back_click()
         if not self.jump_to_object(pos, how):
             self._draw_click(pos, how)
             self._before_click = None
 
+    def _take_back_click(self):
+        """A double-click follows a click that has already acted (_before_click: drawing or edit mode): take its effect
+        back, so the double-click decides from the state before it - in edit mode the click may already have selected
+        a line of the backdrop and made its object the edited one, then the double-click would see nothing to jump to.
+        The selection's undo entry of the click merges with this one (back at the start: none left)."""
+        if self._before_click is None:
+            return
+        before = self._pick_state()
+        self._restore_operation_state(self._before_click)
+        self.scene.core.pick(before, self._pick_state())
+        self._before_click = None
+
     def _operation_state(self):
-        """What a click while drawing can change: the session's handling (drawing surface, plane, active object, last
-        plane, multi set) and the selection."""
+        """What a click while drawing or editing can change: the session's handling (drawing surface, plane, active
+        object, last plane, multi set, remembered set of edited objects) and the selection."""
         sc = self.scene
         return (sc.active_plane, sc.active_surface, sc.active_object, sc.last_plane, list(sc.multi_ids),
-                list(self.selection), list(self.edge_selection), list(self.point_selection), list(self.seg_selection))
+                list(self.selection), list(self.edge_selection), list(self.point_selection), list(self.seg_selection),
+                getattr(self.ws, "edit_set", frozenset()))
 
     def _restore_operation_state(self, state):
         sc = self.scene
         (sc.active_plane, sc.active_surface, sc.active_object, sc.last_plane, sc.multi_ids, self.selection,
-         self.edge_selection, self.point_selection, self.seg_selection) = state
+         self.edge_selection, self.point_selection, self.seg_selection, self.ws.edit_set) = state
 
     def select_loop(self, pos, how):
         """Double-click: smallest loop through the edge under the cursor, again: next loop.

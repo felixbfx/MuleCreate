@@ -114,11 +114,15 @@ class ComponentEditMixin:
         return None if tr is None else ("pt", tr.object, tr.part, tr.position)
 
     def _edge_component_under(self, pos):
-        """Edge under the cursor: the whole line or - if it has corners - the piece between two points."""
-        hit = self._edge_under(pos, visible=True)
+        """Edge under the cursor: the whole line or - if it has corners - the piece between two points. Only lines of the
+        edited objects (as in point mode) - the backdrop is reached by double-click or Shift-click (_take_along)."""
+        hit = self._edge_under(pos, visible=True, only=self._active_strokes() or None)
         if hit is None:
             return None
-        ref, piece = hit[0], hit[1]
+        return self._edge_component(hit[0], hit[1])
+
+    def _edge_component(self, ref, piece):
+        """The edge of the line ref at its piece: the whole line or - if it has corners - the piece between two points."""
         ks = node_from(self.scene.core.objects[ref[1]].geo.line(ref[2]))
         if len(ks) <= 2:
             return ref
@@ -185,7 +189,7 @@ class ComponentEditMixin:
         keep = [i for i in sorted(editing) if i not in self.selection]
         if keep:
             self.selection = list(self.selection) + keep
-        return bool(self.jump_to_object(pos, "add"))
+        return bool(self.jump_to_object(pos, "add", components=False))
 
     def _insert_point(self, pos):
         """Ctrl + click in point mode: insert a point on the line under the cursor (and select it)."""

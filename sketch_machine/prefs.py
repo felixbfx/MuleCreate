@@ -78,6 +78,9 @@ PREFS = [
        choices=(("cursor", "Point under the cursor"), ("selection", "Selection"), ("center", "Image centre"))),
     _P("emulate_3button", False, "bool", INPUT, "3-button emulation (pen without middle button)",
        "While navigating: Shift + left button pans, Ctrl + left button zooms"),
+    _P("jump_reach_px", 12.0, "float", INPUT, "Double-click reach",
+       "A double-click finds the nearest point, line or paint stroke this close (in pixels) – also on objects that are "
+       "not being edited – and switches to its object", lo=4.0, hi=40.0, decimals=0, suffix=" px"),
     _P("pressure_pen", 0.0, "float", INPUT, "Pressure sensitivity pen",
        "Stroke width by pen pressure – 0 = always the same. Also the slider on the left", lo=0.0, hi=1.0, factor=100, suffix=" %"),
     _P("pressure_brush", 0.0, "float", INPUT, "Pressure sensitivity brush", lo=0.0, hi=1.0, factor=100, suffix=" %"),

@@ -2625,6 +2625,10 @@ DE = {
         '3-Tasten-Emulation (Stift ohne Mitteltaste)',
     'While navigating: Shift + left button pans, Ctrl + left button zooms':
         'Beim Navigieren: Shift + linke Taste schiebt, Strg + linke Taste zoomt',
+    'Double-click reach':
+        'Reichweite des Doppelklicks',
+    'A double-click finds the nearest point, line or paint stroke this close (in pixels) – also on objects that are not being edited – and switches to its object':
+        'Ein Doppelklick findet den nächsten Punkt, die nächste Linie oder den nächsten Malstrich so nah (in Pixeln) – auch an Objekten, die gerade nicht bearbeitet werden – und wechselt in dessen Objekt',
     'On: fixed width in space. Off: width in pixels while drawing. Also right-click in the viewport':
         'An: feste Breite im Raum. Aus: Breite in Pixeln beim Zeichnen. Auch Rechtsklick im Viewport',
     'Pen width at start (pixels)':

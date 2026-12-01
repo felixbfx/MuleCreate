@@ -57,6 +57,10 @@ from sketch_machine.vp import drawing as _drawing  # noqa: E402
 
 # ... and on putting down a paint stroke the surfaces its points were hit on while dragging against the rays of then
 _drawing.DrawingMixin.VERIFY_UNDER = not os.environ.get("SM_FAST")
+from sketch_machine.vp import eraser as _eraser  # noqa: E402
+
+# ... and what the eraser keeps per drag (the parts it looks at, their spheres) against what it would gather now
+_eraser.EraserMixin.VERIFY_POOL = not os.environ.get("SM_FAST")
 from sketch_machine.core import model as _model  # noqa: E402
 
 # ... and after every undo step (and Undo/Redo) the whole core scene: every reference, every id (Scene.check, strict)

@@ -290,7 +290,8 @@ class DisplayListMixin:
         st = self.__dict__.get("_stroke_memo")
         if st is None or st.core is not core:
             st = self._stroke_memo = types.SimpleNamespace(
-                core=core, rev=None, shared=None, vis={}, copies=None, memo={}, je={}, rank={}, scale=1, entry_list=None, log={}, nr=0)
+                core=core, rev=None, shared=None, vis={}, copies=None, memo={}, je={}, rank={}, scale=1, entry_list=None, log={}, nr=0,
+                ghost={}, by_order={}, top=-1, max_order=None, depth={})
         # view state per object (only objects that have one): what the entries of an object depend on besides its parts
         special = set(v.selected) | set(v.faint) | set(v.glow_objs) | set(v.tint_of) | set(v.seg_of)
         vis = {i: (i in v.selected, i in v.faint, v.glow_objs.get(i), v.tint_of.get(i), v.seg_of.get(i))
@@ -308,6 +309,7 @@ class DisplayListMixin:
                 check.update(st.copies or ())
         st.rev, st.shared, st.vis, st.copies = core.rev, shared, vis, copies
         other, rank_new = set(), False
+        added, removed, twice = set(), set(), False  # painting: (order, id) that came and went
         for oid in check:
             o = core.objects.get(oid)
             if o is None or o.kind != "lines":
@@ -315,6 +317,8 @@ class DisplayListMixin:
                 if old is not None:
                     other.add(oid)
                     rank_new = rank_new or bool(old[4])
+                    removed.update(old[4])
+                    twice = twice or not isinstance(old[4], frozenset)
                 continue
             base = self._stroke_basis(o, v)
             here_ids, kop = self._copies_in_object(o, copies)
@@ -328,11 +332,40 @@ class DisplayListMixin:
                     st.memo[oid] = (key, parts, *swapped, memo[4])
                     other.add(oid)
                     continue
+                old = memo[1]
+                if old[0] is o.geo and old[1] is o.surfaces and old[3] is o.settings:
+                    # only the painting is another (painting, the eraser): the line entries stay, of the painting only
+                    # the new strokes are assembled (_object_shape)
+                    counters.C["strich_objekte_malerei"] += 1
+                    painted = self._object_shape(o, lambda o=o: read.associated(o), hidden_ids)[1]
+                    keys = frozenset((p[0], p[1]) for p in painted)
+                    if self.VERIFY_LISTS:
+                        fresh = self._owner_entries(o, base, v, hidden_ids, copies, keysets, here_ids)
+                        assert _same_entries(fresh, (list(memo[2]), painted)), \
+                            f"entries of \"{o.name}\" after a change of its painting are stale"
+                    was = frozenset(memo[4])
+                    if keys != was:
+                        rank_new = True
+                        twice = twice or not isinstance(memo[4], frozenset)
+                        added.update(keys - was)
+                        removed.update(was - keys)
+                    st.memo[oid] = (key, parts, memo[2], painted, keys)
+                    other.add(oid)
+                    continue
             if memo is None or memo[0] != key or not _same(memo[1], parts):
                 counters.C["strich_objekte"] += 1
                 lines, painted = self._owner_entries(o, base, v, hidden_ids, copies, keysets, here_ids)
-                paint_keys = tuple(sorted((p[0], p[1]) for p in painted))  # painting: (order, id)
-                rank_new = rank_new or (paint_keys != (memo[4] if memo is not None else ()))
+                # painting: (order, id) - a set; under generators the copies name the same ones: then sorted, with them
+                listed = [(p[0], p[1]) for p in painted]
+                paint_keys = frozenset(listed)
+                if len(paint_keys) != len(listed):
+                    paint_keys = tuple(sorted(listed))
+                was = memo[4] if memo is not None else frozenset()
+                if paint_keys != was:
+                    rank_new = True
+                    twice = twice or not isinstance(paint_keys, frozenset) or not isinstance(was, frozenset)
+                    added.update(set(paint_keys) - set(was))
+                    removed.update(set(was) - set(paint_keys))
                 st.memo[oid] = (key, parts, tuple(lines), painted, paint_keys)
                 other.add(oid)
         if self.VERIFY_LISTS:  # tests: every object NOT looked at again has the entries it would get now
@@ -346,11 +379,17 @@ class DisplayListMixin:
                     f"remembered stroke entries of \"{o.name}\" are stale"
                 assert _same(memo[1], (o.geo, o.surfaces, o.paint, o.settings)), \
                     f"the kern did not name \"{o.name}\" as changed, but its parts are others"
-        if rank_new:  # painting: depth by order over all objects - another set of strokes: look which depths moved
+        if rank_new and (twice or not self._paint_ranks_follow(st, added, removed)):
+            # painting: depth by order over all objects - another set of strokes: look which depths moved
             all_items = sorted(k for m in st.memo.values() for k in m[4])
             old, old_scale = st.rank, st.scale
             st.rank = {k: i for i, k in enumerate(all_items)}
             st.scale = _paint_scale(len(all_items))
+            st.ghost, st.top = {}, len(all_items) - 1
+            st.max_order = all_items[-1][0] if all_items else None
+            st.by_order = {}
+            for k, r in st.rank.items():
+                st.by_order.setdefault(k[0], {})[r] = 1
             # a new stroke on top (the usual case: painting) moves no other one - only the objects whose strokes now
             # lie at another depth get new entries (before: every object with painting, ~2000 strokes at the harbor)
             other.update(i for i, m in st.memo.items() if m[4] and (
@@ -364,14 +403,61 @@ class DisplayListMixin:
             memo = st.memo.get(oid)
             if memo is None:
                 je.pop(oid, None)
+                st.depth.pop(oid, None)
                 continue
-            paint = tuple((*e[:5], (e[5], (st.rank[(order, sid)] + 1) / n), *e[6:]) for order, sid, e in memo[3])
-            je[oid] = (memo[2], paint)
+            # (an entry whose stroke keeps its depth stays the same entry: the renderer then leaves it where it is)
+            before, now, out = st.depth.get(oid, {}), {}, []
+            for order, sid, e in memo[3]:
+                d = (st.rank[(order, sid)] + 1) / n
+                hit = before.get(id(e))
+                if hit is None or hit[0] is not e or hit[1] != d:
+                    hit = (e, d, (*e[:5], (e[5], d), *e[6:]))
+                now[id(e)] = hit
+                out.append(hit[2])
+            st.depth[oid] = now
+            je[oid] = (memo[2], tuple(out))
         st.je, st.nr = je, st.nr + 1
         st.log[st.nr] = frozenset(other)
         st.log.pop(st.nr - 256, None)
         st.entry_list = Strokes(je, st.nr, st.log)
         return st.entry_list
+
+    @staticmethod
+    def _paint_ranks_follow(st, added, removed):
+        """Depths of the painting after a change of the set of strokes, without ranking all of them anew (the memo of
+        _scene_stroke_list: rank (order, id) -> place, by_order: order -> {place: count}). A stroke that goes keeps its
+        place unused (ghost); a stroke that comes takes: its former place (Undo), the place of the stroke it is a
+        piece of (the eraser cut it: the same order - every piece lies at the depth of the stroke, as it did), or a new
+        place on top (painting). Only the order of the places counts (painting pass: depth test among the painting
+        strokes) - it stays that of (order, id) as long as no other stroke has the same order. -> True, or False if
+        not possible (then everything is ranked anew, as before)."""
+        if st.top < 0 or not st.rank or len(st.ghost) > 2 * len(st.rank) + 4096:  # (many gone: all anew, tidied)
+            return False
+        by_order, cut = st.by_order, {}
+        for k in removed:
+            r = st.rank.pop(k, None)
+            if r is None:
+                return False
+            st.ghost[k] = r
+            at = by_order[k[0]]
+            at[r] -= 1
+            if not at[r]:
+                del at[r]
+            cut.setdefault(k[0], set()).add(r)
+        for k in sorted(added):
+            same = by_order.get(k[0], {})
+            r = st.ghost.pop(k, None)
+            if r is None and len(cut.get(k[0], ())) == 1:
+                r = next(iter(cut[k[0]]))
+            if r is None and (st.max_order is None or k[0] > st.max_order):
+                r = st.top = st.top + 1
+                st.max_order = k[0]
+            if r is None or any(x != r for x in same):  # (another stroke of the same order elsewhere)
+                return False
+            st.rank[k] = r
+            same[r] = same.get(r, 0) + 1
+            by_order[k[0]] = same
+        return _paint_scale(st.top + 1) == st.scale
 
     @staticmethod
     def _widths_swapped(memo, parts):
@@ -404,7 +490,7 @@ class DisplayListMixin:
     def _owner_entries(self, o, base, v, hidden_ids, copies, keysets, here_ids):
         """(line entries, painting entries) of one line object - relative to it; under generators and instances its
                 copies too (here: their operations in its coordinates)."""
-        owners = read.associated(o)
+        owners = lambda: read.associated(o)  # noqa: E731 - (derived per object version: only when the lines are assembled)
         edge_ids = set()
         if self.select_mode:
             # edit mode: outer lines of surfaces (outline, border curves, cross-sections) dark petrol - belong to the surface
@@ -558,30 +644,51 @@ class DisplayListMixin:
             memo[1].pop(o.id)  # tests: what is remembered must equal what is assembled now
             fresh = self._object_shape(o, owners, hidden_ids)
             assert _same_entries([[x[1:] for x in hit[2]], hit[3]], [[x[1:] for x in fresh[0]], fresh[1]]) and                 all(a[0] is b[0] for a, b in zip(hit[2], fresh[0])), f"remembered stroke shape of \"{o.name}\" is stale"
-            return fresh
-        lines = []
-        for ln in o.geo.lines:
-            if not self._curve_shown(o, ln, hidden_ids):
-                continue
-            on = read.plane(ln)
-            lines.append((ln, read.local(o, ln), ([on] if on is not None else []) + owners.get(ln.id, [])))
-        painted = []
+            memo[1][o.id] = hit  # (checking changes nothing: the remembered entries stay those in use)
+            return hit[2], hit[3]
+        # only the painting is another (painting, the eraser): the lines stay, and of the painting strokes those that
+        # are the same objects keep their entries - only new strokes (the pieces of a cut one) are assembled
+        paint_only = hit is not None and hit[0] == key and hit[1][0] is o.geo and hit[1][1] is o.surfaces             and hit[1][3] is o.settings
+        if paint_only:
+            lines = hit[2]
+        else:
+            if callable(owners):  # (the lines' surfaces: read.associated - asked only when the lines are assembled)
+                owners = owners()
+            lines = []
+            for ln in o.geo.lines:
+                if not self._curve_shown(o, ln, hidden_ids):
+                    continue
+                on = read.plane(ln)
+                lines.append((ln, read.local(o, ln), ([on] if on is not None else []) + owners.get(ln.id, [])))
+        before = hit[4] if paint_only else {}
+        per, painted = {}, []
+        surface_ids = None
         for s in o.paint:
-            if read.image(s) is not None:  # flipbook drawings: own buffer (_flip_draw_data), frame change loads nothing anew
-                continue
-            if not self._curve_shown(o, s, hidden_ids):
-                continue
-            brush = read.color(s) if read.style(s) == "brush" else None
-            color = (*theme.display_rgb(brush), 1.0) if brush is not None else _rgba(STROKE_COLOR)
-            on = read.plane(s)
-            painted.append((read.order(s), s.id,
-                            (read.local(o, s), s.width, color, 2.0 if read.style(s) == "brush" else 1.0,
-                             ([on] if on is not None else []) + owners.get(s.id, []),
-                             self._paint_normals_local(o, s), o.id)))
+            got = before.get(id(s))
+            if got is None or got[0] is not s:
+                got = (s, None)
+                # (flipbook drawings: own buffer (_flip_draw_data), frame change loads nothing anew)
+                if read.image(s) is None and self._curve_shown(o, s, hidden_ids):
+                    brush = read.color(s) if read.style(s) == "brush" else None
+                    color = (*theme.display_rgb(brush), 1.0) if brush is not None else _rgba(STROKE_COLOR)
+                    on = read.plane(s)
+                    if surface_ids is None:
+                        surface_ids = model.derived(o, "anzeige.flaechen", (o.surfaces,),
+                                                    lambda: frozenset(fl.id for fl in o.surfaces))
+                    # (the surfaces it belongs to, as read.associated says it for a painting stroke: the one it is bound to)
+                    mine = [s.on_surface[0]] if s.on_surface is not None and s.on_surface[0] in surface_ids else []
+                    got = (s, (read.order(s), s.id,
+                               (read.local(o, s), s.width, color, 2.0 if read.style(s) == "brush" else 1.0,
+                                ([on] if on is not None else []) + mine, self._paint_normals_local(o, s), o.id)))
+                    if self.VERIFY_LISTS:
+                        assert mine == read.associated(o).get(s.id, []), "surfaces of a painting stroke"
+            per[id(s)] = got
+            if got[1] is not None:
+                painted.append(got[1])
         if len(memo[1]) > 2 * len(self.scene.core.objects) + 16:  # (objects that are gone)
             for oid in [i for i in memo[1] if i not in self.scene.core.objects]:
                 del memo[1][oid]
-        memo[1][o.id] = (key, parts, lines, painted)
+        memo[1][o.id] = (key, parts, lines, painted, per)
         return lines, painted
 
     def _normal_parts(self, o, s):

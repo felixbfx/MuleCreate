@@ -385,8 +385,10 @@ def test_double_click_on_draw_switches_into_the_object_the_backdrop(h: H):
     a, b, lines, face = _a_with_surface_b_active(h)
     core = h.sc.core
 
-    def snapshot():
-        return len(core._undo), sum(len(o.geo.lines) + len(o.paint) for o in core.objects.values() if o.kind == "lines")
+    def snapshot():  # scene steps (a selection entry - history.Pick - is allowed) and lines
+        from sketch_machine.core import history
+        return (sum(1 for e in core._undo if not isinstance(e, history.Pick)),
+                sum(len(o.geo.lines) + len(o.paint) for o in core.objects.values() if o.kind == "lines"))
     o = _o(h, a)
     on_line = o.world()[o.geo.line(lines[0]).idx][4]
     for painting in (False, True):

@@ -27,7 +27,146 @@ def _normal_tree(mesh):
     return tree, normals
 
 
+class _Block:
+    """What the eraser looks at in one line object during a drag (EraserMixin._erase_pool): its shown lines and
+    painting strokes in the order of _shown_lines, per part its box relative to the object (remembered by the identity
+    of the part, as long as net, surfaces and settings of the object are the same) and the bounding spheres in the
+    world."""
+    __slots__ = ("o", "geo", "surfaces", "settings", "transform", "visible", "parent", "rows", "items", "paint",
+                 "center", "radius")
+
+
+class _Pool:
+    """The parts the eraser looks at, in the order of _shown_lines: blocks per line object, strung together."""
+    __slots__ = ("key", "rev", "hidden", "blocks", "order", "items", "paint", "owners", "counts", "edit", "center",
+                 "radius")
+
+
+def _local_box(o, t):
+    """(lowest, highest point relative to the object, widest width) of a line or painting stroke - derived at it."""
+    lp = read.local(o, t)
+    return model.derived(t, "radierer.rahmen", (lp, t.width),
+                         lambda: (lp.min(axis=0), lp.max(axis=0), float(np.max(t.width)) if len(t.width) else 0.0))
+
+
 class EraserMixin:
+    VERIFY_POOL = False  # tests: the parts the eraser looks at (kept per drag) are those it would gather now
+
+    def _erase_block(self, o, hidden, old):
+        """The block of the line object o (see _Block); old: its block from before (parts that are the same objects
+        on the same net, surfaces and settings keep their box). None: the object shows nothing to erase."""
+        if o.kind != "lines" or o.id in hidden:
+            return None
+        lv = self.ws.layers_visible
+        timing = bool(self.ws.timing_mode)
+        same = old is not None and old.geo is o.geo and old.surfaces is o.surfaces and old.settings is o.settings
+        b = _Block()
+        b.o, b.geo, b.surfaces, b.settings, b.transform = o, o.geo, o.surfaces, o.settings, o.transform
+        b.visible, b.parent, b.rows = o.visible, o.parent, {}
+        items, boxes, paint = [], [], []
+
+        def take(t, is_paint):
+            hit = old.rows.get(id(t)) if same else None
+            if hit is None or hit[0] is not t:
+                shown = (read.image(t) is not None) == timing and (not is_paint or self._curve_shown(o, t, hidden))
+                hit = (t, _local_box(o, t) if shown else None)
+            b.rows[id(t)] = hit
+            if hit[1] is not None:
+                items.append((o, t))
+                boxes.append(hit[1])
+                paint.append(is_paint)
+
+        for ln in o.geo.lines:
+            d = ln.data
+            if lv["brush" if d.get("style") == "brush" else "lines"] and not d.get("hidden"):
+                take(ln, False)
+        if o.paint and lv["paint"] and not o.settings.get("paint_hidden"):
+            for st in o.paint:
+                take(st, True)
+        n = len(items)
+        b.items, b.paint = items, np.array(paint, bool)
+        lo = np.array([x[0] for x in boxes], float).reshape(n, 3)
+        hi = np.array([x[1] for x in boxes], float).reshape(n, 3)
+        wmax = np.array([x[2] for x in boxes], float)
+        # (the same steps as _erase_near: the sphere around the box, placed with the transform of the object)
+        center = (lo + hi) / 2
+        radius = np.linalg.norm(hi - lo, axis=1) / 2 + wmax / 2
+        if n and o.transform is not model.ONE:
+            center = o.transform.world(center)
+            radius = radius * model.derived(o.transform, "streckung", (o.transform,),
+                                            lambda: float(np.linalg.norm(o.transform.a, 2)))
+        b.center, b.radius = center, radius
+        return b
+
+    def _erase_pool(self):
+        """What the eraser looks at -> _Pool: the shown lines and painting strokes (_shown_lines, timing: only the
+        flipbook) - kept from mouse movement to mouse movement: what the core names as changed since (the eraser's own
+        writes: the objects it cut) gets its block anew, and there only the parts that are new (the pieces of a cut
+        stroke). Before, every movement gathered all lines and painting strokes of the scene and their spheres anew
+        (harbor: ~9,000, ~20 ms per movement)."""
+        core = self.scene.core
+        lv = self.ws.layers_visible
+        key = (core, bool(self.ws.timing_mode), tuple(sorted(lv.items())))
+        pool = self.__dict__.get("_erase_pool_memo")
+        # timing: what is shown of the flipbook hangs on the frame and the planes (copies, empty drawings) - gathered
+        # anew on every movement, as before (the flipbook is small)
+        if pool is None or pool.key != key or self.ws.timing_mode:
+            pool = _Pool()
+            pool.key, pool.rev, pool.hidden, pool.blocks, pool.order = key, None, None, {}, None
+        if pool.rev == core.rev and not self.VERIFY_POOL:
+            return pool
+        if pool.rev is None:
+            changed, gone, new_order = None, (), True
+        else:
+            objs, gone = core.changed_since(pool.rev)
+            changed = {o.id: o for o in objs}
+            new_order = bool(gone) or any(i not in pool.blocks for i in changed)
+            # what is hidden depends on visibility, parents and surfaces: only then gathered anew
+            if any(o.kind != "lines" or (b := pool.blocks.get(o.id)) is None or b.visible != o.visible
+                   or b.parent != o.parent or b.surfaces is not o.surfaces for o in objs):
+                pool.hidden = None
+        hidden = pool.hidden
+        if hidden is None:
+            hidden = pool.hidden = self._hidden_ids()
+            if pool.rev is not None:  # another set of hidden ones: every block anew (boxes stay remembered)
+                changed = {o.id: o for o in core.objects.values() if o.kind == "lines"}
+                new_order = True
+        if new_order:
+            pool.order = [o.id for o in core.objects.values() if o.kind == "lines"]
+        for oid in pool.order if changed is None else changed:
+            o = core.objects.get(oid)
+            b = self._erase_block(o, hidden, pool.blocks.get(oid)) if o is not None else None
+            if b is None:
+                pool.blocks.pop(oid, None)
+            else:
+                pool.blocks[oid] = b
+        for oid in gone:
+            pool.blocks.pop(oid, None)
+        blocks = [pool.blocks[i] for i in pool.order if i in pool.blocks]
+        pool.items = [x for b in blocks for x in b.items]
+        pool.paint = np.concatenate([b.paint for b in blocks]) if blocks else np.zeros(0, bool)
+        pool.center = np.concatenate([b.center for b in blocks]) if blocks else np.zeros((0, 3))
+        pool.radius = np.concatenate([b.radius for b in blocks]) if blocks else np.zeros(0)
+        pool.owners = [b.o.id for b in blocks]
+        pool.counts = np.array([len(b.items) for b in blocks], np.int64)
+        pool.edit = None
+        pool.rev = core.rev
+        self._erase_pool_memo = pool
+        if self.VERIFY_POOL:
+            fresh = [(o, t) for o, t in self._shown_lines(include_paint=True)
+                     if (read.image(t) is not None) == bool(self.ws.timing_mode)]
+            assert len(fresh) == len(pool.items) and all(a[0] is b[0] and a[1] is b[1] for a, b in zip(fresh, pool.items)), \
+                "the parts the eraser keeps are not those it would gather now"
+            if fresh:
+                lo, hi, w = (np.array(x) for x in zip(*(_local_box(o, t) for o, t in fresh)))
+                c, r = (lo + hi) / 2, np.linalg.norm(hi - lo, axis=1) / 2 + w / 2
+                for k, (o, t) in enumerate(fresh):
+                    if o.transform is not model.ONE:
+                        c[k] = o.transform.world(c[k][None])[0]
+                        r[k] *= float(np.linalg.norm(o.transform.a, 2))
+                assert np.allclose(c, pool.center) and np.allclose(r, pool.radius), "kept spheres of the eraser are stale"
+        return pool
+
     @staticmethod
     def _surface_normals_at(mesh, points, fallback):
         """Normal of a surface - its net mesh = (points, triangles) - at each point (triangle with the nearest
@@ -142,6 +281,22 @@ class EraserMixin:
         keep = ~sure | (dist <= r + px + 2.0)
         return [lines[k] for k in np.flatnonzero(keep)]
 
+    def _erase_near_pool(self, pool, take, a, b, r):
+        """Like _erase_near, on the kept spheres of the pool: indices of the parts (take: which ones count) whose
+        sphere can reach the path a-b of the eraser - in the order of the pool. Below 32 parts all of them (as
+        _erase_near)."""
+        idx = np.flatnonzero(take)
+        if len(idx) < 32:
+            return idx
+        center, radius = pool.center[idx], pool.radius[idx]
+        screen, ok = self.project(center)
+        depth = (center - self.cam.eye) @ -self.cam.back
+        front = depth - radius
+        sure = ok & (front > NEAR) & np.all(np.isfinite(screen), axis=1)
+        px = np.where(sure, radius / np.maximum(self._world_per_px(np.maximum(front, NEAR)), 1e-30), np.inf)
+        dist = _capsule_dist(np.nan_to_num(screen, nan=0.0), a, b)
+        return idx[~sure | (dist <= r + px + 2.0)]
+
     def _erase_samples(self, o, part, a, b, r):
         """Check points of a line or painting stroke (part of the line object o) for the eraser path a-b: line pieces
         within reach are subdivided to pixel precision. Returns (points, widths, original, hit, screen, place) or None
@@ -214,23 +369,35 @@ class EraserMixin:
         if p is not None:
             r *= float(self._pressure_factor(p, "eraser"))
         candidates = []  # (line object, line or painting stroke, points, widths, original, hit, screen, place)
-        lines = [(o, t) for o, t in self._shown_lines(include_paint=True)  # hidden ones determined once
-                 if (read.image(t) is not None) == bool(self.ws.timing_mode)  # timing erases only flipbook, otherwise never
-                 and not (read.is_paint(t) and self._erase_filter == "lines")]  # Ctrl: lines only, painting stays
+        # the shown lines and painting strokes (timing erases only flipbook, otherwise never) - kept per drag
+        pool = self._erase_pool()
+        lines = ~pool.paint if self._erase_filter == "lines" else np.ones(len(pool.items), bool)  # Ctrl: lines only
         # Backdrop: it erases lines only in edited objects (empty = all); painting everywhere - it follows the surface
         # it lies on and does not change the shape (Felix 30 Nov). Shots/flipbook stay free.
         editing = None if self.ws.timing_mode else self._active_strokes()
-        backdrop = []
+        backdrop = None
         if editing:
-            backdrop = [x for x in lines if x[0].id not in editing and not read.is_paint(x[1])]
-            lines = [x for x in lines if x[0].id in editing or read.is_paint(x[1])]
-        for o, t in self._erase_near(lines, a, b, r):
+            if pool.edit is None or pool.edit[0] != editing:  # (per object, not per part)
+                pool.edit = (editing, np.repeat(np.array([i in editing for i in pool.owners], bool), pool.counts))
+            backdrop = lines & ~pool.edit[1] & ~pool.paint
+            lines = lines & (pool.edit[1] | pool.paint)
+        for k in self._erase_near_pool(pool, lines, a, b, r):
+            o, t = pool.items[k]
             samples = self._erase_samples(o, t, a, b, r)
             if samples is not None:
                 candidates.append((o, t, *samples))
-        if not candidates and backdrop and not getattr(self, "_erase_warned", False):
+        if self.VERIFY_POOL:  # tests: the same lines and painting strokes as gathered the old way, every movement
+            old = [(o, t) for o, t in self._shown_lines(include_paint=True)
+                   if (read.image(t) is not None) == bool(self.ws.timing_mode)
+                   and not (read.is_paint(t) and self._erase_filter == "lines")]
+            if editing:
+                old = [x for x in old if x[0].id in editing or read.is_paint(x[1])]
+            old = [(o, t) for o, t in self._erase_near(old, a, b, r) if self._erase_samples(o, t, a, b, r) is not None]
+            assert len(old) == len(candidates) and all(x[0] is c[0] and x[1] is c[1] for x, c in zip(old, candidates)),                 "the eraser hits other lines than gathered the old way"
+        if not candidates and backdrop is not None and backdrop.any() and not getattr(self, "_erase_warned", False):
             # hit nothing of its own, but backdrop under the eraser: say once per drag why nothing happens
-            if any(self._erase_samples(o, t, a, b, r) is not None for o, t in self._erase_near(backdrop, a, b, r)):
+            if any(self._erase_samples(*pool.items[k], a, b, r) is not None
+                   for k in self._erase_near_pool(pool, backdrop, a, b, r)):
                 self._erase_warned = True
                 self.notify(tr("Lines of the backdrop are not erased – add the object to the edited ones or "
                 "double-click to switch to it"))

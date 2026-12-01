@@ -459,7 +459,8 @@ def test_f_view_and_select(h: H):
         tree.setCurrentItem(rows[k])
         h.pump(0.01)
     h.grab()
-    assert core.rev == rev and not core._undo and not core._open, "viewing and selecting wrote into the core"
+    from sketch_machine.core.history import Pick
+    assert core.rev == rev and all(isinstance(e, Pick) for e in core._undo) and not core._open, "viewing and selecting wrote into the core"
     h.draw_mode()
     v.selection, v.edge_selection, v.point_selection = [], [], []
     v._changed()
@@ -1054,7 +1055,11 @@ def test_n_selection_over_the_core(h: H):
     n1 = compare("gestreckt")
     v.set_xray(False)
     h.grab()
-    # hover: no pick image, nothing recomputed with the same counter
+    # hover: no pick image, nothing recomputed with the same counter. (st is the edited object: click, hover and frame
+    # in edge mode never take from the backdrop)
+    sc.active_object = st.id
+    v.selection, v.edge_selection, v.point_selection, v.seg_selection = [], [], [], []
+    v._changed()
     targets = _lines_targets(core, v, st.id)
     for _lid, pos in targets:
         h.move(pos)

@@ -96,17 +96,32 @@ class ShadowMixin:
         # Transform are the same
         je = strokes.je
         boxes, self._shadow_box = self._shadow_box, {}
+        per = self.__dict__.setdefault("_shadow_entry_box", {})  # key -> {id(entry): (entry, transform, low, high)}
         parts = []
         for key, (lines, paint) in je.items():
             m = self._transform_matrix(key)
             hit = boxes.get(key)
             if hit is None or hit[0] is not lines or hit[1] is not paint or hit[2] is not m:
-                pts = [self._world_points(s) for s in lines + paint if len(s[0])]
-                hit = (lines, paint, m, np.array([np.min([p.min(axis=0) for p in pts], axis=0),
-                                                  np.max([p.max(axis=0) for p in pts], axis=0)]) if pts else None)
+                # per entry its box, remembered while entry and transform are the same: an object of which a few
+                # strokes are new (the eraser cut them) only looks at these (before: at all its points)
+                before, now, lo, hi = per.get(key, {}), {}, [], []
+                for s in lines + paint:
+                    if not len(s[0]):
+                        continue
+                    b = before.get(id(s))
+                    if b is None or b[0] is not s or b[1] is not m:
+                        p = self._world_points(s)
+                        b = (s, m, p.min(axis=0), p.max(axis=0))
+                    now[id(s)] = b
+                    lo.append(b[2])
+                    hi.append(b[3])
+                per[key] = now
+                hit = (lines, paint, m, np.array([np.min(lo, axis=0), np.max(hi, axis=0)]) if lo else None)
             self._shadow_box[key] = hit
             if hit[3] is not None:
                 parts.append(hit[3])
+        for key in [k for k in per if k not in je]:
+            del per[key]
         for m, _ in meshes:
             parts.append(meshes_mod._box_corners(m)[:, :3])
         for s in self._surfaces:
