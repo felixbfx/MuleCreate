@@ -11,7 +11,9 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit
                                QWidget)
 
 from . import timing, ui
+from . import keymap
 from .i18n import tr
+from .core import read, shots
 
 NAME_W = 120  # column with the row names
 ROW_H = 22
@@ -30,20 +32,25 @@ class TimelineStrip(QWidget):
         self.ws = ws
         self.setMouseTracking(True)
         self.setMinimumHeight(RULER_H + ROW_H * 3)
-        self._drag = None  # ("scrub",) | ("key", plane, old frame, new frame)
+        self._drag = None  # ("scrub",) | ("key", id of the plane, old frame, new frame)
 
     # --- Geometry ---
     @property
     def tm(self):
-        return self.ws.scene.timing
+        return read.shots(self.ws.scene)
 
     def _rows(self):
-        """[(kind, object, title)] in order from the top."""
+        """[(kind, camera or flipbook plane (read.Plane), title)] in order from the top."""
         sc = self.ws.scene
-        cam = sc.timing.camera_by_id(self._cam_id())
-        rows = [("cam", cam, cam.name if cam else tr("Kamera"))]
-        rows += [("plane", p, p.name) for p in timing.flipbook_planes(sc)]
+        cam = self.tm.camera_by_id(self._cam_id())
+        rows = [("cam", cam, cam.name if cam else tr("Camera"))]
+        rows += [("plane", e, e.name) for e in read.flipbook_planes(sc.core)]
         return rows
+
+    def _active(self):
+        """id of the active flipbook plane - or None."""
+        o = self.ws.scene.core.objects.get(self.ws.scene.active_plane)
+        return o.id if o is not None and o.settings.get("flipbook") else None
 
     def _cam_id(self):
         vp = _vp(self.ws)
@@ -87,8 +94,8 @@ class TimelineStrip(QWidget):
             x = self._x(f)
             p.drawLine(QPointF(x, RULER_H - 5), QPointF(x, RULER_H))
             p.drawText(QRectF(x - 30, 0, 60, RULER_H - 5), Qt.AlignCenter, str(f))
-        keys = timing.flip_keys(sc)
-        active = sc.active_plane.id if sc.active_plane.flipbook else None
+        keys, painted = read.drawing_images(sc.core), read.painted_images(sc.core)
+        active = self._active()
         for i, (kind, obj, title) in enumerate(self._rows()):
             y = RULER_H + i * ROW_H
             if kind == "plane" and obj.id == active:
@@ -113,14 +120,14 @@ class TimelineStrip(QWidget):
                         p.drawText(QRectF(x + 6, y, 30, ROW_H), Qt.AlignLeft | Qt.AlignVCenter, "mm")
             elif kind == "plane":
                 frames = keys.get(obj.id, [])
-                filled = {int(c.frame) for s in sc.strokes for c in s.curves if c.plane_id == obj.id and c.frame is not None}
+                filled = painted.get(obj.id, ())
+                dragged = self._drag[2:] if self._drag and self._drag[0] == "key" and self._drag[1] == obj.id else None
                 for k, f in enumerate(frames):
-                    if self._drag and self._drag[0] == "key" and self._drag[1] is obj and self._drag[2] == f:
-                        f = self._drag[3]
+                    if dragged and dragged[0] == f:
+                        f = dragged[1]
                     x = self._x(f)
                     nxt = frames[k + 1] if k + 1 < len(frames) else None
-                    if f in filled or (self._drag and self._drag[0] == "key" and self._drag[1] is obj
-                                       and self._drag[2] in filled and self._drag[3] == f):
+                    if f in filled or (dragged and dragged[0] in filled and dragged[1] == f):
                         end = self._x(nxt) if nxt is not None else self._x(tm.end)
                         p.fillRect(QRectF(x, cy - 1.5, max(end - x, 1), 3), QColor(201, 198, 193, 60))  # holds
                     diamond = QPolygonF([QPointF(x, cy - 6), QPointF(x + 6, cy), QPointF(x, cy + 6), QPointF(x - 6, cy)])
@@ -128,24 +135,25 @@ class TimelineStrip(QWidget):
                     p.setBrush(QColor(ui.TEXT) if f in filled else Qt.NoBrush)  # empty drawing: hollow
                     p.drawPolygon(diamond)
         # current frame
-        x = self._x(tm.frame)
+        x = self._x(sc.image)
         p.setPen(QPen(QColor(ui.ACCENT), 2))
         p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(ui.ACCENT))
         p.drawRoundedRect(QRectF(x - 18, 1, 36, RULER_H - 6), 3, 3)
         p.setPen(QColor(ui.BG))
-        p.drawText(QRectF(x - 18, 1, 36, RULER_H - 6), Qt.AlignCenter, str(tm.frame))
+        p.drawText(QRectF(x - 18, 1, 36, RULER_H - 6), Qt.AlignCenter, str(sc.image))
         p.end()
 
     # --- Mouse ---
     def _key_under(self, pos):
+        """(id of the plane, frame) of the drawing under the cursor - or None."""
         row = self._row_at(pos.y())
         if row is None or row[0] != "plane":
             return None
-        for f in timing.flip_keys(self.ws.scene).get(row[1].id, []):
+        for f in read.drawing_images(self.ws.scene.core).get(row[1].id, []):
             if abs(self._x(f) - pos.x()) <= 6:
-                return row[1], f
+                return row[1].id, f
         return None
 
     def mousePressEvent(self, e):
@@ -163,13 +171,12 @@ class TimelineStrip(QWidget):
             return
         if pos.x() < NAME_W:  # name: activate plane (painting happens there) or select note
             if row is not None and row[0] == "plane":
-                vp.activate_flipbook(row[1])
+                vp.activate_flipbook(row[1].id)
             self.update()
             return
         hit = self._key_under(pos)
         if hit is not None:
-            vp.scene.checkpoint()  # one undo step per drag
-            self._drag = ("key", hit[0], hit[1], hit[1])
+            self._drag = ("key", hit[0], hit[1], hit[1])  # (written on release: one undo step per drag)
             vp.set_frame(hit[1])
             return
         self._drag = ("scrub",)
@@ -192,11 +199,13 @@ class TimelineStrip(QWidget):
         if not drag or vp is None or drag[0] != "key":
             return
         _, plane, old, new = drag
-        if new != old:
-            if new in timing.flip_keys(vp.scene).get(plane.id, []):
-                vp.notify(tr("Bei {0} liegt schon eine Zeichnung – nicht verschoben").format(timing.frame_label(new)))
+        core = vp.scene.core
+        if new != old and plane in core.objects:
+            if new in read.drawing_images(core).get(plane, []):
+                vp.notify(tr("There already is a drawing at {0} – not moved").format(timing.frame_label(new)))
             else:
-                timing.move_key(vp.scene, plane, old, new)
+                shots.drawing_shifted(core, plane, old, new)
+                core.step()
                 vp.set_frame(new)
                 vp._timing_changed()
                 return
@@ -206,9 +215,18 @@ class TimelineStrip(QWidget):
         vp = _vp(self.ws)
         plane, frame = hit
         menu = QMenu(self)
-        menu.addAction(tr("Zeichnung {0} löschen").format(timing.frame_label(frame)),
-                       lambda: (vp.scene.checkpoint(), timing.delete_key(vp.scene, plane, frame), vp._timing_changed()))
+        menu.addAction(tr("Delete drawing {0}").format(timing.frame_label(frame)),
+                       lambda: _delete_drawing(vp, plane, frame))
         menu.exec(at)
+
+
+def _delete_drawing(vp, plane, frame):
+    """Delete the drawing of the flipbook plane (id) at frame - one undo step."""
+    core = vp.scene.core
+    if plane in core.objects:
+        shots.drawing_removed(core, plane, frame)
+        core.step()
+        vp._timing_changed()
 
 
 class TimelinePanel(QWidget):
@@ -222,44 +240,49 @@ class TimelinePanel(QWidget):
         lay.setSpacing(3)
         bar = QHBoxLayout()
         self.play_button = QToolButton(text="▶")
-        self.play_button.setToolTip(tr("Abspielen / Anhalten (Alt+A) – jeder Frame wird gezeigt"))
+        keymap.bind_text(self.play_button, "setToolTip", keymap.fmt(tr('Play / stop ({key:shots.play}) – every frame '
+        'is shown')))
         self.play_button.clicked.connect(self.toggle_play)
         bar.addWidget(self.play_button)
-        self.frame_spin = self._spin(tr("Aktueller Frame (←/→, ↑/↓ springt zur nächsten Zeichnung)"))
+        self.frame_spin = self._spin(keymap.fmt(tr('Current frame ({key:shots.prev_frame}/{key:shots.next_frame}, '
+        '{key:shots.next_key}/{key:shots.prev_key} jumps to the next '
+        'drawing)')))
         self.frame_spin.valueChanged.connect(lambda v: _vp(ws) and _vp(ws).set_frame(v))
         bar.addWidget(QLabel(tr("Frame")))
         bar.addWidget(self.frame_spin)
-        self.start_spin = self._spin(tr("Erster Frame"))
-        self.end_spin = self._spin(tr("Letzter Frame"))
+        self.start_spin = self._spin(tr("First frame"))
+        self.end_spin = self._spin(tr("Last frame"))
         self.fps_spin = QSpinBox()
         self.fps_spin.setRange(1, 120)
-        self.fps_spin.setToolTip(tr("Bilder pro Sekunde"))
-        for label, w in ((tr("von"), self.start_spin), (tr("bis"), self.end_spin), ("fps", self.fps_spin)):
+        self.fps_spin.setToolTip(tr("Frames per second"))
+        for label, w in ((tr("from"), self.start_spin), (tr("to"), self.end_spin), ("fps", self.fps_spin)):
             bar.addWidget(QLabel(label))
             bar.addWidget(w)
         self.start_spin.editingFinished.connect(self._range_edited)
         self.end_spin.editingFinished.connect(self._range_edited)
         self.fps_spin.editingFinished.connect(self._range_edited)
         bar.addSpacing(12)
-        self.onion_box = QCheckBox(tr("Onion-Skin"))
-        self.onion_box.setToolTip(tr("Vorige und nächste Zeichnung blass zeigen (O)"))
+        self.onion_box = QCheckBox(tr("Onion skin"))
+        keymap.bind_text(self.onion_box, "setToolTip", keymap.fmt(tr('Show the previous and next drawing faintly '
+        '({key:shots.onion})')))
         self.onion_box.toggled.connect(self._onion)
         bar.addWidget(self.onion_box)
-        for text, tip, slot in ((tr("Leere Zeichnung"), tr("Leere Zeichnung hier: die Ebene ist ab diesem Frame leer"),
+        for text, tip, slot in ((tr("Empty drawing"), tr("Empty drawing here: the layer is empty from this frame on"),
                                  self._blank),
-                                (tr("Zeichnung löschen"), tr("Die Zeichnung, die hier gilt, löschen – die vorige gilt dann "
-                                                             "länger"), self._delete_key)):
+                                (tr("Delete drawing"), tr("Delete the drawing shown here – the previous one then "
+                                                             "holds longer"), self._delete_key)):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(slot)
             bar.addWidget(b)
         bar.addSpacing(12)
-        bar.addWidget(QLabel(tr("Kameragröße")))
+        bar.addWidget(QLabel(tr("Camera size")))
         self.cam_size = QSlider(Qt.Horizontal)
         self.cam_size.setRange(10, 500)
         self.cam_size.setFixedWidth(90)
-        self.cam_size.setToolTip(tr("Größe aller Kamerasymbole im Viewport (bei vielen Kameras kleiner)"))
+        self.cam_size.setToolTip(tr("Size of all camera symbols in the viewport (smaller with many cameras)"))
         self.cam_size.valueChanged.connect(self._cam_size)
+        self.cam_size.sliderReleased.connect(lambda: ws.scene.core.step())  # one undo step per drag
         bar.addWidget(self.cam_size)
         bar.addStretch(1)
         self.info = QLabel()
@@ -280,13 +303,13 @@ class TimelinePanel(QWidget):
     def _spin(tip):
         s = QSpinBox()
         s.setRange(-100000, 1000000)
-        s.setToolTip(tip)
+        keymap.bind_text(s, "setToolTip", tip)
         s.setKeyboardTracking(False)
         return s
 
     def refresh(self):
-        tm = self.ws.scene.timing
-        for spin, value in ((self.frame_spin, tm.frame), (self.start_spin, tm.start), (self.end_spin, tm.end),
+        tm = read.shots(self.ws.scene)
+        for spin, value in ((self.frame_spin, self.ws.scene.image), (self.start_spin, tm.start), (self.end_spin, tm.end),
                             (self.fps_spin, tm.fps)):
             if spin.value() != value and not spin.hasFocus():
                 spin.blockSignals(True)
@@ -316,52 +339,65 @@ class TimelinePanel(QWidget):
 
     def _update_info(self):
         sc = self.ws.scene
-        plane = sc.active_plane if sc.active_plane.flipbook else None
+        plane = self.strip._active()
         if plane is None:
-            self.info.setText(tr("Keine Flipbook-Ebene aktiv – Space+N im Viewport legt eine an"))
+            self.info.setText(keymap.fmt(tr('No flipbook layer active – {key:view.new_plane} in the viewport creates '
+            'one')))
             return
-        shown = timing.held_key(timing.flip_keys(sc).get(plane.id, []), sc.timing.frame)
-        here = shown == sc.timing.frame
-        self.info.setText(tr("{0}: malt in Zeichnung {1}").format(plane.name, timing.frame_label(sc.timing.frame)) if here
-                          else tr("{0}: hier gilt {1} – Malen oder Radieren übernimmt sie als neue Zeichnung bei {2}").format(
-                              plane.name, timing.frame_label(shown) if shown is not None else tr("nichts"),
-                              timing.frame_label(sc.timing.frame)))
+        name, t = read.name(sc.core, plane), sc.image
+        shown = timing.held_key(read.drawing_images(sc.core).get(plane, []), t)
+        self.info.setText(tr("{0}: paints into drawing {1}").format(name, timing.frame_label(t)) if shown == t
+                          else tr("{0}: {1} is shown here – painting or erasing takes it over as a new drawing at {2}").format(
+                              name, timing.frame_label(shown) if shown is not None else tr("nothing"),
+                              timing.frame_label(t)))
+
+    def _changed(self):
+        """Settings of the shots were written: timeline, panels and viewports show them."""
+        vp = _vp(self.ws)
+        if vp is not None:
+            vp._timing_changed()
+        else:
+            self.ws.timing_changed.emit()
 
     def _range_edited(self):
-        vp = _vp(self.ws)
-        tm = self.ws.scene.timing
+        sc = self.ws.scene
+        tm = read.shots(sc)
         start, end, fps = self.start_spin.value(), self.end_spin.value(), self.fps_spin.value()
         if end <= start:
             end = start + 1
         if (start, end, fps) != (tm.start, tm.end, tm.fps):
-            tm.start, tm.end, tm.fps = start, end, fps
-            tm.frame = tm.clamp(tm.frame)
-            self.ws.scene.dirty = True
+            shots.set_values(sc.core, start=start, end=end, fps=fps)
+            sc.core.step()
             if self.ws.playing:
-                self.timer.setInterval(round(1000 / tm.fps))
-            if vp is not None:
-                vp.set_frame(tm.frame)
-            self.ws.timing_changed.emit()
+                self.timer.setInterval(round(1000 / fps))
+            self._changed()
+            self.ws.frame_changed.emit(sc.image)  # (the current frame stays inside the range)
 
     def _cam_size(self, v):
-        self.ws.scene.timing.cam_size = v / 100
-        self.ws.scene.dirty = True
+        core = self.ws.scene.core
+        shots.set_values(core, cam_size=v / 100)
+        if not self.cam_size.isSliderDown():  # click into the bar / keyboard: its own undo step
+            core.step()
         vp = _vp(self.ws)
         if vp is not None:
             vp.update_view(all_views=True)
 
     def _onion(self, on):
-        self.ws.scene.timing.onion = bool(on)
+        core = self.ws.scene.core
+        shots.set_values(core, onion=bool(on))
+        core.step()
         vp = _vp(self.ws)
         if vp is not None:
             vp.update_view(all_views=True)
 
     def _plane(self):
+        """(Viewport, id of the active flipbook plane) - or (None, None) with a notice."""
         vp = _vp(self.ws)
-        plane = vp.scene.active_plane if vp is not None else None
-        if plane is None or not plane.flipbook:
+        plane = self.strip._active() if vp is not None else None
+        if plane is None:
             if vp is not None:
-                vp.notify(tr("Erst eine Flipbook-Ebene wählen (Name in der Timeline) oder anlegen (Space+N)"))
+                vp.notify(keymap.fmt(tr('First pick a flipbook layer (name in the timeline) or create one '
+                '({key:view.new_plane})')))
             return None, None
         return vp, plane
 
@@ -369,23 +405,20 @@ class TimelinePanel(QWidget):
         vp, plane = self._plane()
         if plane is None:
             return
-        t = vp.scene.timing.frame
-        if t in timing.flip_keys(vp.scene).get(plane.id, []):
-            return vp.notify(tr("Bei {0} liegt schon eine Zeichnung").format(timing.frame_label(t)))
-        vp.scene.checkpoint()
-        timing.add_blank_key(plane, t)
+        core, t = vp.scene.core, vp.scene.image
+        if t in read.drawing_images(core).get(plane, []):
+            return vp.notify(tr("There already is a drawing at {0}").format(timing.frame_label(t)))
+        shots.empty_drawing(core, plane, t)
+        core.step()
         vp._timing_changed()
 
     def _delete_key(self):
         vp, plane = self._plane()
         if plane is None:
             return
-        shown = timing.held_key(timing.flip_keys(vp.scene).get(plane.id, []), vp.scene.timing.frame)
-        if shown is None:
-            return
-        vp.scene.checkpoint()
-        timing.delete_key(vp.scene, plane, shown)
-        vp._timing_changed()
+        shown = timing.held_key(read.drawing_images(vp.scene.core).get(plane, []), vp.scene.image)
+        if shown is not None:
+            _delete_drawing(vp, plane, shown)
 
     # --- Playback ---
     def toggle_play(self):
@@ -395,7 +428,7 @@ class TimelinePanel(QWidget):
         self.ws.playing = self.ws.play_requested = bool(on)
         self.play_button.setText("■" if on else "▶")
         if on:
-            self.timer.start(round(1000 / max(self.ws.scene.timing.fps, 1)))
+            self.timer.start(round(1000 / max(read.shots(self.ws.scene).fps, 1)))
         else:
             self.timer.stop()
             vp = _vp(self.ws)
@@ -408,7 +441,7 @@ class TimelinePanel(QWidget):
         vps = [v for v in self.ws.viewports if v.isVisible()]
         if any(not v._frame_painted for v in vps):
             return  # the last image is not drawn yet: no frame is skipped
-        tm = self.ws.scene.timing
-        nxt = tm.frame + 1 if tm.frame < tm.end else tm.start
+        tm, t = read.shots(self.ws.scene), self.ws.scene.image
+        nxt = t + 1 if t < tm.end else tm.start
         if vps and not vps[0].set_frame(nxt):
             self.set_playing(False)

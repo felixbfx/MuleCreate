@@ -8,16 +8,45 @@ import numpy as np
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QImage
 
+from tests import core_build as ka
 from tests.harness import H
 from tests.test_material import _square
-from sketch_machine.scene import Note, Scene
+from sketch_machine.core import file as _file, read as _read, notes as _notes
+
+
+class _Note:
+    """A note through its id: every access reads the note as it stands in the core RIGHT NOW (read.note – a
+    read record is a fixed snapshot)."""
+
+    def __init__(self, h, nid):
+        object.__setattr__(self, "_h", h)
+        object.__setattr__(self, "id", nid)
+
+    def __getattr__(self, name):
+        from sketch_machine.core import read
+        return getattr(read.note(self._h.sc, self.id), name)
+
+    def __setattr__(self, name, value):
+        """Write a field of the note (core/notes.set_values) – one undo step."""
+        from sketch_machine.core import notes
+        notes.set_values(self._h.sc.core, self.id, **{name: value})
+        self._h.sc.core.step()
+        self._h.v._changed()
+
+
+def _new_note(h, title, pos, **more):
+    """Create a note in the core (core/notes.py) -> proxy."""
+    from sketch_machine.core import notes
+    nid = notes.created(h.sc.core, title, np.asarray(pos, float), **more)
+    h.sc.core.step()
+    h.v._changed()
+    return _Note(h, nid)
 
 
 def _note_scene(h: H):
     h.new_scene()
     _square(h, y=0.0, x0=-1.0, size=2.0)
-    note = Note("Seat", np.array([0.5, 0.8, 0.0]))
-    h.sc.notes.append(note)
+    note = _new_note(h, "Seat", [0.5, 0.8, 0.0])
     h.v.set_notes_mode(True)
     h.v.ws.active_note = note.id
     h.camera([0.0, 0.0, 0.5], 6, [0.3, 0.8, 0.5])
@@ -37,7 +66,7 @@ def test_camera_button_inserts_clean_view_with_camera(h: H):
         items = [it for it in note.board.get("items", []) if it.get("kind") == "image"]
         assert len(items) == 1, f"{len(items)} pictures on the board instead of 1"
         item = items[0]
-        data = h.sc.asset_bytes(item["file"])
+        data = _read.board_image(h.sc, item["file"])
         img = QImage.fromData(data)
         assert not img.isNull() and img.width() > 100, "picture readable"
         assert np.allclose(item["view"]["target"], state[0], atol=1e-4) and abs(item["view"]["dist"] - state[1]) < 1e-4
@@ -52,13 +81,13 @@ def test_camera_button_inserts_clean_view_with_camera(h: H):
         finally:
             h.v.ws.planes_visible = True
         path = os.path.join(tempfile.mkdtemp(), "note.sketch.json")
-        h.sc.save(path)
-        loaded = Scene.load(path)[0]
-        again = [it for it in loaded.notes[0].board["items"] if it.get("kind") == "image"][0]
+        _file.save(h.sc, path)
+        loaded = _file.open_scene(path)[0]
+        again = [it for it in _read.notes(loaded)[0].board["items"] if it.get("kind") == "image"][0]
         assert again.get("view") == item["view"], "camera on the picture is saved"
-        assert loaded.asset_bytes(again["file"]), "picture is saved"
-        h.sc.undo()
-        note2 = h.sc.note_by_id(note.id)
+        assert _read.board_image(loaded, again["file"]), "picture is saved"
+        h.v.undo()
+        note2 = _read.note(h.sc, note.id)
         assert not note2.board.get("items"), "Ctrl+Z takes the picture out again"
     finally:
         h.v.set_notes_mode(False)
@@ -216,8 +245,8 @@ def test_paint_erase_on_the_board_and_export_as_picture(h: H):
         img = render_board(h.sc, note.board)
         assert img is not None and img.width() > 100
         path = os.path.join(tempfile.mkdtemp(), "paint.sketch.json")
-        h.sc.save(path)
-        again = Scene.load(path)[0].notes[0].board["items"]
+        _file.save(h.sc, path)
+        again = _read.notes(_file.open_scene(path)[0])[0].board["items"]
         assert [it for it in again if it["kind"] == "stroke"] == items, "strokes are saved"
     finally:
         h.v.ws.board_color = None
@@ -226,12 +255,10 @@ def test_paint_erase_on_the_board_and_export_as_picture(h: H):
 
 def test_note_and_leader_line_are_covered_by_surfaces(h: H):
     """Notes and their leader lines: parts covered by surfaces are missing as with lines; X-ray shows everything."""
-    from sketch_machine.scene import NoteAnchor
     h.new_scene()
     _square(h, y=0.0, x0=-3.0, size=6.0)
-    note = Note("Seat", np.array([0.0, 0.8, 3.0]))
-    note.anchors.append(NoteAnchor(np.array([0.5, 0.0, 3.5])))
-    h.sc.notes.append(note)
+    from sketch_machine.core import notes
+    note = _new_note(h, "Seat", [0.0, 0.8, 3.0], anchors=[notes.anchor([0.5, 0.0, 3.5])])
     try:
         h.camera([0.0, 0.4, 3.0], 9, [0.2, 0.9, 0.3])  # from above
         h.grab()
@@ -298,13 +325,13 @@ def test_missing_screenshots_are_retaken(h: H):
         board.retake_missing()
         shot, ref = sorted((i for i in board.gscene.items() if isinstance(i, ImageItem)), key=lambda i: i.x())
         assert not shot.missing and ref.missing, "only the screenshot (with camera) can be retaken"
-        assert shot.pixmap().width() > 200 and h.sc.asset_bytes(shot.file)
+        assert shot.pixmap().width() > 200 and _read.board_image(h.sc, shot.file)
         item = note.board["items"][0]
         assert (item["x"], item["y"], item["scale"]) == (10.0, 20.0, 0.4) and item["file"] == shot.file
         assert np.allclose(h.v.cam.state()[0], state[0]) and abs(h.v.cam.state()[1] - state[1]) < 1e-9
         assert board.retake_button.isVisibleTo(board), "stays: then retakes all screenshots"
-        h.sc.undo()
-        assert h.sc.note_by_id(note.id).board["items"][0]["file"] == "gone.jpg"
+        h.v.undo()
+        assert _read.note(h.sc, note.id).board["items"][0]["file"] == "gone.jpg"
     finally:
         _close(h, board)
 
@@ -325,7 +352,9 @@ def test_screenshot_retaken_in_the_old_format(h: H):
             img.save(buf, "JPG")
             return bytes(buf.data())
         view = camera_view(h.v)
-        h.sc.assets["wide.jpg"], h.sc.assets["tall.jpg"] = jpg(1600, 500), jpg(400, 800)
+        _notes.asset_stored(h.sc.core, "wide.jpg", jpg(1600, 500))
+        _notes.asset_stored(h.sc.core, "tall.jpg", jpg(400, 800))
+        h.sc.core.step()
         note.board = {"items": [{"kind": "image", "x": 0.0, "y": 0.0, "scale": 0.5, "file": "wide.jpg", "view": view},
                                 {"kind": "image", "x": 0.0, "y": 600.0, "scale": 1.0, "file": "tall.jpg",
                                  "view": view}]}
@@ -348,8 +377,14 @@ def test_screenshot_retaken_in_the_old_format(h: H):
         _close(h, board)
 
 
+def _assets_in_file(path):
+    """The pictures of the note boards as they stand in the scene file (settings of the scene, object 0)."""
+    from sketch_machine import scenefile
+    scene = next(d for d in scenefile.read(path)["objects"] if d["id"] == 0)
+    return scene["settings"].get("assets") or {}
+
+
 def test_deleted_pictures_disappear_from_the_file(h: H):
-    import json
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from sketch_machine.note_board import ImageItem
@@ -358,15 +393,13 @@ def test_deleted_pictures_disappear_from_the_file(h: H):
         board.add_snapshot()
         board.add_snapshot()
         path = os.path.join(tempfile.mkdtemp(), "pictures.sketch.json")
-        h.sc.save(path)
-        with open(path, encoding="utf-8") as f:
-            assert len(json.load(f)["assets"]) >= 1
+        _file.save(h.sc, path)
+        assert len(_assets_in_file(path)) >= 1
         for i in board.gscene.items():
             i.setSelected(isinstance(i, ImageItem))
         QTest.keyClick(board.view, Qt.Key_Delete)
-        h.sc.save(path)
-        with open(path, encoding="utf-8") as f:
-            assert json.load(f)["assets"] == {}, "deleted pictures are no longer saved"
+        _file.save(h.sc, path)
+        assert _assets_in_file(path) == {}, "deleted pictures are no longer saved"
     finally:
         _close(h, board)
 
@@ -403,7 +436,7 @@ def test_board_undo_redo_in_the_same_history(h: H):
         board.view.scale(1.7, 1.7)
         zoom = board.view.transform().m11()
         QTest.keyClick(board.view, Qt.Key_Z, Qt.ControlModifier)
-        assert count() == 1 and len(h.sc.note_by_id(note.id).board["items"]) == 1, "Ctrl+Z takes the last stroke"
+        assert count() == 1 and len(_read.note(h.sc, note.id).board["items"]) == 1, "Ctrl+Z takes the last stroke"
         assert abs(board.view.transform().m11() - zoom) < 1e-6, "view stays on undo"
         assert board.isVisible(), "Ctrl+Z does not close the board"
         QTest.keyClick(board.view, Qt.Key_Y, Qt.ControlModifier)
@@ -433,11 +466,11 @@ def test_board_undo_while_writing_loses_nothing(h: H):
         QTest.keyClicks(board.view, "Seat 45")  # ASCII only: QTest.keyClicks crashes on umlauts
         assert "Seat 45" in block.toPlainText()
         board.undo()
-        items = h.sc.note_by_id(note.id).board["items"]
+        items = _read.note(h.sc, note.id).board["items"]
         assert [it["kind"] for it in items] == ["stroke"], items
         assert not [i for i in board.gscene.items() if isinstance(i, TextBlock)]
         board.undo(redo=True)
-        assert [it.get("text") for it in h.sc.note_by_id(note.id).board["items"]] == [None, "Seat 45"]
+        assert [it.get("text") for it in _read.note(h.sc, note.id).board["items"]] == [None, "Seat 45"]
     finally:
         _close(h, board)
 
@@ -558,20 +591,20 @@ def test_board_handles_scale_picture_and_text(h: H):
         _close(h, board)
 
 
-def test_board_alt_right_mouse_button_zooms(h: H):
+def test_board_old_right_mouse_button_zooms(h: H):
     from PySide6.QtCore import QEvent, Qt
     note, board = _open_board(h)
     try:
         start = board.view.mapToScene(board.view.viewport().rect().center())
         zoom = board.view.transform().m11()
-        alt = Qt.AltModifier
-        _board_send(h, board, QEvent.MouseButtonPress, start, Qt.RightButton, Qt.RightButton, alt)
+        old = Qt.AltModifier
+        _board_send(h, board, QEvent.MouseButtonPress, start, Qt.RightButton, Qt.RightButton, old)
         view_pt = board.view.mapFromScene(start)
         for dx in range(10, 110, 10):
             pos = QPointF(view_pt.x() + dx, view_pt.y())
             h.app.sendEvent(board.view.viewport(), __import__("PySide6.QtGui", fromlist=["QMouseEvent"]).QMouseEvent(
-                QEvent.MouseMove, pos, board.view.mapToGlobal(pos.toPoint()), Qt.NoButton, Qt.RightButton, alt))
-        _board_send(h, board, QEvent.MouseButtonRelease, start, Qt.NoButton, Qt.RightButton, alt)
+                QEvent.MouseMove, pos, board.view.mapToGlobal(pos.toPoint()), Qt.NoButton, Qt.RightButton, old))
+        _board_send(h, board, QEvent.MouseButtonRelease, start, Qt.NoButton, Qt.RightButton, old)
         assert board.view.transform().m11() > zoom * 1.5, "dragging to the right zooms in"
         back = board.view.mapToScene(view_pt)
         assert (back - start).manhattanLength() < 2.0, "the anchor point stays under the cursor"
@@ -593,30 +626,15 @@ def test_pictures_are_in_the_scene_file(h: H):
         buf.open(QIODevice.WriteOnly)
         img.save(buf, "PNG")
         data = bytes(buf.data())
-        h.sc.assets["picture.png"] = data
+        _notes.asset_stored(h.sc.core, "picture.png", data); h.sc.core.step()
         note.board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "picture.png"}]}
         folder = tempfile.mkdtemp()
         path = os.path.join(folder, "embedded.sketch.json")
-        h.sc.save(path)
-        assert not os.path.exists(Scene.assets_dir_for(path)), "no pictures folder next to the scene"
+        _file.save(h.sc, path)
+        assert os.listdir(folder) == ["embedded.sketch.json"], "no pictures folder next to the scene"
         moved = os.path.join(tempfile.mkdtemp(), "moved.sketch.json")
         shutil.move(path, moved)
-        assert Scene.load(moved)[0].asset_bytes("picture.png") == data, "picture is in the file"
-        # older scene: picture in the folder next to it, not in the file
-        with open(moved, encoding="utf-8") as f:
-            raw = json.load(f)
-        raw.pop("assets")
-        old = os.path.join(folder, "old.sketch.json")
-        with open(old, "w", encoding="utf-8") as f:
-            json.dump(raw, f)
-        os.makedirs(Scene.assets_dir_for(old))
-        with open(os.path.join(Scene.assets_dir_for(old), "picture.png"), "wb") as f:
-            f.write(data)
-        scene = Scene.load(old)[0]
-        assert scene.asset_bytes("picture.png") == data, "older scene reads the folder"
-        again = os.path.join(tempfile.mkdtemp(), "new.sketch.json")
-        scene.save(again)
-        assert Scene.load(again)[0].asset_bytes("picture.png") == data, "embedded on saving"
+        assert _read.board_image(_file.open_scene(moved)[0], "picture.png") == data, "picture is in the file"
     finally:
         h.v.set_notes_mode(False)
 
@@ -661,18 +679,23 @@ def test_picture_caption_on_the_board_and_in_the_brief(h: H):
         ref = board.add_image(_png(300, 200), ".png", QPointF(0, 0))
         board.add_snapshot()
         board.commit()
-        other = Note("Shell", np.array([0.0, 0.0, 0.0]))
-        other.board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": ref.file}]}
-        h.sc.notes.append(other)
+        other = _new_note(h, "Shell", [0.0, 0.0, 0.0],
+                            board={"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": ref.file}]})
         folder = tempfile.mkdtemp()
         brief.export(h.sc, h.v, folder, "note")
         md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
         assert "N1 Seat: 1 reference picture(s) without a caption" in md, "screenshot does not count"
         assert "N2 Shell: 1 reference picture(s) without a caption" in md
-        project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()  # first round (package v4)
+        project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()  # Mule Default (light brief)
+        assert "the hero pictures `views/hero_*.png`" in project and "Say in your first message how many pictures you opened" in project
+        assert "2 reference picture(s) have no caption: propose one for each in your first message" in project
+        ka.task(h.sc, {"recipe": "default"})  # Mule Legacy: first round with the picture list of the main chat
+        brief.export(h.sc, h.v, folder, "note")
+        project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()
         assert "the hero pictures `views/hero_*.png`" in project and "**Picture list**" in project
         assert "one line per reference picture once you opened it in full: the part ids it is about" in project
         assert "2 reference picture(s) have none: propose one each" in project
+        ka.task(h.sc, {})
         tall = ref.boundingRect().height()
         assert set_image_captions(h.v, {f"notes/{ref.file}": " Seat with straps ", "nonexistent.png": "x"}) == ["nonexistent.png"]
         assert ref.caption == "Seat with straps" and ref.boundingRect().height() > tall + 5
@@ -686,13 +709,14 @@ def test_picture_caption_on_the_board_and_in_the_brief(h: H):
         assert data["notes"][0]["captions"] == {f"notes/{ref.file}": "Seat with straps"}
         h.v.undo()
         h.pump(0.05)
-        boards = lambda: json.dumps([n.board for n in h.sc.notes])  # undo replaces the note objects
+        boards = lambda: json.dumps([n.board for n in _read.notes(h.sc)])  # undo replaces the note objects
         assert "caption" not in boards(), "one undo step for all notes"
         h.v.redo()
         h.pump(0.05)
         base = tempfile.mkdtemp()
-        again = Scene.from_dict(h.sc.to_dict(base), base)
-        assert again.notes[1].board["items"][0]["caption"] == "Seat with straps"
+        _file.save(h.sc, os.path.join(base, "again.mule"))
+        again = _file.open_scene(os.path.join(base, "again.mule"))[0]
+        assert _read.notes(again)[1].board["items"][0]["caption"] == "Seat with straps"
         set_image_captions(h.v, {ref.file: ""})
         assert "caption" not in boards(), "empty removes it"
     finally:
@@ -724,8 +748,9 @@ def test_picture_caption_with_parts(h: H):
         pn = next(e for e in data["part_notes"] if e["part"] == sid[1])
         assert pn["pictures"] == [f"notes/{ref.file}"]
         base = tempfile.mkdtemp()
-        again = Scene.from_dict(h.sc.to_dict(base), base)
-        assert again.notes[0].board["items"][-1]["caption_parts"] == [sid[0]]
+        _file.save(h.sc, os.path.join(base, "again.mule"))
+        again = _file.open_scene(os.path.join(base, "again.mule"))[0]
+        assert _read.notes(again)[0].board["items"][-1]["caption_parts"] == [sid[0]]
         set_image_captions(h.v, {ref.file: ""})
         assert ref.caption_parts == [] and "caption_parts" not in json.dumps(note.board), "empty removes the parts too"
     finally:
@@ -988,7 +1013,6 @@ def test_board_fast_strokes_one_step_and_note_switch(h: H):
     """Strokes painted quickly one after another: into the note only after the pause, as one undo step, without the 3D view
     being rebuilt. If the note changes before that, the strokes still land in their own note."""
     from PySide6.QtCore import QEvent, Qt
-    from sketch_machine.scene import Note
     note, board = _open_board(h)
     try:
         board.set_paint_tool("pen")
@@ -1002,15 +1026,14 @@ def test_board_fast_strokes_one_step_and_note_switch(h: H):
         _settle(board)
         h.v._changed = orig
         assert len(note.board["items"]) == 3 and not rebuilt, (len(note.board.get("items", [])), rebuilt)
-        h.sc.undo()
-        assert not h.sc.note_by_id(note.id).board.get("items"), "one undo step for all three"
-        h.sc.redo()
-        other = Note("Other", np.array([2.0, 0.0, 0.0]))
-        h.sc.notes.append(other)
+        h.v.undo()
+        assert not _read.note(h.sc, note.id).board.get("items"), "one undo step for all three"
+        h.v.redo()
+        other = _new_note(h, "Other", [2.0, 0.0, 0.0])
         _board_drag(h, board, QPointF(0, 120), QPointF(50, 130), release=False)
         _board_send(h, board, QEvent.MouseButtonRelease, QPointF(50, 130), Qt.NoButton)
         board.show_note(h.v, other.id)
-        assert len(h.sc.note_by_id(note.id).board["items"]) == 4, "pending stroke stays in its note"
+        assert len(_read.note(h.sc, note.id).board["items"]) == 4, "pending stroke stays in its note"
         assert not other.board.get("items")
     finally:
         _close(h, board)
@@ -1061,5 +1084,111 @@ def test_hero_name_field_never_gets_stuck(h: H):
         shown()[0].setText("Corner")
         view._end_hero_edit()
         assert again.hero_name == "Corner", "editing continues"
+    finally:
+        _close(h, board)
+
+
+def test_hero_prompt_after_deleting_the_picture_on_the_open_board(h: H):
+    """Review G3: the board is open, the hero image on it already deleted, but not yet adopted. A prompt
+    for this camera (MCP set_hero_prompt) adopts first what is on the board – the camera then no longer exists:
+    False, nothing is written that the next adoption of the board would silently overwrite."""
+    from tests.test_brief_cameras import _hero_shot
+    from sketch_machine.note_board import ImageItem, board_for, set_hero_prompt
+    note = _note_scene(h)
+    _hero_shot(h, h.sc, "Cockpit")
+    board = board_for(h.v)
+    board.open(h.v, note.id)
+    h.pump(0.05)
+    try:
+        held = next(i for i in board.gscene.items() if isinstance(i, ImageItem) and i.hero)
+        board.gscene.removeItem(held)  # deleted, not yet adopted
+        assert not set_hero_prompt(h.v, "Cockpit", "Glider at dusk"), "prompt on a deleted image"
+        items = _read.note(h.sc, note.id).board.get("items", [])
+        assert not any(i.get("hero") for i in items), "the deletion on the board is not adopted"
+        assert "Glider at dusk" not in str(items)
+    finally:
+        _close(h, board)
+    _hero_shot(h, h.sc, "Cockpit")
+    board.open(h.v, note.id)
+    h.pump(0.05)
+    try:
+        assert set_hero_prompt(h.v, "Cockpit", "Glider at dusk")
+        held = next(i for i in board.gscene.items() if isinstance(i, ImageItem) and i.hero)
+        assert held.hero_prompt == "Glider at dusk", "the open board does not show the prompt"
+        board.commit()
+        assert next(i for i in _read.note(h.sc, note.id).board["items"] if i.get("hero"))["hero_prompt"] == \
+            "Glider at dusk", "adopting the board overwrote the prompt"
+    finally:
+        _close(h, board)
+    return "deleted: False; open: prompt on board and core"
+
+
+def test_two_open_boards_of_one_note_loose_nothing(h: H):
+    """Review G3: the same note is open twice (overlay and panel), on the panel there is something not yet
+    adopted. A dictation (MCP dictate_note) first adopts ALL open boards of the note: what was typed stays,
+    the dictation is added, both boards show both."""
+    from sketch_machine.note_board import TextBlock, add_dictated_text, board_for
+    note = _note_scene(h)
+    panel = h.w.note_panel
+    panel.show_note(h.v, note.id)
+    overlay = board_for(h.v)
+    overlay.open(h.v, note.id)
+    h.pump(0.05)
+    try:
+        assert panel.note_id == overlay.note_id == note.id
+        block = TextBlock("Am Panel getippt")
+        block.setPos(400, 300)
+        panel.gscene.addItem(block)
+        assert panel.edited()
+        add_dictated_text(h.v, _read.note(h.sc, note.id), "Diktiert")
+        texts = [i.get("text") for i in _read.note(h.sc, note.id).board["items"] if i["kind"] == "text"]
+        assert "Am Panel getippt" in texts and "Diktiert" in texts, texts
+        for b in (overlay, panel):
+            shown = [t.toPlainText() for t in b.gscene.items() if isinstance(t, TextBlock)]
+            assert "Am Panel getippt" in shown and "Diktiert" in shown, shown
+    finally:
+        _close(h, overlay)
+        panel.show_note(h.v, None)
+    return "both boards adopted, the dictation added"
+
+
+def _typed_and_saved(h: H, board, nid):
+    """Type a text into the board (not yet adopted: the text block is still being written), Ctrl+S on the board, open
+    the file again -> texts of the note in the file."""
+    import shutil
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    folder = tempfile.mkdtemp()
+    old = h.w.path
+    try:
+        h.w.path = os.path.join(folder, "getippt.mule")
+        board.view.setFocus()
+        board.add_text(QPointF(-300, -300), edit=True)
+        QTest.keyClicks(board.view, "Getippt, nicht uebernommen")  # (ASCII: QTest.keyClicks with an umlaut ends the process on Windows)
+        h.pump(0.05)
+        assert _read.note(h.sc, nid).board.get("items") is None or not any(
+            "Getippt" in i.get("text", "") for i in _read.note(h.sc, nid).board["items"]), "not yet adopted"
+        if not h.w.isActiveWindow():
+            h.w.activateWindow()
+            QApplication.setActiveWindow(h.w)
+            h.pump(0.05)
+        QTest.keyClick(QApplication.focusWidget() or board.view, Qt.Key_S, Qt.ControlModifier)
+        h.pump(0.1)
+        assert os.path.isfile(h.w.path), "Ctrl+S saved"
+        again = _file.open_scene(h.w.path)[0]
+        return [i.get("text", "") for i in (_read.note(again, nid).board or {}).get("items", [])]
+    finally:
+        h.w.path = old
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_save_takes_what_is_typed_in_the_large_board(h: H):
+    """Text typed in the large board, not yet adopted: Ctrl+S saves it with the file (saving went past the large board –
+    it looked for it in the wrong place)."""
+    note, board = _open_board(h)
+    try:
+        texts = _typed_and_saved(h, board, note.id)
+        assert any("Getippt, nicht uebernommen" in t for t in texts), texts
     finally:
         _close(h, board)

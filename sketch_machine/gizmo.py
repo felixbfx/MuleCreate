@@ -2,7 +2,7 @@
 (T, E) and a purple outer ring that always rotates around the view direction (R).
 
 Works on everything that fulfills the transform interface
-(pivot, local_axes, translate, rotate, scale, scale_axes), see scene.TransformSet.
+(pivot, local_axes, translate, rotate, scale, scale_axes, end_rigid, cancel), see core/gizmo_target.CoreTarget.
 """
 import math
 
@@ -231,9 +231,9 @@ class TransformGizmo:
         already applied ("applied") – so one can snap with Ctrl, even in the middle of a drag."""
         pivot = target.pivot().copy()
         axes = self.axes(target).copy()
-        if hasattr(target, "begin_rigid"):
-            target.in_drag = True  # in a gizmo drag only carry surfaces along rigidly (end() releases them again)
-        drag = {"handle": handle, "target": target, "pivot": pivot, "axes": axes,
+        # A drag belongs to the tool it began with: T/R/E during the drag choose the tool of the NEXT drag (one drag
+        # is one kind of movement – CoreTarget writes it from its start)
+        drag = {"handle": handle, "target": target, "pivot": pivot, "axes": axes, "tool": self.tool,
                 "center": self._screen(pivot), "last_pos": pos}
         if handle[0] == "axis":
             t = self._axis_param(pos, pivot, axes[:, handle[1]])
@@ -282,7 +282,7 @@ class TransformGizmo:
 
         if handle[0] == "plane":
             self._update_plane(drag, pos, snap)
-        elif self.tool == "translate" and handle[0] == "axis":
+        elif drag["tool"] == "translate" and handle[0] == "axis":
             axis = axes[:, handle[1]]
             t = self._axis_param(pos, pivot, axis)
             if self.point_snap is not None:  # V: grabbed point onto the target point (along the axis)
@@ -293,7 +293,7 @@ class TransformGizmo:
                     total = _snap(total, ws.snap_move * snap)
                 target.translate(axis * (total - drag["applied"]))
                 drag["applied"] = total
-        elif self.tool == "translate":
+        elif drag["tool"] == "translate":
             hit = self._view_plane_hit(pos, pivot)
             if self.point_snap is not None and drag["hit0"] is not None:  # V: free onto the target point
                 hit = drag["hit0"] + self.point_snap[1] - self.point_snap[0]
@@ -304,7 +304,7 @@ class TransformGizmo:
                     total = axes @ _snap(axes.T @ total, ws.snap_move * snap)
                 target.translate(total - drag["applied"])
                 drag["applied"] = total
-        elif self.tool == "rotate":
+        elif drag["tool"] == "rotate":
             angle = self._screen_angle_for(drag, pos)
             delta = (angle - drag["angle"] + math.pi) % (2 * math.pi) - math.pi
             axis = drag["view_axis"] if handle[0] == "view" else axes[:, handle[1]]
@@ -314,7 +314,7 @@ class TransformGizmo:
             total = _snap(drag["total"], math.radians(ws.snap_angle * snap)) if snap else drag["total"]
             target.rotate(rot_axis(axis, total - drag["applied"]), pivot)  # pivot from the drag start, otherwise it travels along
             drag["applied"] = total
-        elif self.tool == "scale" and handle[0] == "axis":
+        elif drag["tool"] == "scale" and handle[0] == "axis":
             i = handle[1]
             t = self._axis_param(pos, pivot, axes[:, i])
             if t is not None and abs(drag["t0"]) <= 1e-6:
@@ -328,7 +328,7 @@ class TransformGizmo:
                     factors[i] = f / drag["applied"]
                     target.scale(factors, axes, pivot)
                     drag["applied"] = f
-        elif self.tool == "scale":
+        elif drag["tool"] == "scale":
             d = pos - drag["last_pos"]
             drag["total"] *= math.exp((d.x() - d.y()) * 0.01)
             f = _snap_factor(drag["total"], ws.snap_scale * snap / 100) if snap else drag["total"]
@@ -343,7 +343,7 @@ class TransformGizmo:
             return
         ws, axes = self.vp.ws, drag["axes"]
         i, j = drag["handle"][1], drag["handle"][2]
-        if self.tool == "translate":
+        if drag["tool"] == "translate":
             total = hit - drag["hit0"]
             if self.point_snap is not None:  # V: in the plane of the two axes onto the target point
                 total = self.point_snap[1] - self.point_snap[0]
@@ -365,8 +365,15 @@ class TransformGizmo:
                 drag["applied"] = f
 
     def end(self):
+        """The drag is done: one undo step (CoreTarget.end_rigid)."""
         target = self._drag["target"] if self._drag else None
-        if target is not None and hasattr(target, "end_rigid"):
-            target.in_drag = False
-            target.end_rigid()  # rigidly carried surfaces follow their lines again
         self._drag = None
+        if target is not None:
+            target.end_rigid()
+
+    def cancel(self):
+        """Abort the drag: what it has written is taken back (CoreTarget.cancel), nothing is left half-moved."""
+        target = self._drag["target"] if self._drag else None
+        self._drag = None
+        if target is not None:
+            target.cancel()

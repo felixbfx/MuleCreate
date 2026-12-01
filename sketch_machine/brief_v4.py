@@ -1,7 +1,9 @@
 """Working method of a build brief (glider runs 004-006, handover 2026-11-09; swappable as a recipe since
 2026-11-16, recipes.py): per export Mule writes the content and the project document project.md, filled from the
-recipe's template, and installs the chosen recipe alongside (Mule's own: rules.md, levels.md, conductor.md, roles/,
-.claude/ with hooks and agent types, tools/vis_map, tools/sketch_overlay).
+recipe's template, and installs the chosen recipe alongside (Mule Default since v0.99.305: START_HERE.md, CONTRACT.md,
+LESSONS.md, lessons/, one-line CLAUDE.md / AGENTS.md / GEMINI.md, the measuring tools; Mule Legacy: rules.md,
+levels.md, conductor.md, roles/, .claude/ with hooks, agent types and skills, tools/vis_map, tools/sketch_overlay,
+tools/subd_topology).
 Work folder next to the brief (work_<name>): the run works there (review/, tools/, export/ ...); Mule adds it to
 permissions.additionalDirectories of the recipe's .claude/settings.json and offers it to the recipe as {{work_dir}}.
 
@@ -15,8 +17,8 @@ import shutil
 
 from . import paths, recipes
 
-PACKAGE_DIR = recipes.BUILTIN_DIR
-VERSION = recipes.default().version  # Mule's own recipe – raise it in brief_package/recipe.toml
+PACKAGE_DIR = recipes.BUILTIN_DIR  # Mule Legacy (id "default")
+VERSION = recipes.legacy().version  # Mule Legacy's package version – raise it in brief_package/recipe.toml
 PROJECT_FILE = "project.md"
 BINDING_WORDS = {"fixed": "fixed", "exact": "authoritative", "basis": "basis", "guide": "guide"}
 
@@ -72,8 +74,8 @@ def work_dir(folder):
 
 
 def recipe_of(folder):
-    """Recipe a brief folder was made with (lock file; briefs from before recipes: Mule's own). None if the brief
-    names none (a discussion brief) or that recipe is no longer installed – never silently another one."""
+    """Recipe a brief folder was made with (lock file; briefs from before recipes: Mule Legacy). None if the brief
+    names none (e.g. a discussion brief of an earlier Mule) or that recipe is no longer installed – never silently another one."""
     lock = recipes.read_lock(folder)
     return recipes.find(lock["id"]) if lock else None
 
@@ -93,12 +95,12 @@ def _tokens(folder, scene_name, work, recipe):
             "powershell": ps, "recipe_id": recipe.id, "recipe_version": recipe.version}
 
 
-def _write_package(folder, scene_name, work, fresh_conf, recipe):
+def _write_package(folder, scene_name, work, fresh_conf, recipe, merge=None):
     """The recipe into brief and work folder (fresh_conf: write its config anew - new brief - otherwise the run's
     settings stay). The work folder always gets review/, export/, tools/."""
     for sub in ("review", "export", "tools"):
         os.makedirs(os.path.join(work, sub), exist_ok=True)
-    written = recipes.install(recipe, folder, work, _tokens(folder, scene_name, work, recipe), fresh_conf)
+    written = recipes.install(recipe, folder, work, _tokens(folder, scene_name, work, recipe), fresh_conf, merge)
     sp = os.path.join(folder, ".claude", "settings.json")
     if ".claude/settings.json" in written:  # Claude Code: the run may write in the work folder
         with open(sp, encoding="utf-8") as fh:
@@ -106,6 +108,12 @@ def _write_package(folder, scene_name, work, fresh_conf, recipe):
         settings.setdefault("permissions", {})["additionalDirectories"] = [_slash(work)]
         with open(sp, "w", encoding="utf-8") as fh:
             json.dump(settings, fh, indent=2, ensure_ascii=False)
+        lock = recipes.read_lock(folder) or {}
+        if "brief/.claude/settings.json" in lock.get("hashes", {}):  # as installed = with the work folder
+            lock["hashes"]["brief/.claude/settings.json"] = recipes.file_hash(sp)
+            with open(os.path.join(folder, recipes.LOCK_FILE), "w", encoding="utf-8") as fh:
+                json.dump(lock, fh, indent=1, ensure_ascii=False)
+                fh.write("\n")
     old = os.path.join(folder, ".claude", "package_version")  # before recipes; the lock file replaces it
     if os.path.isfile(old):
         os.remove(old)
@@ -116,8 +124,12 @@ def install(folder, scene_name, recipe=None):
     """Recipe into the brief folder, create the work folder. Returns (written files relative to the brief, notice
     or None). With a running run: change nothing (notice). Review rounds ("builds on") do not go through here, but
     as feedback into the running run (review_round.py)."""
+    from . import kit_harvest
     recipe = recipe or recipes.default()
     work = work_dir(folder)
+    kit_harvest.register(folder, work, recipe.id)
+    if kit_harvest.harvest_all(recipe):  # what earlier runs taught the kits goes into this brief (2026-11-26)
+        recipe = recipes.find(recipe.id) or recipe  # its version may have moved up
     if running(folder, recipe):
         return [], (f"A run is already active in the work folder {work} - rules, roles and hooks were not "
                     "overwritten, only content (brief.md, project.md, images) is new.")
@@ -144,18 +156,20 @@ def changes_since(old, recipe=None):
 def update_package(folder, scene_name):
     """Review round into a running brief (user, 2026-11-16): if the recipe in the brief folder is older than the
     installed recipe of the same id, the newer one goes in - never another recipe. The run's settings (config,
-    keep files), work folder and content stay. -> {"old", "new", "files", "recipe"} or None."""
+    keep files), work folder and content stay; files the run changed itself are merged three-way (recipes.install,
+    2026-11-26). -> {"old", "new", "files", "recipe", "merge"} or None."""
     lock = recipes.read_lock(folder)
     if not lock:
-        return None  # no build brief (e.g. discussion): nothing to renew
+        return None  # no recipe in it (e.g. a discussion brief of an earlier Mule): nothing to renew
     recipe = recipes.find(lock["id"])
     if recipe is None:
         return None
     old = lock.get("version") or "unknown"
     if old != "unknown" and _version_key(old) >= _version_key(recipe.version):
         return None
-    files = _write_package(folder, scene_name, work_dir(folder), False, recipe)
-    return {"old": old, "new": recipe.version, "files": files, "recipe": recipe}
+    merge = []
+    files = _write_package(folder, scene_name, work_dir(folder), False, recipe, merge)
+    return {"old": old, "new": recipe.version, "files": files, "recipe": recipe, "merge": merge}
 
 
 def remove_old_core(folder):
@@ -191,7 +205,7 @@ def project_context(data, scene_name, folder, has_context=False, recipe=None):
         "recipe": {"id": recipe.id, "name": recipe.name, "version": recipe.version},
         "task_sentence": task.get("task") or "", "task_notes": task.get("notes") or "",
         "task_notes_quoted": "\n".join(f"> {l}" if l.strip() else ">" for l in notes),
-        "look": _look(task), "round_map": rows,
+        "round_map": rows,
         "focus": {"count": len(focus.get("ids") or ()), "parts": [{"id": s["id"], "name": s["name"]}
                                                                    for s in focus.get("selected") or ()]}
         if focus else None,
@@ -205,11 +219,6 @@ def project_context(data, scene_name, folder, has_context=False, recipe=None):
         "uncaptioned": sum(len(n.get("uncaptioned") or ()) for n in data.get("notes", []) + [pn]),
         "videos": sum(len(n.get("videos") or ()) for n in data.get("notes", []) + [pn]),
     }
-
-
-def _look(task):
-    from .brief import TASK_LOOK
-    return TASK_LOOK in (task.get("parts") or [])
 
 
 def project_md(data, scene_name, folder, has_context=False, recipe=None):

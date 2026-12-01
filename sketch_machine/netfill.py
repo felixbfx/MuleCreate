@@ -18,7 +18,7 @@ DENSITY = 100  # net points along the size of the surface (spacing = size / DENS
 
 import scipy.sparse as sparse
 from scipy.sparse.linalg import splu
-from scipy.spatial import Delaunay
+from scipy.spatial import Delaunay, cKDTree
 
 _DOMAINS = {}
 
@@ -54,7 +54,9 @@ class Domain:
         if len(inner):
             inner = inner[_inside(inner, rest)]
             if len(inner):
-                d = np.min(np.linalg.norm(inner[:, None] - bpts[None], axis=2), axis=1)
+                # (distance to the nearest border point via a search tree: before, every point against every border point -
+                # a ~50 MB array per net, several seconds when opening the harbor scene)
+                d = cKDTree(bpts).query(inner)[0]
                 inner = inner[d > 0.45 * h]
         self.nb = len(bpts)
         self.points = np.vstack([bpts, inner])

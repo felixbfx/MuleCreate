@@ -5,6 +5,7 @@ import os
 import tempfile
 
 
+from tests import core_build as ka
 from tests.harness import H
 from tests.test_brief_content import _scene
 from sketch_machine import brief, brief_ai
@@ -19,7 +20,7 @@ RESULT = {"summary": "A glider with folding wings.\nSecond line.",
 
 def _folder(h):
     sc = _scene(h)
-    sc.brief_task = {"task": "Build wing"}
+    ka.task(sc, {"task": "Build wing"})
     folder = tempfile.mkdtemp()
     brief.export(sc, h.v, folder, "ki")
     return folder
@@ -48,14 +49,14 @@ def test_clarified_points_in_the_brief(h: H):
 
 def test_merging_clarified_and_removing_entirely(h: H):
     old = {"summary": "S", "answers": [{"question": "A?", "answer": "1"}]}
-    was = [{"question": "A?", "answer": "1"}]
+    what = [{"question": "A?", "answer": "1"}]
     assert brief_ai.merge_clarified(old, "", [("a? ", "2")]) == {
-        "summary": "S", "answers": [{"question": "a?", "answer": "2"}], "history": was}, "replaced goes into the history"
+        "summary": "S", "answers": [{"question": "a?", "answer": "2"}], "history": what}, "replaced goes into the history"
     assert brief_ai.merge_clarified(old, "", [("A?", "1")]) == old, "same answer: no history"
-    assert brief_ai.merge_clarified(old, "", [], drop=["A?"]) == {"summary": "S", "answers": [], "history": was}
-    assert brief_ai.merge_clarified(old, "T", []) == {"summary": "T", "answers": was, "history": [
+    assert brief_ai.merge_clarified(old, "", [], drop=["A?"]) == {"summary": "S", "answers": [], "history": what}
+    assert brief_ai.merge_clarified(old, "T", []) == {"summary": "T", "answers": what, "history": [
         {"question": "Earlier summary", "answer": "S"}]}
-    assert brief_ai.merge_clarified({"answers": [], "history": was}, "", [("B?", "x")])["history"] == was
+    assert brief_ai.merge_clarified({"answers": [], "history": what}, "", [("B?", "x")])["history"] == what
     assert brief_ai.merge_clarified({}, "", [], drop=["A?"]) == {}, "nothing: empty"
     folder = _folder(h)
     # history: only a reference in the core, in full in clarified_history.md

@@ -4,20 +4,19 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
-from sketch_machine.scene import NullObject
 from tests.harness import H
 
 
 def _strokes(h, n=5):
+    """n stroke objects in the core (tests/core_build.py) -> their ids."""
+    from tests import core_build as ka
     h.new_scene()
-    sc = h.sc
     out = []
     for k in range(n):
-        st = sc.new_stroke()
-        st.name = f"S{k}"
-        sc.add_curve(np.linspace([k, 0, 0], [k, 0, 1], 6), None)
-        out.append(st)
-    h.v._changed()
+        oid = ka.object(h, name=f"S{k}", parent=None)
+        ka.line(h, oid, np.linspace([k, 0, 0], [k, 0, 1], 6))
+        out.append(oid)
+    ka.done(h)
     h.pump(0.05)
     return out
 
@@ -38,28 +37,30 @@ def test_shift_click_after_rebuild(h: H):
     o.rebuild()
     o.expandAll()
     h.pump(0.05)
-    _click(o, _row(o, sts[2].id))
+    _click(o, _row(o, sts[2]))
     h.pump(0.05)
     o.rebuild()  # as after every change
     h.pump(0.05)
-    _click(o, _row(o, sts[3].id), Qt.ShiftModifier)
+    _click(o, _row(o, sts[3]), Qt.ShiftModifier)
     h.pump(0.05)
     chosen = set(h.v.selection)
-    assert chosen == {sts[2].id, sts[3].id}, f"Shift+click selected {sorted(h.sc.object_by_id(i).name for i in chosen)}"
+    assert chosen == {sts[2], sts[3]}, f"Shift+click selected {sorted(h.sc.core.objects[i].name for i in chosen)}"
 
 
-def test_alt_g_with_focus_in_the_outliner(h: H):
+def test_old_g_with_focus_in_the_outliner(h: H):
     sts = _strokes(h, 3)
     o = h.w.outliner
-    h.v.selection = [sts[0].id, sts[1].id]
+    h.v.selection = [sts[0], sts[1]]
     o.setFocus()
     h.pump(0.02)
-    n = len(h.sc.nulls)
+    core = h.sc.core
+    nulls = lambda: [x.id for x in core.objects.values() if x.kind == "null"]
+    n = len(nulls())
     QTest.keyClick(o, Qt.Key_G, Qt.AltModifier)
     h.pump(0.05)
-    assert len(h.sc.nulls) == n + 1, "Alt+G creates a null"
-    null = h.sc.nulls[-1]
-    assert isinstance(null, NullObject) and sts[0].parent == null.id and sts[1].parent == null.id
+    assert len(nulls()) == n + 1, "Alt+G creates a null"
+    nid = nulls()[-1]
+    assert core.objects[sts[0]].parent == nid and core.objects[sts[1]].parent == nid
 
 
 def _space_key(h, key):
@@ -73,18 +74,19 @@ def _space_key(h, key):
 
 def test_space_b_new_stroke_object_in_the_group(h: H):
     sts = _strokes(h, 2)
-    h.v.selection = [sts[0].id]
-    h.v.create_null("null")
-    null = h.sc.nulls[-1]
-    n = len(h.sc.strokes)
-    h.v.selection = [null.id]
+    h.v.selection = [sts[0]]
+    nid = h.v.create_null("null")
+    core = h.sc.core
+    strokes = lambda: [x.id for x in core.objects.values() if x.kind == "lines"]
+    n = len(strokes())
+    h.v.selection = [nid]
     _space_key(h, Qt.Key_B)
-    assert len(h.sc.strokes) == n + 1, "Space+B creates a stroke object"
-    new = h.sc.strokes[-1]
-    assert new.parent == null.id and h.sc.active_stroke is new, "in the selected null, becomes active"
+    assert len(strokes()) == n + 1, "Space+B creates a stroke object"
+    new = strokes()[-1]
+    assert core.objects[new].parent == nid and h.sc.active_object == new, "in the selected null, becomes active"
     h.v.selection = []
     _space_key(h, Qt.Key_B)
-    assert h.sc.strokes[-1].parent == null.id, "without selection: in the group of the active stroke object"
+    assert core.objects[strokes()[-1]].parent == nid, "without selection: in the group of the active stroke object"
 
 
 def test_multi_mode_frame(h: H):
@@ -103,17 +105,15 @@ def test_multi_mode_frame(h: H):
 
 def test_gizmo_jumps_to_the_inserted_point(h: H):
     """Ctrl+click inserts a point: afterwards the gizmo sits on it, not on the previously selected point."""
-    from sketch_machine import components
+    from tests import core_build as ka
     h.new_scene()
-    sc = h.sc
-    st = sc.new_stroke()
-    sc.add_curve(np.linspace([0, 0, 0], [4, 0, 0], 41), None)
-    c = st.curves[-1]
-    h.v._changed()
+    oid = ka.object(h)
+    lid = ka.line(h, oid, np.linspace([0, 0, 0], [4, 0, 0], 41))
+    ka.done(h)
     h.camera([2, 0, 0], 8, [0.0, 1.0, 0.02])
     h.edit_mode("point")
-    ks = components.knots(c)
-    h.v._apply_selection((), (), "replace", pts=[("pt", st.id, c.id, ks[-1])])
+    ks = ka.Ref(h, oid, lid).node()
+    h.v._apply_selection((), (), "replace", pts=[("pt", oid, lid, ks[-1])])
     first = h.v.transform_target.pivot().copy()
     h.v._insert_point(h.scr([1.0, 0.0, 0.0]))
     h.v._changed()

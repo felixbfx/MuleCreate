@@ -3,14 +3,14 @@ This is a Sketch Brief from Mule, a 3D sketching tool. What is sketched may be a
 {{^live}}Work folder: `{{work_dir}}` (review/, tools/, export/ – everything the run writes goes there).{{/live}}{{#live}}Live from Mule (no export folder): the package files and the work folder come with an export.{{/live}}
 
 ## Goal of this round – what „done“ means
-- **Goal:** {{#task_sentence}}proposed from the task: {{task_sentence}} – {{/task_sentence}}the artist confirms it as key `goal`.
+- **Goal:** {{#task_sentence}}proposed from the task: {{task_sentence}} – {{/task_sentence}}the artist confirms it as key `goal`. Every round – this one and every review round – writes its goal as checkable criteria in `review/goal_<round>.md` (rule 16, `conductor.md`, 'Goal of a round'); that file is the measure of this round.
 - **Level:** the level in gate.conf (Mule's default `study`), confirmed as key `level`; the artist changes it any time with a line `SET: level=scout|study|final`.
 - **Done only when all hold, each shown with a picture:**
   1. every work line of the goal passes its „fails if …“ criterion in its camera and state;
   2. every unit's picture targets are reached, or its two QC rounds are used up and the open targets are listed;
   3. no veto is open, and the last QC of every unit says `VERDICT: PASS` – or, after its rounds are used up (rule 15), its open points are listed – a failure against the artist's words or drawing is never closed: it heads the artist's list;
   4. every `DEPART:`, `BREAK:`, open QC point, stand-in decision, open `ASSUMED` entry and open question is listed for the artist with a picture;
-  5. the four-group report is written, and a fresh QC (`UNIT: ROUND`) passed the whole goal in `review/round_report.md`.
+  5. this round's own round QC (`UNIT: ROUND`, `review/round_qc_<round>.md`) judged every goal criterion in every unit it covers, and the round report `review/round_report_<round>.md` opens with `GOAL REACHED` or `GOAL NOT REACHED – <criteria>` as that QC found it.
 - **When done:** stop and report. Start nothing outside the goal; propose the next step. If the goal cannot be reached, say which criterion fails, with a picture.
 
 ## Round map – what this round touches
@@ -41,7 +41,7 @@ No focus and no binding set in Mule: the first round fills this map (keys `goal`
 {{/cameras_default}}
 - **Tools and methods of the artist:** {{#artist_tools_noted}}as the project note in `brief.md` or the task notes say; {{/artist_tools_noted}}if it names none, ask in the first round which software is at hand and what it is used for (rule 12).
 - **Delivered:** formats, where, which files are never overwritten – settled in the first round.
-- **Precedence:** sketch and notes > photos in the notes > generated images.
+- **Who answers what** (rule 9): where and what shape – sketch and blockout. How it looks and how it is made – the look pictures the artist approved, read with the artist's marks and captions on them. How real things work – photos. The artist's words stand above all three.
 - **Workflow bible** of earlier Mule projects: `{{bible}}` – suggestions, never rules; builders may look up their topic there (rule 12 first).
 
 ## Task (set by the artist on export)
@@ -56,10 +56,6 @@ The artist set no task sentence on export – the first round works out the goal
 **Artist's notes for this task** (they win over a note in the scene; point out the conflict):
 {{task_notes_quoted}}
 {{/task_notes_quoted}}
-{{#look}}
-
-**Look images first:** before anything is built, a helper generates images from the hero cameras and the artist picks (see „Look images“ in `brief.md`).
-{{/look}}
 
 ## First round – pictures to open
 - the hero pictures `views/hero_*.png`{{#hero_count}} ({{hero_count}}){{/hero_count}}

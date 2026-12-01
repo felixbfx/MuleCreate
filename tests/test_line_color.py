@@ -3,21 +3,31 @@ pencil stays; convert via right-click."""
 import numpy as np
 
 from sketch_machine.i18n import tr
+from sketch_machine.core import read
+from tests import core_build as ka
 from tests.harness import H
+
+
+class _Line(ka.Ref):
+    """A line of the core with style and colour as read NOW (read.style, read.color)."""
+
+    @property
+    def color(self):
+        return read.color(self.line)
+
+    @property
+    def style(self):
+        return read.style(self.line)
 
 
 def _two_lines(h: H):
     h.new_scene()
-    sc = h.sc
-    sc.new_stroke()
-    sc.add_curve(np.linspace([0, 0, 0], [1, 0, 0], 8), None)
-    brush = sc.curves[-1]
-    brush.style, brush.color = "brush", (0.8, 0.1, 0.1)
-    sc.add_curve(np.linspace([0, 0, 1], [1, 0, 1], 8), None)
-    pencil = sc.curves[-1]
-    stroke = sc.owner_of(brush)
+    oid = ka.object(h)
+    brush = _Line(h, oid, ka.line(h, oid, np.linspace([0, 0, 0], [1, 0, 0], 8), style="brush", color=(0.8, 0.1, 0.1)))
+    pencil = _Line(h, oid, ka.line(h, oid, np.linspace([0, 0, 1], [1, 0, 1], 8)))
+    ka.done(h)
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", stroke.id, brush.id), ("line", stroke.id, pencil.id)]
+    h.v.edge_selection = [("line", oid, brush.id), ("line", oid, pencil.id)]
     return brush, pencil
 
 
@@ -31,45 +41,46 @@ def test_apply_colors_selected_brush_lines_pencil_stays(h: H):
         assert brush.color == (0.8, 0.1, 0.1), "choosing a color alone recolors nothing"
         assert h.v.apply_color((0.1, 0.3, 0.9))
         assert brush.color == (0.1, 0.3, 0.9) and pencil.color is None and pencil.style == "pencil"
-        assert any(tr("Bleistift").lower() in m.lower() for m in msgs), msgs
-        h.sc.undo()
-        brush2 = next(c for c in h.sc.curves if c.id == brush.id)
-        assert brush2.color == (0.8, 0.1, 0.1), "one undo step for the recoloring"
+        assert any(tr("pencil").lower() in m.lower() for m in msgs), msgs
+        h.v.undo()
+        assert brush.color == (0.8, 0.1, 0.1), "one undo step for the recoloring"
     finally:
         h.v.status_changed.disconnect(msgs.append)
 
 
 def test_apply_colors_selected_surfaces_and_lines_in_one_step(h: H):
-    from tests.test_undo_speed import _two_patches
-    sc, st, patches = _two_patches(h)
-    line_ = st.curves[0]
-    line_.style, line_.color = "brush", (0.8, 0.1, 0.1)
-    patches[1].aid = False
+    h.new_scene()
+    oid = ka.object(h)
+    sq = [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1], [0, 0, 0]]
+    lids = [ka.line(h, oid, np.linspace(p, q, 6)) for p, q in zip(sq[:-1], sq[1:])]
+    sq2 = [[2, 0, 0], [3, 0, 0], [3, 0, 1], [2, 0, 1], [2, 0, 0]]
+    lids2 = [ka.line(h, oid, np.linspace(p, q, 6)) for p, q in zip(sq2[:-1], sq2[1:])]
+    fids = [ka.curve_surface(h, oid, lids), ka.curve_surface(h, oid, lids2)]
+    line_ = _Line(h, oid, ka.line(h, oid, np.linspace([0, 0, 2], [1, 0, 2], 8), style="brush", color=(0.8, 0.1, 0.1)))
+    other = _Line(h, oid, ka.line(h, oid, np.linspace([0, 0, 3], [1, 0, 3], 8)))
+    ka.done(h)
+    core = h.sc.core
+    tint = lambda fid: read.find(core, fid)[1].settings.get("tint")
+    geo0 = core.objects[oid].geo
     h.edit_mode("face")
-    h.v.selection = [f.id for f in patches]
-    h.v.edge_selection = [("line", st.id, line_.id), ("line", st.id, st.curves[1].id)]
+    h.v.selection = list(fids)
+    h.v.edge_selection = [("line", oid, line_.id), ("line", oid, other.id)]
     h.v._changed()
-    rows = [c.color for c in patches[0].curves]
     assert h.v.apply_color((0.2, 0.5, 0.7))
-    assert all(f.tint == (0.2, 0.5, 0.7) for f in patches), "both surfaces colored"
-    assert line_.color == (0.2, 0.5, 0.7) and st.curves[1].color is None, "brush line yes, pencil no"
-    assert [c.color for c in patches[0].curves] == rows, "the shape of the surface (grid rows) stays untouched"
-    sc.undo()
-    h.v._changed()
-    assert all(f.tint is None for f in sc.surfaces), "one undo step for everything"
-    assert sc.curve_by_id(line_.id).color == (0.8, 0.1, 0.1)
-    h.v.selection = [f.id for f in sc.surfaces]
-    h.v.edge_selection = []
-    assert h.v.apply_color((0.2, 0.5, 0.7)) and h.v.apply_color(reset=True)
-    assert all(f.tint is None for f in sc.surfaces), "Shift+click: tint back to the material"
+    assert all(tuple(tint(f)) == (0.2, 0.5, 0.7) for f in fids), "both surfaces colored"
+    assert line_.color == (0.2, 0.5, 0.7) and other.color is None, "brush line yes, pencil no"
+    assert np.array_equal(core.objects[oid].geo.P, geo0.P), "the shape stays untouched"
+    h.v.undo()
+    assert all(tint(f) is None for f in fids), "one undo step for everything"
+    assert line_.color == (0.8, 0.1, 0.1)
 
 
 def test_apply_without_selection_does_nothing(h: H):
     brush, pencil = _two_lines(h)
     h.v.edge_selection = []
-    n = len(h.sc._undo)
+    n = len(h.sc.core._undo)
     assert not h.v.apply_color((0.1, 0.2, 0.9))
-    assert len(h.sc._undo) == n and brush.color == (0.8, 0.1, 0.1)
+    assert len(h.sc.core._undo) == n and brush.color == (0.8, 0.1, 0.1)
 
 
 def test_button_in_color_picker_only_in_edit(h: H):
@@ -101,13 +112,13 @@ def test_color_in_draw_mode_recolors_nothing(h: H):
 def test_right_click_converts_pencil_to_brush_and_back(h: H):
     brush, pencil = _two_lines(h)
     h.v.set_paint_color((0.2, 0.6, 0.3))
-    pid_before = dict(pencil.pids or {})
+    rows = pencil.line.idx.copy()
     pts = pencil.points.copy()
     h.v.convert_lines("brush")
     assert pencil.style == "brush" and pencil.color == (0.2, 0.6, 0.3)
     assert brush.color == (0.8, 0.1, 0.1), "already brush: keeps its color"
-    assert np.array_equal(pencil.points, pts) and dict(pencil.pids or {}) == pid_before, "shape and points stay"
+    assert np.array_equal(pencil.points, pts) and np.array_equal(pencil.line.idx, rows), "shape and points stay"
     h.v.convert_lines("pencil")
     assert pencil.style == brush.style == "pencil" and pencil.color is None and brush.color is None
-    h.sc.undo()
-    assert {c.style for c in h.sc.curves} == {"brush"}
+    h.v.undo()
+    assert {brush.style, pencil.style} == {"brush"}

@@ -42,8 +42,8 @@ def merge_clarified(old, summary="", answers=(), drop=()):
 
 
 def write_clarified(folder, summary, answers, json_too=True, history=()):
-    """Write the confirmed summary and clarified questions into the brief - right after the core, before the
-    reference material, at the end of core.md (read again at the start of each session) and into brief.json under
+    """Write the confirmed summary and clarified questions into the brief - right after the head of brief.md, before
+    the reference material - and into brief.json under
     "clarified". answers: [(question, answer | "decide" | None)]; None = ignored. history: [(question, answer)], what
     no longer applies - only as a pointer in the brief, in full in HISTORY_FILE.
     The section is rewritten completely each time; without content it is dropped."""
@@ -68,7 +68,7 @@ def write_clarified(folder, summary, answers, json_too=True, history=()):
     if history:
         with open(hpath, "w", encoding="utf-8") as fh:
             fh.write("\n".join(["# Clarified earlier – no longer applies", "",
-                                "Oldest first. What applies now is in brief.md and core.md under "
+                                "Oldest first. What applies now is in brief.md under "
                                 f"„{SECTION[3:]}“.", "", *[f"- {q} → {a}" for q, a in history]]) + "\n")
     elif os.path.isfile(hpath):
         os.remove(hpath)
@@ -87,16 +87,6 @@ def write_clarified(folder, summary, answers, json_too=True, history=()):
     md[at:at] = lines
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(md) + "\n")
-    cpath = os.path.join(folder, brief.CORE_FILE)
-    if os.path.isfile(cpath):
-        with open(cpath, encoding="utf-8") as fh:
-            core = fh.read().splitlines()
-        if SECTION in core:
-            core = core[:core.index(SECTION)]
-        while core and not core[-1].strip():
-            core.pop()
-        with open(cpath, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(core + ([""] + lines if lines else [])).rstrip("\n") + "\n")
     jpath = os.path.join(folder, "brief.json")
     if json_too and os.path.isfile(jpath):
         with open(jpath, encoding="utf-8") as fh:

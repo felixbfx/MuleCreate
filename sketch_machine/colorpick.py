@@ -129,9 +129,9 @@ class ColorPopup(QWidget):
         self.row.setSpacing(4)
         lay.addLayout(self.row)
         self.buttons = []
-        self.apply_button = QPushButton(tr("Anwenden"))
-        self.apply_button.setToolTip(tr("Gewählte Flächen und Pinsellinien in dieser Farbe färben (Bleistiftlinien "
-                                        "bleiben) · Shift+Klick: Färbung der Flächen zurücksetzen"))
+        self.apply_button = QPushButton(tr("Apply"))
+        self.apply_button.setToolTip(tr("Color the selected surfaces and brush lines with this color (pencil lines "
+                                        "stay) · Shift+click: reset the surfaces' color"))
         self.apply_button.setStyleSheet(
             f"QPushButton {{ background: {ui.PANEL}; border: 1px solid {ui.LINE}; border-radius: 3px; padding: 4px 10px; }}"
             f"QPushButton:hover {{ border: 1px solid {ui.ACCENT}; }}")

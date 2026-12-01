@@ -3,6 +3,7 @@ id = "mule_image"
 name = "Mule Image"
 version = "v0.1"
 author = "Mule Create"
+summary = "Look pictures from the hero cameras before 3D – nothing is built."
 description = "Look pictures before 3D: ready prompts per hero camera, close views first, then wide views. Works by hand in a chat or with Claude and an image tool. Nothing is built."
 made_for = ["environments", "objects", "creatures", "vehicles", "buildings"]
 size = "any"
@@ -15,7 +16,6 @@ changes = "CHANGES.md"
 start = "templates/start.md"
 project = "templates/project.md"
 brief_head = "templates/brief_head.md"
-look = "templates/look.md"
 
 [files]
 "CLAUDE.md" = "brief/CLAUDE.md"

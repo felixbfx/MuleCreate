@@ -1,5 +1,6 @@
 """Note octopus: arms from the anchor point of a note to further similar parts – drag (Shift) or add the
-selection, visible only on the selected note (curved, magenta), saved, undo, in the Sketch Brief."""
+selection, visible only on the selected note (curved, magenta), saved, undo, in the Sketch Brief. Parts are
+ids of the core (a panel is the fill surface of its square); notes are read with read.note."""
 import json
 import os
 import tempfile
@@ -7,26 +8,56 @@ import tempfile
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
 
+from tests import core_build as ka
 from tests.harness import H, expected_failure
 from tests.test_material import _square
 from sketch_machine import theme
-from sketch_machine.scene import Note, NoteAnchor, NoteMember, Scene
+from sketch_machine.core import file, read, notes
 
 
 def _octopus_scene(h: H):
-    """Three panels side by side, one note points to the first."""
+    """Three panels side by side, one note points to the first -> (note, [ids of the panels])."""
     h.new_scene()
-    panels = [_square(h, y=0.0, x0=x0, size=2.0) for x0 in (-4.0, -1.0, 2.0)]
+    panels = [_square(h, y=0.0, x0=x0, size=2.0)[1] for x0 in (-4.0, -1.0, 2.0)]
+    from tests.test_notes import _new_note
     for k, s in enumerate(panels, 1):
-        s.name = f"Panel {k}"
-    note = Note("Panel", np.array([-3.0, 1.2, 1.0]))
-    note.anchors.append(NoteAnchor(np.array([-3.0, 0.0, 1.0])))
-    h.sc.notes.append(note)
+        h.v.rename(s, f"Panel {k}")
+    note = _new_note(h, "Panel", [-3.0, 1.2, 1.0], anchors=[notes.anchor([-3.0, 0.0, 1.0])])
     h.v.set_notes_mode(True)
     h.v.ws.active_note = note.id
     h.camera([0.0, 0.0, 1.0], 11, [0.0, 0.9, 0.35])
     h.grab()
     return note, panels
+
+
+def _arms(h, note, *arms):
+    """Arms (obj, point) onto the first anchor of the note - one undo step."""
+    notes.arms_attached(h.sc.core, note.id, 0, [notes.arm(obj, None, point) for obj, point in arms])
+    ka.done(h)
+
+
+def _undo(h):
+    h.sc.core.undo()
+    h.v._changed()
+
+
+def _redo(h):
+    h.sc.core.redo()
+    h.v._changed()
+
+
+def _first(h):
+    return read.notes(h.sc)[0]
+
+
+def _last_line(h):
+    """(line object, line) of the first line of the last line object (the square of panel 3)."""
+    o = read.line_objects(h.sc.core)[-1]
+    return o, o.geo.lines[0]
+
+
+def _object_from(h, fid):
+    return read.find(h.sc.core, fid)[0].id
 
 
 def _magenta(img):
@@ -62,18 +93,18 @@ def test_drag_arm_with_shift_undo_redo(h: H):
         h.grab()
         h.stroke([end, h.scrf([0.0, 0.0, 1.0])], mods=Qt.ShiftModifier)
         members = note.anchors[0].members
-        assert len(members) == 1 and members[0].obj_id == panels[1].id, [m.obj_id for m in members]
+        assert len(members) == 1 and members[0].obj_id == panels[1], [m.obj_id for m in members]
         assert members[0].curve_id is None and np.allclose(members[0].point, [0.0, 0.0, 1.0], atol=0.1)
         assert np.allclose(note.anchors[0].point, [-3.0, 0.0, 1.0]), "anchor stays where it was"
         h.grab()
         end = h.v.notes_tool._screen[note.id]["anchors"][0][1]
         h.stroke([end, h.scrf([0.0, 0.0, 1.0])], mods=Qt.ShiftModifier)
         assert len(note.anchors[0].members) == 1, "the same part only once"
-        h.sc.undo()
-        again = h.sc.notes[0]
+        _undo(h)
+        again = _first(h)
         assert not again.anchors[0].members, "Ctrl+Z takes the arm back"
-        h.sc.redo()
-        assert len(h.sc.notes[0].anchors[0].members) == 1, "Ctrl+Y brings it back"
+        _redo(h)
+        assert len(_first(h).anchors[0].members) == 1, "Ctrl+Y brings it back"
     finally:
         h.v.set_notes_mode(False)
 
@@ -84,9 +115,7 @@ def test_arms_only_on_selected_note_curved_magenta(h: H):
     removes the arm."""
     note, panels = _octopus_scene(h)
     try:
-        note.anchors[0].members += [NoteMember(panels[1].id, None, np.array([0.0, 0.0, 1.0])),
-                                    NoteMember(panels[2].id, None, np.array([3.0, 0.0, 1.0]))]
-        h.v._changed()
+        _arms(h, note, (panels[1], [0.0, 0.0, 1.0]), (panels[2], [3.0, 0.0, 1.0]))
         dot = h.grab()
         assert not h.v.notes_tool._screen[note.id]["members"], "only note selected: no arms yet"
         assert 3 < _magenta(dot) < 60, ("anchor point with octopus magenta with ring", _magenta(dot))
@@ -107,8 +136,8 @@ def test_arms_only_on_selected_note_curved_magenta(h: H):
         h.move(end)
         assert h.v.notes_tool.hover == ("member", note.id, (0, 1)), h.v.notes_tool.hover
         h.key(Qt.Key_Delete)
-        assert [m.obj_id for m in h.sc.notes[0].anchors[0].members] == [panels[1].id], "Del on the ring: only this arm"
-        assert h.sc.notes, "the note itself stays"
+        assert [m.obj_id for m in _first(h).anchors[0].members] == [panels[1]], "Del on the ring: only this arm"
+        assert read.notes(h.sc), "the note itself stays"
     finally:
         h.v.set_notes_mode(False)
 
@@ -118,24 +147,24 @@ def test_add_selection_to_octopus_and_save(h: H):
     and loaded with new ids."""
     note, panels = _octopus_scene(h)
     try:
-        line = h.sc.strokes[-1].curves[0]
-        h.v.ws.selection = [panels[1].id, panels[2].id]
-        h.v.ws.edge_selection = [("line", h.sc.strokes[-1].id, line.id)]
+        o, line = _last_line(h)
+        h.v.ws.selection = [panels[1], panels[2]]
+        h.v.ws.edge_selection = [("line", o.id, line.id)]
         added = h.v.notes_tool.add_selection(note.id, 0)
         members = note.anchors[0].members
         assert added == 3 and len(members) == 3, [(m.obj_id, m.curve_id) for m in members]
         assert members[0].point[0] < 0.0, "end of the arm: spot of panel 2 nearest to the anchor (left edge)"
-        assert members[2].curve_id == line.id and members[2].obj_id == h.sc.strokes[-1].id
+        assert members[2].curve_id == line.id and members[2].obj_id == o.id
         assert h.v.notes_tool.add_selection(note.id, 0) == 0, "nothing twice"
         path = os.path.join(tempfile.mkdtemp(), "krake.sketch.json")
-        h.sc.save(path)
-        loaded = Scene.load(path)[0]
-        got = loaded.notes[0].anchors[0].members
-        names = [loaded.object_by_id(m.obj_id).name for m in got]
-        assert names == ["Panel 2", "Panel 3", h.sc.strokes[-1].name], names
-        assert got[2].curve_id is not None and loaded.curve_by_id(got[2].curve_id) is not None, "line linked anew"
-        h.sc.undo()
-        assert not h.sc.notes[0].anchors[0].members, "add selection = one undo step"
+        file.save(h.sc, path)
+        loaded = file.open_scene(path)[0]
+        got = read.notes(loaded)[0].anchors[0].members
+        names = [read.name(loaded.core, m.obj_id) for m in got]
+        assert names == ["Panel 2", "Panel 3", o.name], names
+        assert got[2].curve_id is not None and read.line(loaded.core, got[2].curve_id) is not None, "line linked anew"
+        _undo(h)
+        assert not _first(h).anchors[0].members, "add selection = one undo step"
     finally:
         h.v.ws.selection, h.v.ws.edge_selection = [], []
         h.v.set_notes_mode(False)
@@ -147,8 +176,7 @@ def test_brief_names_members_index_and_deleted(h: H):
     from sketch_machine import brief
     note, panels = _octopus_scene(h)
     try:
-        note.anchors[0].members += [NoteMember(panels[1].id, None, np.array([0.0, 0.0, 1.0])),
-                                    NoteMember(panels[2].id, None, np.array([3.0, 0.0, 1.0]))]
+        _arms(h, note, (panels[1], [0.0, 0.0, 1.0]), (panels[2], [3.0, 0.0, 1.0]))
         folder = tempfile.mkdtemp()
         brief.export(h.sc, h.v, folder, "krake")
         md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
@@ -166,19 +194,19 @@ def test_brief_names_members_index_and_deleted(h: H):
         h.v.set_notes_mode(False)
         h.camera([0.0, 0.0, 1.0], 11, [0.0, 0.9, 0.35])
         plain = h.v.clean_image()
-        faint = h.v.clean_image(faint=[panels[2].id])
-        strong = h.v.clean_image(select=[panels[2].id])
+        faint = h.v.clean_image(faint=[panels[2]])
+        strong = h.v.clean_image(select=[panels[2]])
         assert 0 < _diff(plain, faint) < _diff(plain, strong), (_diff(plain, faint), _diff(plain, strong))
         # deleted: the pre-check reports it, the brief no longer names it
-        h.sc.checkpoint()
-        h.sc.surfaces.remove(panels[2])
-        h.v._changed()
+        o3 = read.find(h.sc.core, panels[2])[0]  # the surface goes, the arm to it stays (removed from under it)
+        h.sc.core.write(o3.id, surfaces=tuple(f for f in o3.surfaces if f.id != panels[2]))
+        ka.done(h)
         data = brief.analyse(h.sc)
         points = brief.precheck(h.sc, data)["points"]
         assert any(("Notizkrake" in p and "Gelöschtes" in p) or "deleted" in p.lower() for p in points), points
         assert [m["name"] for m in data["notes"][0]["anchors"][0]["members"]] == ["Panel 2"]
         h.v.set_notes_mode(True)
-        h.v.ws.active_note, h.v.ws.active_anchor = h.sc.notes[0].id, (h.sc.notes[0].id, 0)
+        h.v.ws.active_note, h.v.ws.active_anchor = _first(h).id, (_first(h).id, 0)
         h.v._changed()
         h.grab()
         assert len(h.v.notes_tool._screen[note.id]["members"]) == 2, "deleted member stays visible, dashed"
@@ -191,12 +219,11 @@ def test_selected_note_lights_up_connected_parts(h: H):
     only its parts; click on the note or Esc: all again; without a selected note nothing."""
     note, panels = _octopus_scene(h)
     try:
-        line = h.sc.strokes[-1].curves[0]
-        note.anchors.append(NoteAnchor(np.array([0.0, 0.0, 0.5]), line.id, 0.5))
-        note.anchors[0].members.append(NoteMember(panels[1].id, None, np.array([0.0, 0.0, 1.0])))
-        h.v._changed()
+        _o, line = _last_line(h)
+        notes.anchor_set(h.sc.core, note.id, 1, notes.anchor([0.0, 0.0, 0.5], line.id, 0.5))
+        _arms(h, note, (panels[1], [0.0, 0.0, 1.0]))
         objs, lines = h.v._note_glow()
-        assert objs == {panels[0].id: 1.0, panels[1].id: 0.5} and lines == {line.id: 1.0}, (objs, lines)
+        assert objs == {panels[0]: 1.0, panels[1]: 0.5} and lines == {line.id: 1.0}, (objs, lines)
         lit = h.grab()
         h.v.ws.active_note = None
         h.v._changed()
@@ -210,7 +237,7 @@ def test_selected_note_lights_up_connected_parts(h: H):
         h.click(end)
         assert h.v.ws.active_anchor == (note.id, 0), h.v.ws.active_anchor
         objs, lines = h.v._note_glow()
-        assert objs == {panels[0].id: 1.0, panels[1].id: 0.5} and not lines, "only the parts of the clicked anchor"
+        assert objs == {panels[0]: 1.0, panels[1]: 0.5} and not lines, "only the parts of the clicked anchor"
         assert note.anchors[0].point[0] == -3.0, "click does not move the anchor"
         h.key(Qt.Key_Escape)
         assert h.v.ws.active_anchor is None and h.v.ws.active_note == note.id, "Esc: back to the whole note"
@@ -224,34 +251,34 @@ def test_shift_click_in_the_viewport_and_null_as_group(h: H):
     removes it; Ctrl+Shift+click takes the null above it (one arm, everything in it lights up). "Add selection" with a
     null: also one arm; the brief names the group including its parts."""
     from sketch_machine import brief
-    from sketch_machine.scene import NullObject
     note, panels = _octopus_scene(h)
     try:
-        null = NullObject("Panels")
-        h.sc.nulls.append(null)
-        panels[1].parent = panels[2].parent = null.id
-        h.v._changed()
+        null = ka.null(h, "Panels")
+        for fid in panels[1:]:  # (a surface hangs in the group of its line object)
+            h.sc.core.write(_object_from(h, fid), parent=null)
+        ka.done(h)
         h.grab()
         h.click(h.scrf([0.0, 0.0, 1.0]), mods=Qt.ShiftModifier)
-        assert [m.obj_id for m in note.anchors[0].members] == [panels[1].id], "Shift+click: part added"
+        assert [m.obj_id for m in note.anchors[0].members] == [panels[1]], "Shift+click: part added"
         assert h.v.ws.active_note == note.id, "note stays selected"
         h.click(h.scrf([0.0, 0.0, 1.0]), mods=Qt.ShiftModifier)
         assert not note.anchors[0].members, "Shift+click again: removed again"
         h.click(h.scrf([-3.0, 0.0, 1.0]), mods=Qt.ShiftModifier)
         assert not note.anchors[0].members, "the part at the anchor itself is not added again"
         h.click(h.scrf([3.0, 0.0, 1.0]), mods=Qt.ShiftModifier | Qt.ControlModifier)
-        assert [m.obj_id for m in note.anchors[0].members] == [null.id], "Ctrl+Shift+click: the whole null"
+        assert [m.obj_id for m in note.anchors[0].members] == [null], "Ctrl+Shift+click: the whole null"
         objs, _ = h.v._note_glow()
-        assert objs.get(panels[1].id) == 0.5 and objs.get(panels[2].id) == 0.5, objs
+        assert objs.get(panels[1]) == 0.5 and objs.get(panels[2]) == 0.5, objs
         data = brief.analyse(h.sc)
         (m,) = data["notes"][0]["anchors"][0]["members"]
-        assert m["kind"] == "group" and len(m["parts"]) == 2, m
+        # (the group holds the two line objects of the panels and their surfaces)
+        assert m["kind"] == "group" and sorted(p[0] for p in m["parts"]) == ["F", "F", "S", "S"], m
         index = {e["name"]: e["notes"] for e in data["part_notes"]}
         assert index["Panel 3"] == [{"note": "N1", "anchor": 1, "via": "also meant"}], index
-        h.sc.undo()
-        h.v.ws.selection = [null.id]
+        _undo(h)
+        h.v.ws.selection = [null]
         assert h.v.notes_tool.add_selection(note.id, 0) == 1, "null in the selection: one arm"
-        assert h.sc.notes[0].anchors[0].members[0].obj_id == null.id
+        assert _first(h).anchors[0].members[0].obj_id == null
     finally:
         h.v.ws.selection = []
         h.v.set_notes_mode(False)
@@ -261,7 +288,7 @@ def test_arms_occluded_pale(h: H):
     """Arms are occluded by surfaces like leader lines: the occluded piece stays pale in Notes mode."""
     note, panels = _octopus_scene(h)
     try:
-        note.anchors[0].members.append(NoteMember(panels[2].id, None, np.array([3.0, 0.0, 1.0])))
+        _arms(h, note, (panels[2], [3.0, 0.0, 1.0]))
         h.v.ws.active_anchor = (note.id, 0)
         h.v._changed()
         h.grab()
@@ -284,8 +311,7 @@ def test_second_click_off_and_octopus_without_sign(h: H):
     end lies behind the camera does not disappear entirely."""
     note, panels = _octopus_scene(h)
     try:
-        note.anchors[0].members.append(NoteMember(panels[1].id, None, np.array([0.0, 0.0, 1.0])))
-        h.v._changed()
+        _arms(h, note, (panels[1], [0.0, 0.0, 1.0]))
         h.grab()
         end = h.v.notes_tool._screen[note.id]["anchors"][0][1]
         h.click(end)
@@ -296,8 +322,8 @@ def test_second_click_off_and_octopus_without_sign(h: H):
         assert h.v.ws.active_anchor is None and not h.v.notes_tool._screen[note.id]["members"], "second click: off"
         assert h.v.ws.active_note == note.id, "the note stays selected"
         h.click(end)
-        note.pos = h.v.cam.eye + h.v.cam.back * 2.0  # sign behind the camera
-        h.v._changed()
+        notes.set_values(h.sc.core, note.id, pos=h.v.cam.eye + h.v.cam.back * 2.0)  # sign behind the camera
+        ka.done(h)
         h.grab()
         info = h.v.notes_tool._screen.get(note.id)
         assert info is not None and len(info["members"]) == 1 and info["anchors"], info
@@ -313,30 +339,23 @@ def test_second_click_off_and_octopus_without_sign(h: H):
 def test_front_surface_beats_line_behind(h: H):
     """Shift+click (octopus) and new leader line on a surface with a line running behind it: the visible
     surface is hit, not the line behind. A line in front of the surface stays hittable."""
-    from sketch_machine import network
     note, panels = _octopus_scene(h)
     try:
-        sc = h.sc
-        sc.new_stroke()
-        sc.add_curve(np.linspace([-0.5, -1.0, 1.0], [2.5, -1.0, 1.0], 20), None)  # below panel 2
-        behind = sc.curves[-1]
-        sc.new_stroke()
-        sc.add_curve(np.linspace([-0.5, 1.0, 0.4], [2.5, 1.0, 0.4], 20), None)  # above panel 2
-        front = sc.curves[-1]
-        network.sync(sc)
-        for s in sc.strokes:
-            s.parent = None
-        h.v._changed()
+        ob = ka.object(h)
+        behind = ka.line(h, ob, np.linspace([-0.5, -1.0, 1.0], [2.5, -1.0, 1.0], 20))  # below panel 2
+        of = ka.object(h)
+        front = ka.line(h, of, np.linspace([-0.5, 1.0, 0.4], [2.5, 1.0, 0.4], 20))  # above panel 2
+        ka.done(h)
         h.grab()
         tool = h.v.notes_tool
         pos = h.scrf([1.0, -1.0, 1.0])  # screen spot of the rear line – panel 2 lies in front of it
-        assert h.v._curve_under(pos)[0] is behind, "without occlusion one would hit the line"
+        assert h.v._curve_under(pos)[0] == ("line", ob, behind), "without occlusion one would hit the line"
         target = tool._member_target(pos)
-        assert target is not None and target.curve_id is None and target.obj_id == panels[1].id, target
-        assert abs(target.point[1]) < 0.05, "the point lies on the surface"
+        assert target is not None and target["curve"] is None and target["obj"] == panels[1], target
+        assert abs(target["point"][1]) < 0.05, "the point lies on the surface"
         anchor = tool._anchor_target(pos)
-        assert anchor.curve_id is None and abs(anchor.point[1]) < 0.05, "leader line: the surface too"
+        assert anchor["curve"] is None and abs(anchor["point"][1]) < 0.05, "leader line: the surface too"
         target = tool._member_target(h.scrf([1.0, 1.0, 0.4]))
-        assert target is not None and target.curve_id == front.id, "line in front stays hittable"
+        assert target is not None and target["curve"] == front, "line in front stays hittable"
     finally:
         h.v.set_notes_mode(False)

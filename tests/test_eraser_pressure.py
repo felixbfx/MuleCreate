@@ -5,15 +5,22 @@ import time
 import numpy as np
 from PySide6.QtCore import QPointF
 
+from tests import core_build as ka
 from tests.harness import H, line
+
+
+def _number(h):
+    """(points of all lines, number of lines)."""
+    world = [w for o in h.curves() for w in [o.points]]
+    return sum(len(w) for w in world), len(world)
 
 
 def _line_and_pass(h, pressure):
     """A line and an eraser drag parallel next to it – 1.3 radii away from the line."""
     h.new_scene()
-    sc = h.sc
-    sc.new_stroke()
-    sc.add_curve(line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 40), None)
+    oid = ka.object(h)
+    ka.line(h, oid, line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 40))
+    ka.done(h)
     h.camera([0.0, 0.0, 0.0], 6, [0.0, 0.0, 1.0])
     h.v._changed()
     h.grab()
@@ -23,10 +30,10 @@ def _line_and_pass(h, pressure):
     y = h.scrf([0.0, 0.0, 0.0]).y() - 1.3 * r
     xs = np.linspace(h.scrf([-0.6, 0, 0]).x(), h.scrf([0.6, 0, 0]).x(), 12)
     h.v._pressure, h.v._pressure_at = pressure, time.monotonic() + 60  # stylus pressure, fresh during the drag
-    before = sum(len(c.points) for c in sc.curves)
+    before = _number(h)[0]
     h.stroke([QPointF(float(x), float(y)) for x in xs])
     h.v._pressure = None
-    return before, sum(len(c.points) for c in sc.curves), len(sc.curves)
+    return (before,) + _number(h)
 
 
 def test_firm_pressure_erases_beyond_the_circle(h: H):

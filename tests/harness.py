@@ -40,6 +40,8 @@ QtCore.QSettings = _TestSettings
 _TestSettings().setValue("language", "de")
 # brief recipes of the user (recipes.py): tests see an empty recipe folder of their own, never the real one
 os.environ["MULE_RECIPES"] = os.path.join(_SETTINGS_DIR, "recipes")
+# keymap presets (keymap.py): likewise a folder of their own
+os.environ["MULE_KEYMAPS"] = os.path.join(_SETTINGS_DIR, "keymaps")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 
@@ -51,17 +53,10 @@ from sketch_machine.vp import display_lists as _display_lists  # noqa: E402
 
 # ... and the stroke entries remembered per line object against freshly assembled ones
 _display_lists.DisplayListMixin.VERIFY_LISTS = not os.environ.get("SM_FAST")
-from sketch_machine import scene_surfaces as _scene_surfaces  # noqa: E402
+from sketch_machine.core import model as _model  # noqa: E402
 
-# ... and every surface skipped during the sync: sync it anyway, nothing may change
-_scene_surfaces.SurfaceSyncMixin.VERIFY_SYNC = not os.environ.get("SM_FAST")
-# An undo copy shares unchanged data with the previous step: also build every copy in full and compare
-from sketch_machine import scene as _scene_mod  # noqa: E402
-
-_scene_mod.Scene.VERIFY_UNDO = not os.environ.get("SM_FAST")
-# Check the directories (object/line for an id) in every test against a search over all lists
-_scene_mod.Scene.VERIFY_INDEX = not os.environ.get("SM_FAST")
-_scene_mod.SurfaceObject.VERIFY_KEY = not os.environ.get("SM_FAST")  # recompute remembered surface keys
+# ... and after every undo step (and Undo/Redo) the whole core scene: every reference, every id (Scene.check, strict)
+_model.CHECK = not os.environ.get("SM_FAST")
 from PySide6.QtGui import QColor, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -117,6 +112,7 @@ class H:
 
     @property
     def sc(self):
+        """The session (core/session.py): the content in sc.core, what is active as ids."""
         return self.v.scene
 
     def pump(self, seconds=0.0):
@@ -128,8 +124,9 @@ class H:
             time.sleep(0.01)
 
     def new_scene(self):
-        from sketch_machine.scene import Scene
-        self.v.set_scene(Scene())
+        """Empty scene (the three fixed drawing planes); returns the session (core/session.py)."""
+        from sketch_machine.core import file
+        self.v.set_scene(file.empty())
         if self.v.select_mode:
             self.v.set_select_mode(False)
         self.v.ws.paint_mode = False
@@ -138,10 +135,10 @@ class H:
         return self.sc
 
     def load(self, path):
-        """Load a scene (path relative to the repo); returns the saved data (e.g. camera)."""
-        from sketch_machine.scene import Scene
-        scene, data = Scene.load(os.path.join(ROOT, path) if not os.path.isabs(path) else path)
-        self.v.set_scene(scene)
+        """Open a scene file (path relative to the repo); returns the tree of the file (e.g. the camera)."""
+        from sketch_machine.core import file
+        session, data = file.open_scene(os.path.join(ROOT, path) if not os.path.isabs(path) else path)
+        self.v.set_scene(session)
         views = (data.get("views") or {}).get("children") or []
         if views and views[0].get("camera"):
             cam = views[0]["camera"]
@@ -150,8 +147,16 @@ class H:
         self.pump(0.02)
         return data
 
+    def save(self, path):
+        """Write the session to a scene file."""
+        from sketch_machine.core import file
+        file.save(self.sc, path)
+
     def camera(self, target, dist, back):
+        """Place the camera - like grabbing the view with the mouse, this ends a running flight (focus after an
+        import, Space+G)."""
         from sketch_machine.camera import view_for_back
+        self.v._stop_flight()
         self.v.cam.set_state(np.asarray(target, float), float(dist), view_for_back(np.asarray(back, float)))
         self.v._changed()
         self.grab()
@@ -261,35 +266,10 @@ class H:
 
     # --- Queries ---
     def curves(self):
-        return [c for st in self.sc.strokes for c in st.curves]
-
-    # --- Access to the scene for tests (rebuild plan, stage 2) ---
-    # Tests should read the scene through these queries instead of its inner fields: with object islands and a pose
-    # per object, where points live (local instead of world) and how connections are stored changes. Then ONE place
-    # is adjusted here instead of hundreds of tests. New tests use them; old ones are converted when they break.
-    def world(self, curve):
-        """Points of a line in world coordinates, (N, 3)."""
-        return np.asarray(curve.points, float)
-
-    def object_of(self, curve):
-        """Line object the line belongs to (None: none)."""
-        return self.sc.owner_of(curve)
-
-    def connected(self, a, ka, b, kb):
-        """Are node ka of line a and node kb of line b attached to the same point?"""
-        from sketch_machine import network
-        network.sync(self.sc)
-        pa, pb = network.pid_of(a, ka), network.pid_of(b, kb)
-        return pa is not None and pa == pb
-
-    def surfaces_of(self, stroke):
-        """Surfaces owned by the line object."""
-        return [f for f in self.sc.surfaces if f.owner == stroke.id]
-
-    def shape(self, surface):
-        """Displayed mesh of a surface in world coordinates: (points (N, 3), triangles (M, 3))."""
-        mesh = surface.fill_mesh()
-        return np.asarray(mesh[0], float), np.asarray(mesh[1])
+        """All lines and paint strokes of the scene as tests.core_build.Ref (ids; every access reads the core)."""
+        from sketch_machine.core import read
+        from tests.core_build import Ref
+        return [Ref(self, o.id, t.id) for o in read.line_objects(self.sc.core) for t in read.parts(o)]
 
     def pixel(self, img, pos):
         return QColor(img.pixel(pos.x(), pos.y())).getRgb()[:3]

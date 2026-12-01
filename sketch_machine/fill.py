@@ -10,6 +10,8 @@ import itertools
 
 import numpy as np
 
+from .loft import ADAPT_TOL
+
 MAX_FILL_POINTS = 256  # loop is thinned out to at most this many points for triangulation
 
 
@@ -333,3 +335,60 @@ def triangulate_loop(points, resample=True):
     if not tris:
         return None
     return np.array(verts, float), np.array(tris, dtype=np.int32), np.array(uvs, float)
+
+
+# --- Fill surfaces: border and flat display mesh (scene: old model, core: display and export) ----------------
+
+_LOOPS = {}  # triangles of a fill mesh (by identity) -> border points in loop direction
+
+
+def boundary_loop(tris):
+    """Border points of a triangle mesh in loop direction (edges belonging to only one triangle) – or None if
+    the border is not exactly one closed run. Remembered per mesh (fill surfaces share their triangle array)."""
+    hit = _LOOPS.get(id(tris))
+    if hit is not None and hit[0] is tris:
+        return hit[1]
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]).astype(np.int64)
+    n = int(e.max()) + 1 if len(e) else 0
+    and_ = np.minimum(e[:, 0], e[:, 1]) * n + np.maximum(e[:, 0], e[:, 1])
+    order = np.argsort(and_, kind="stable")
+    s = and_[order]
+    single = np.ones(len(s), bool)
+    same = s[1:] == s[:-1]
+    single[1:] &= ~same
+    single[:-1] &= ~same
+    border = e[order[single]]
+    nxt = {int(a): int(b) for a, b in border}
+    loop = None
+    if len(nxt) == len(border) and len(border) >= 3:
+        start = int(border[0][0])
+        loop, at = [start], nxt.get(start)
+        while at is not None and at != start and len(loop) <= len(border):
+            loop.append(at)
+            at = nxt.get(at)
+        if at != start or len(loop) != len(border):
+            loop = None
+    if len(_LOOPS) > 512:
+        _LOOPS.clear()
+    _LOOPS[id(tris)] = (tris, None if loop is None else np.array(loop))
+    return _LOOPS[id(tris)][1]
+
+
+def flat_fill(netmesh):
+    """Fill surface that is (practically) flat: only its border, triangulated – instead of the dense mesh needed
+    for deforming. Flat means: no mesh point farther than ADAPT_TOL of the surface size from the best-fit plane.
+    The border is the same as with the dense mesh. None: not flat (show the dense mesh)."""
+    verts, tris = netmesh[0], netmesh[1]
+    if len(verts) < 4 or len(tris) < 3:
+        return None
+    center = verts.mean(axis=0)
+    size = float(np.linalg.norm(np.ptp(verts, axis=0)))
+    if size <= 1e-12:
+        return None
+    normal = np.linalg.svd(verts - center, full_matrices=False)[2][2]
+    if float(np.abs((verts - center) @ normal).max()) > ADAPT_TOL * size:
+        return None
+    loop = boundary_loop(tris)
+    if loop is None:
+        return None
+    return triangulate_loop(verts[loop], resample=False)

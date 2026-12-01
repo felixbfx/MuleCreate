@@ -27,13 +27,15 @@ def rot_axis(axis, angle):
 
 
 def view_for_back(back):
-    """Orientation looking along -back, with world Y as far up as possible."""
+    """Orientation looking along -back, with world Y as far up as possible – a rotation (right, up, back orthonormal:
+    projecting a point and the view ray through its pixel agree)."""
     back = back / np.linalg.norm(back)
     if abs(back @ WORLD_UP) > 0.999:
-        right = np.array([1.0, 0.0, 0.0])  # top view: X to the right
+        right = np.array([1.0, 0.0, 0.0])  # (nearly) top view: X to the right, at right angles to back
+        right = right - (right @ back) * back
     else:
         right = np.cross(WORLD_UP, back)
-        right /= np.linalg.norm(right)
+    right /= np.linalg.norm(right)
     up = np.cross(back, right)
     return np.column_stack([right, up, back])
 

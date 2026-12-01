@@ -1,6 +1,8 @@
 """Camera navigation: fly, focus, views, plane distance, new plane."""
 from .common import *  # noqa: F401,F403
 from ..i18n import tr
+from .. import prefs
+from ..core import hierarchy, read
 
 
 class NavigationMixin:
@@ -24,23 +26,87 @@ class NavigationMixin:
             self.cam.ortho = self._flight_ortho
             self._flight_ortho = None
 
-    def focus(self, obj):
-        if isinstance(obj, Plane):
-            n = obj.normal
+    def focus(self, id):
+        """Fly to the object or surface with this id: a plane head-on; a null with everything below it; a line
+        object, a surface or a mesh at its extent."""
+        core = self.scene.core
+        hit = read.find(core, id) if id is not None else None
+        if hit is None:
+            return
+        o, fl = hit
+        if o.kind == "plane":
+            plane = read.drawing_plane(o)
+            n = plane.normal
             back = n if n @ self.cam.back >= 0 else -n
-            dist = FOCUS_DIST * max(obj.size_u, obj.size_v) / 10.0
-            self.fly_to(obj.origin, dist, view_for_back(back))
-        elif isinstance(obj, NullObject):  # the null with everything below it
-            boxes = [o.bounds() for o in self.scene.descendants(obj)
-                     if isinstance(o, StrokeObject) and o.curves or isinstance(o, MeshObject) and not o.missing]
-            lo = np.min([b[0] for b in boxes] + [obj.origin], axis=0)
-            hi = np.max([b[1] for b in boxes] + [obj.origin], axis=0)
+            dist = FOCUS_DIST * max(plane.size_u, plane.size_v) / 10.0
+            return self.fly_to(plane.origin, dist, view_for_back(back))
+        if o.kind == "null":  # the null with everything below it
+            boxes = [b for b in (self._extent(core.objects[i]) for i in core.below(o.id)) if b is not None]
+            lo = np.min([b[0] for b in boxes] + [o.transform.t], axis=0)
+            hi = np.max([b[1] for b in boxes] + [o.transform.t], axis=0)
             size = max(float(np.linalg.norm(hi - lo)), 1.0)
-            self.fly_to((lo + hi) / 2, FOCUS_DIST * size / 10.0, self.cam.rot.copy())
-        elif isinstance(obj, StrokeObject) and obj.curves or isinstance(obj, MeshObject) and not obj.missing:
-            lo, hi = obj.bounds()
-            size = max(float(np.linalg.norm(hi - lo)), 0.1)
-            self.fly_to((lo + hi) / 2, FOCUS_DIST * size / 10.0, self.cam.rot.copy())
+            return self.fly_to((lo + hi) / 2, FOCUS_DIST * size / 10.0, self.cam.rot.copy())
+        box = self._extent(o, fl)
+        if box is not None:
+            size = max(float(np.linalg.norm(box[1] - box[0])), 0.1)
+            self.fly_to((box[0] + box[1]) / 2, FOCUS_DIST * size / 10.0, self.cam.rot.copy())
+
+    def _extent(self, o, fl=None):
+        """(lowest, highest corner) in the world of a line object (its lines and painting; fl: of this surface of it:
+        its net) or of an imported mesh - None: nothing there."""
+        if o.kind == "mesh":
+            if read.mesh_missing(o):
+                return None
+            lo, hi = read.mesh_frame(o)
+            pts = read.with_copies(self.scene.core, o.id, np.array([[x, y, z] for x in (lo[0], hi[0])
+                                                                    for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]))
+            return (pts.min(axis=0), pts.max(axis=0)) if len(pts) else None
+        if o.kind != "lines":
+            return None
+        if fl is not None:
+            net = read.net_world(o, fl, self.ws.display_res, self.ws.auto_res) if read.has_shape(o, fl) else None
+            parts = [net[0]] if net is not None and len(net[0]) else []
+        else:
+            parts = [p for p in [o.world()] + [read.points(o, s) for s in o.paint] if p is not None and len(p)]
+        if not parts:
+            return None
+        pts = read.with_copies(self.scene.core, fl.id if fl is not None else o.id, np.vstack(parts))  # (with its copies)
+        if not len(pts):
+            return None
+        return pts.min(axis=0), pts.max(axis=0)
+
+    # --- navigation preferences (Preferences → Input & Navigation) ---
+    def _nav_held(self, mods):
+        """Navigating with the mouse: Alt and/or Space held."""
+        how = prefs.get("nav_keys")
+        old = bool(mods & Qt.AltModifier) and how in ("both", "alt")
+        space = self._space and how in ("both", "space")
+        return old or space
+
+    def _nav_mode(self, button, mods):
+        """Navigating: left orbit, middle pan, right zoom; with the 3-button emulation Shift/Ctrl + left pan/zoom."""
+        if button == Qt.LeftButton and prefs.get("emulate_3button"):
+            if mods & Qt.ShiftModifier:
+                return "pan"
+            if mods & Qt.ControlModifier:
+                return "dolly"
+        return {Qt.LeftButton: "orbit", Qt.MiddleButton: "pan", Qt.RightButton: "dolly"}.get(button)
+
+    def _orbit_point(self, pos):
+        """What the camera turns around: the point under the cursor, the selection or the middle of the image."""
+        how = prefs.get("orbit_around")
+        if how == "center":
+            return None
+        if how == "selection":
+            ids = [k for k in self.selection if read.find(self.scene.core, k) is not None]
+            if ids:
+                lo, hi = hierarchy.box(self.scene.core, ids)
+                return (np.asarray(lo, float) + np.asarray(hi, float)) / 2
+        return self._pick_point(pos)
+
+    @staticmethod
+    def _zoom_sign():
+        return -1.0 if prefs.get("zoom_invert") else 1.0
 
     def home(self):
         self._persp_view = None
@@ -50,21 +116,21 @@ class NavigationMixin:
     def axis_view(self, back):
         """Move into an axis view; remember the free view before it (for Space + 1)."""
         if getattr(self, "_look", None) is not None:  # timing camera: perspective with its focal length – Esc first
-            return self.notify(tr("In einer Shot-Kamera gibt es keine Achsenansichten – Esc verlässt die Kamera"))
+            return self.notify(tr("No axis views inside a shot camera – Esc leaves the camera"))
         if self._persp_view is None:
             self._persp_view = self.cam.state()
         self.fly_to(self.cam.target, self.cam.dist, view_for_back(back))
         self._flight_ortho = True  # axis views are orthographic as in Houdini
-        plane = self.scene.active_plane
-        single = not self.multi_mode or [s for s in self._multi_surfaces()] == [plane]
-        if self.scene.active_mesh is None and plane.preset and single:
+        plane = self._draw_plane()
+        single = not self.multi_mode or self._multi_surfaces() == [plane.id]
+        if self._draw_surface() is None and plane.preset and single:
             # only a ground plane was active: the ground plane that looks into this view (own ones stay active)
-            facing = max(self.scene.presets, key=lambda pl: abs(float(pl.normal @ back)))
-            if facing is not plane:
-                self.scene.activate(facing)
+            facing = max((e for e in read.planes(self.scene.core) if e.preset), key=lambda pl: abs(float(pl.normal @ back)))
+            if facing.id != plane.id:
+                self.scene.active_plane, self.scene.active_surface = facing.id, None
                 if self.multi_mode:
                     self.scene.multi_ids = [facing.id]
-                self.notify(tr("Zeichnet auf: {0}").format(facing.name))
+                self.notify(tr("Drawing on: {0}").format(facing.name))
 
     def perspective_view(self):
         """Space + 1 as in Houdini: back to the free view before the last axis view."""
@@ -76,8 +142,8 @@ class NavigationMixin:
     def _plane_distance(self):
         """Distance of the camera to the active plane (to the nearest point of the plane), otherwise the orbit distance.
         Mouse wheel and [ ] follow it – not the camera's pivot, which may lie elsewhere."""
-        plane = self.scene.active_plane
-        if self.scene.active_mesh is not None or plane is None:
+        plane = self._draw_plane()
+        if self._draw_surface() is not None or plane is None:
             return self.cam.dist
         eye = self.cam.eye
         rel = eye - plane.origin
@@ -97,35 +163,37 @@ class NavigationMixin:
         """New plane perpendicular to the view direction. If lines are selected, it lies at the depth of their
         center (in an axis view one cannot otherwise tell whether front or back is meant);
         otherwise at the point under the cursor (line, plane or mesh), otherwise at orbit distance.
-        Size: fixed fraction of the image height."""
+        Size: fixed fraction of the image height. One undo step (core/draw.plane_created; in the shots a flipbook
+        plane: core/shots.flipbook_plane_created); it becomes the active drawing plane. -> its id."""
         if pos is None:
             inside = self._last_pos is not None and self.rect().contains(self._last_pos.toPoint())
             pos = self._last_pos if inside else QPointF(self.width() / 2, self.height() / 2)
+        from ..core import shots, draw
+        sc, core = self.scene, self.scene.core
         origin = None
         if self.edge_selection and self.transform_target is not None:
             lo, hi = self.transform_target.bounds()
-            through = Plane("", (lo + hi) / 2, self.cam.right, self.cam.up)
-            origin = self._ray_plane(pos, through)[0]
+            origin = self._ray_plane(pos, read.virtual_plane((lo + hi) / 2, self.cam.right, self.cam.up))[0]
         if origin is None:
             origin = self._pick_point(pos)
         if origin is None:
-            orbit_plane = Plane("", self.cam.target, self.cam.right, self.cam.up)
-            origin = self._ray_plane(pos, orbit_plane)[0]
+            origin = self._ray_plane(pos, read.virtual_plane(self.cam.target, self.cam.right, self.cam.up))[0]
         if origin is None:
             origin = self.cam.target
         depth = max((origin - self.cam.eye) @ -self.cam.back, NEAR)
         size = _round_nice(NEW_PLANE_VIEW_FRACTION * self._world_per_px(depth) * self.height())
-
-        self.scene.checkpoint()
         if self.ws.timing_mode:  # in timing: always a flipbook plane (own type, with its own stroke object)
-            plane = self.scene.new_flipbook(origin, self.cam.right, self.cam.up)
-            self.scene.active_stroke = self.scene.flip_stroke(plane)
+            id, sc.active_object = shots.flipbook_plane_created(core, origin, self.cam.right, self.cam.up, size)
         else:
-            plane = self.scene.new_plane(origin, self.cam.right, self.cam.up)
-        plane.size_u = plane.size_v = size
+            id = draw.plane_created(core, tr("Plane"), origin, self.cam.right, self.cam.up, size)
+        core.step()
+        sc.active_plane, sc.active_surface = id, None
+        if not self.ws.timing_mode:
+            sc.last_plane = id
         # only active, not selected: otherwise a gizmo would sit exactly where one is about to keep drawing (the
         # plane appears under the cursor). Moving works via mouse wheel / [ ], click selects it.
         self.selection = []
         self.edge_selection = []  # determined the position; its gizmo would otherwise be in the way when continuing to draw
-        self.notify(tr("{0} – zeichnen; Mausrad oder [ ] verschiebt sie, Klick wählt sie").format(plane.name))
+        self.notify(tr("{0} – draw; wheel or [ ] moves it, click selects it").format(read.name(core, id)))
         self._changed()
+        return id

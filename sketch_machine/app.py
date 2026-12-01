@@ -2,8 +2,8 @@ import math
 import os
 import sys
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon, QKeySequence
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
                                QMainWindow, QMenu, QMessageBox, QSizePolicy, QSlider, QToolBar, QToolButton, QVBoxLayout,
                                QWidget, QWidgetAction)
@@ -11,21 +11,21 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog
 from . import theme, ui
 from .note_board import NoteBoard
 from .outliner import Outliner
-from .scene import Scene
+from .core import file, hierarchy, read
+from .core import precompute  # noqa: F401 – fixes the code identity of its workers at start (IDENTITY)
 from .views import ViewArea
 from .workspace import CLEANUP_DIST_RANGE, Workspace
-from . import assoc, backup, i18n, paths, recorder, review, startup
+from . import assoc, backup, keymap, menus, paths, prefs, recorder, review, startup
 from .i18n import tr
 
-FILE_FILTER = tr("Mule-Szene (*.mule *.sketch.json);;JSON (*.json)")
-GEOMETRY_FILTER = tr("Geometrie (*.obj *.usd *.usda *.usdc *.usdz);;Alle Dateien (*)")
+FILE_FILTER = tr("Mule scene (*.mule *.sketch.json);;Mule scene as text (*.mulea);;JSON (*.json)")
+GEOMETRY_FILTER = tr("Geometry (*.obj *.usd *.usda *.usdc *.usdz);;All files (*)")
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         QApplication.instance().setStyleSheet(ui.STYLE)  # Anthracite + copper (also menus, tooltips, dialogs)
-        self.path = None
         self.last_brief = None  # folder of the last brief export (MCP: write_clarified writes there)
         self.ws = Workspace()
         self.ws.status_changed.connect(self.statusBar().showMessage)
@@ -42,10 +42,10 @@ class MainWindow(QMainWindow):
         self.note_panel = NoteBoard(self.views, overlay=False, on_maximize=self._maximize_note,
                                     on_scope=self._set_note_scope, on_pin=self.set_note_pinned)
         self._note_scope = "local"
-        self._note_pinned = QSettings("SketchMachine", "SketchMachine").value("note_pinned", False, type=bool)
+        self._note_pinned = prefs.settings().value("note_pinned", False, type=bool)
         self.note_panel.pin_button.setChecked(self._note_pinned)
         self.ws.note_panel = self.note_panel
-        self.note_dock = QDockWidget(tr("Notiz"), self)
+        self.note_dock = QDockWidget(tr("Note"), self)
         self.note_dock.setObjectName("note_dock")
         self.note_dock.setWidget(self.note_panel)
         self.addDockWidget(Qt.RightDockWidgetArea, self.note_dock)
@@ -54,6 +54,7 @@ class MainWindow(QMainWindow):
         self._notes_shown = False
         self._note_dock_sized = False
         self.ws.scene_changed.connect(self._sync_note_panel)
+        self.ws.scene_changed.connect(self._sync_note_overlay)
         # Shots (prototype): timeline at the bottom, Shots panel on the right - visible only in Shots mode. The panel is a
         # note board like the Note panel (Local: clicked shot note, Global: shot note of the whole scene)
         from .timing_ui import TimelinePanel
@@ -65,8 +66,9 @@ class MainWindow(QMainWindow):
         self.shots_panel = NoteBoard(self.views, overlay=False, on_maximize=self._maximize_shot,
                                      on_scope=self._set_shot_scope)
         self.shots_panel.pin_button.hide()
-        self.shots_panel.empty.setText(tr("Im Viewport eine Shot-Notiz anklicken (Doppelklick legt eine an) – hier "
-                                          "stehen dann ihre Kameras, Referenzen und Texte. Global: Notiz für alle Shots."))
+        self.shots_panel.empty.setText(tr("Click a shot note in the viewport (double-click creates one) – its "
+                                          "cameras, references and texts are shown here. Global: the note for all "
+                                          "shots."))
         self._shot_scope = "local"
         self.ws.shots_panel = self.shots_panel
         self.timing_dock = QDockWidget("Shots", self)
@@ -78,12 +80,18 @@ class MainWindow(QMainWindow):
         self.ws.scene_changed.connect(self._sync_shots_panel)
         self.ws.timing_changed.connect(self._sync_shots_panel)
 
-        self._build_menu()
+        keymap.load_at_start()  # the keymap preset of last time (Mule Default if none, or if it cannot be read)
+        problem = keymap.last_problem()
+        if problem:  # (the start goes on; the keymap page shows it too)
+            QTimer.singleShot(0, lambda: self.statusBar().showMessage(problem, 20000))
+        self._apply_display_prefs()
         self._build_toolbar()
-        self._build_view_menu()
+        menus.build(self)  # File · Edit · Object · View · Brief · Window · Help (menus.py)
+        prefs.signals.changed.connect(self._pref_changed)  # Preferences window, bars: every change applies at once
+        keymap.signals.changed.connect(self._keymap_changed)  # a key rebound: menus, tooltips, status follow
         self.resize(1400, 850)
         self._default_state = self.saveState()  # factory position of all panels and bars (View -> Reset workspace)
-        state = QSettings("SketchMachine", "SketchMachine").value("window_state")
+        state = prefs.settings().value("window_state")
         if state is not None:  # position of the panels (e.g. Note below the viewport)
             self.restoreState(state)
         self.note_dock.hide()
@@ -134,17 +142,58 @@ class MainWindow(QMainWindow):
         if QApplication.mouseButtons() != Qt.NoButton:
             QTimer.singleShot(500, self._backup_when_idle)
             return
-        self.auto_backup()
+        self.auto_backup(wait=False)
 
-    def auto_backup(self):
-        """Backup of the scene if it was changed since saving or the last backup -> file or None."""
+    def _backup_collect(self):
+        """Collect the result of the background backup (every 200 ms until it is there)."""
+        from . import scenefile
+        box = self.__dict__.get("_backup_box")
+        if box is None:
+            return
+        errors = scenefile.WRITER.take_errors()
+        if errors:
+            self._backup_box = None
+            self.statusBar().showMessage(tr("Backup failed: {0}").format(errors[0]), 8000)
+            return
+        if not box:
+            QTimer.singleShot(200, self._backup_collect)
+            return
+        self._backup_box = None
+        target, digest = box[0]
+        if self.__dict__.get("_backup_scene") is self.viewport.scene:  # (meanwhile a different scene: its state counts anew)
+            self._backup_hash = digest
+        self._backup_scene = None
+        if target:
+            self.statusBar().showMessage(tr("Backup: {0}").format(target), 4000)
+
+    def auto_backup(self, wait=True):
+        """Backup of the scene if it was changed since saving or the last backup -> file or None.
+        wait=False (the timer): packed at once, written in the background – _backup_collect collects the result.
+        The open boards are read, never committed: the backup is no undo step and rebuilds nothing (note_board.pending)."""
+        from .note_board import pending_boards
         scene = self.viewport.scene
-        if not scene.dirty:
+        boards = pending_boards(self.viewport)
+        if not scene.dirty and not boards:
+            return None
+        if not wait:
+            if self.__dict__.get("_backup_box") is not None:
+                return None  # the previous backup is still writing
+            box = self._backup_box = []
+            self._backup_scene = scene
+            try:
+                backup.write_async(scene, scene.location, {"views": self.views.state()}, self._backup_hash,
+                                   lambda target, digest: box.append((target, digest)), boards=boards)
+            except OSError as exc:
+                self._backup_box = None
+                self.statusBar().showMessage(tr("Backup failed: {0}").format(exc), 8000)
+                return None
+            QTimer.singleShot(200, self._backup_collect)
             return None
         try:
-            target, self._backup_hash = backup.write(scene, self.path, {"views": self.views.state()}, self._backup_hash)
+            target, self._backup_hash = backup.write(scene, scene.location, {"views": self.views.state()}, self._backup_hash,
+                                                     boards=boards)
         except OSError as exc:
-            self.statusBar().showMessage(tr("Backup fehlgeschlagen: {0}").format(exc), 8000)
+            self.statusBar().showMessage(tr("Backup failed: {0}").format(exc), 8000)
             return None
         if target:
             self.statusBar().showMessage(tr("Backup: {0}").format(target), 4000)
@@ -158,75 +207,108 @@ class MainWindow(QMainWindow):
             name = os.path.basename(path)
             menu.addAction(f"{name}  —  {os.path.dirname(path)}", lambda p=path: self.open_recent(p))
         if not items:
-            menu.addAction(tr("(noch keine)")).setEnabled(False)
+            menu.addAction(tr("(none yet)")).setEnabled(False)
         menu.addSeparator()
-        menu.addAction(tr("Liste leeren"), backup.clear_recent).setEnabled(bool(items))
-        menu.addAction(tr("Backup-Ordner öffnen"), self.open_backup_folder)
+        menu.addAction(tr("Clear list"), backup.clear_recent).setEnabled(bool(items))
+        menu.addAction(tr("Open backup folder"), self.open_backup_folder)
 
     def open_recent(self, path):
         if not os.path.isfile(path):
-            QMessageBox.warning(self, tr("Öffnen fehlgeschlagen"), tr("Die Datei gibt es nicht mehr:\n{0}").format(path))
+            QMessageBox.warning(self, tr("Open failed"), tr("The file no longer exists:\n{0}").format(path))
             return
         if self._confirm_discard():
             self.load_path(path)
 
     def open_backup_folder(self):
-        folder = backup.folder_for(self.path)
+        folder = backup.folder_for(self.location)
         os.makedirs(folder, exist_ok=True)
         _open_folder(folder)
 
-    def open_settings(self):
-        """Settings: automatic backup on/off and interval in minutes."""
-        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QPushButton, QSpinBox
-        dlg = QDialog(self)
-        dlg.setWindowTitle(tr("Einstellungen"))
-        lay = QVBoxLayout(dlg)
-        group = QGroupBox(tr("Backup"))
-        form = QFormLayout(group)
-        on = QCheckBox(tr("Automatisch Backups anlegen"))
-        on.setChecked(backup.enabled())
-        form.addRow(on)
-        spin = QSpinBox()
-        spin.setRange(*backup.MINUTES_RANGE)
-        spin.setSuffix(tr(" min"))
-        spin.setValue(backup.minutes())
-        spin.setEnabled(on.isChecked())
-        on.toggled.connect(spin.setEnabled)
-        form.addRow(tr("Abstand zwischen den Backups:"), spin)
-        info = QLabel(tr("Nur wenn sich seit dem Speichern bzw. dem letzten Backup etwas geändert hat. Ordner „{0}“ neben "
-                         "der Szenendatei (ungespeichert: Dokumente/Mule/{0}); je Szene bleiben die neuesten {1}.")
-                      .format(backup.FOLDER, backup.KEEP))
-        info.setWordWrap(True)
-        form.addRow(info)
-        folder = QPushButton(tr("Backup-Ordner öffnen"))
-        folder.clicked.connect(self.open_backup_folder)
-        form.addRow(folder)
-        lay.addWidget(group)
-        rgroup = QGroupBox(tr("Review"))
-        rform = QFormLayout(rgroup)
-        rkeep = QSpinBox()
-        rkeep.setRange(*backup.REVIEW_KEEP_RANGE)
-        rkeep.setValue(backup.review_keep())
-        rform.addRow(tr("Review-Backups je Szene:"), rkeep)
-        rinfo = QLabel(tr("Vor jedem abgeschickten Review sichert Mule die Szene im Ordner „{0}“ neben der Szenendatei; "
-                          "ältere werden gelöscht.").format(backup.REVIEW_FOLDER))
-        rinfo.setWordWrap(True)
-        rform.addRow(rinfo)
-        rfolder = QPushButton(tr("Review-Backups öffnen"))
-        rfolder.clicked.connect(lambda: (os.makedirs(backup.folder_for(self.path, backup.REVIEW_FOLDER), exist_ok=True),
-                                         _open_folder(backup.folder_for(self.path, backup.REVIEW_FOLDER))))
-        rform.addRow(rfolder)
-        lay.addWidget(rgroup)
-        self._review_keep_spin = rkeep  # (Tests)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        lay.addWidget(buttons)
-        self._settings_dialog = dlg  # (Tests)
-        if dlg.exec() == QDialog.Accepted:
-            backup.set_options(on.isChecked(), spin.value())
-            backup.set_review_keep(rkeep.value())
+    def open_settings(self, page=None):
+        """Edit → Preferences… (prefs_window.py): one window, pages on the left; changes apply at once."""
+        if getattr(self, "prefs_window", None) is None:
+            from .prefs_window import PreferencesWindow
+            self.prefs_window = PreferencesWindow(self)
+        self.prefs_window.open_page(page or prefs.PAGES[self.prefs_window.pages.currentRow()])
+        return self.prefs_window
+
+    def _keymap_changed(self):
+        """The keymap changed (preset, a key rebound): menu shortcuts and hints, tooltips and the status line anew."""
+        menus.refresh(self)
+        self.outliner.rebuild()  # (tooltips with keys)
+        self.viewport.emit_status()
+
+    def _apply_display_prefs(self):
+        """At the start: what the preferences say about the look (line colors, point size, Color Compress)."""
+        for key in ("pencil_color", "chalk_color"):
+            self._pref_changed(key, prefs.get(key), redraw=False)
+        self.ws.point_scale = prefs.get("point_scale")
+        theme.COLOR_COMPRESS = prefs.get("color_compress")
+
+    def _pref_changed(self, key, value, redraw=True):
+        """A setting changed (Preferences window, a bar, a reset): apply it at once and keep the bars in step."""
+        vps = self.ws.viewports
+        if key in ("pencil_color", "chalk_color"):
+            name = "pencil" if key == "pencil_color" else "chalk"
+            if isinstance(value, str) and len(value) == 7:
+                theme.set_stroke_colors(**{name: tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))})
+            else:
+                theme.set_stroke_colors(**{name: theme.PENCIL_DEFAULT if name == "pencil" else theme.CHALK_DEFAULT})
+            if redraw:
+                for vp in vps:
+                    vp._changed()
+        elif key == "viewport_dark" and self.dark_action.isChecked() != value:
+            self._set_dark(value, persist=False)
+        elif key == "color_view" and self.color_view_action.isChecked() != value:
+            self._set_color_view(value, persist=False)
+        elif key in ("color_compress", "point_scale"):
+            if key == "color_compress":
+                theme.COLOR_COMPRESS = value
+            else:
+                self.ws.point_scale = value
+            for vp in vps:
+                vp.update()
+        elif key == "surface_res":
+            _set_quiet(self.res_slider, round((math.log(value) / math.log(16) + 0.5) * 100))
+            self.res_value.setText(f"× {value:.2g}")
+            self.viewport.set_display_resolution(value)
+        elif key == "material_scale":
+            _set_quiet(self.material_slider, round(math.log10(max(value, 0.1)) * 100))
+            self.viewport.set_material_scale(value)
+        elif key.startswith("pressure_"):
+            self.ws.pressure[key[len("pressure_"):]] = value
+            self._sync_toggles()
+        elif key in ("snap_angle", "snap_scale", "snap_move"):
+            setattr(self.ws, key, value)
+        elif key == "smooth_max_factor":
+            self.viewport.smooth_max_factor = value
+        elif key == "pen_max_world":
+            self.viewport.set_pen_max_world(value)
+        elif key == "cleanup_dist":
+            self.ws.cleanup_dist = value
+            self._show_cleanup_dist()
+        elif key in ("backup_on", "backup_minutes"):
             self._restart_backup_timer()
+        elif key == "recorder_obs" and getattr(self, "rec_obs_action", None) is not None:
+            _set_quiet(self.rec_obs_action, value)
+        elif key == "xray_opacity":
+            _set_quiet(self.opacity_slider, round(value * 100))
+            self.viewport.set_xray_opacity(value)
+        elif key == "wire_opacity":
+            _set_quiet(self.wire_slider, round(value * 100))
+            self.viewport.set_wire_opacity(value)
+        elif key == "pen_world_mode":
+            self.viewport.set_pen_world_mode(value)
+            self.viewport.emit_status()
+        elif key in ("extrude_surface", "free_upright"):
+            setattr(self.ws, key, value)
+        elif key == "snap_backdrop":
+            _set_quiet(self.snap_all_action, value)
+            _set_quiet(self.snap_own_action, not value)
+            self.viewport.set_snap_backdrop(value)
+            self.magnet_action.setIcon(ui.icon("magnet_all" if value else "magnet"))
+        elif key == "key_tips":
+            keymap.refresh_texts()
 
     @property
     def viewport(self):
@@ -234,231 +316,10 @@ class MainWindow(QMainWindow):
         return self.ws.current
 
     # --- UI ---
-    def _build_menu(self):
-        file_menu = self.menuBar().addMenu(tr("&Datei"))
-        for text, shortcut, slot in (
-            (tr("&Neu"), QKeySequence.New, self.new_scene),
-            (tr("Ö&ffnen…"), QKeySequence.Open, self.open_scene),
-            (None, None, None),
-            (tr("&Speichern"), QKeySequence.Save, self.save_scene),
-            (tr("Speichern &unter…"), QKeySequence("Ctrl+Shift+S"), self.save_scene_as),
-            (tr("Geometrie &importieren…"), QKeySequence("Ctrl+I"), self.import_geometry),
-            (tr("Sketch &Brief exportieren…"), QKeySequence("Ctrl+E"), self.export_brief),
-        ):
-            if text is None:  # recently opened: right below Open
-                self.recent_menu = file_menu.addMenu(tr("&Zuletzt geöffnet"))
-                self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
-                continue
-            action = QAction(text, self, shortcut=shortcut)
-            action.triggered.connect(slot)
-            file_menu.addAction(action)
-        ref_menu = file_menu.addMenu(tr("&Referenzobjekt einfügen"))  # sizes to compare: person, car, house
-        for name, label in paths.REFERENCES:
-            ref_menu.addAction(tr(label), lambda _=False, name=name: self.import_reference(name))
-        export_menu = file_menu.addMenu(tr("E&xportieren"))
-        for text, shortcut, slot in (
-            (tr("Szene als &USD…"), QKeySequence("Ctrl+Shift+E"), self.export_usd),
-            (tr("&Kurven…"), QKeySequence(), self.export_curves),
-        ):
-            action = QAction(text, self, shortcut=shortcut)
-            action.triggered.connect(slot)
-            export_menu.addAction(action)
-        file_menu.addSeparator()
-        settings_action = QAction(tr("&Einstellungen…"), self, shortcut=QKeySequence("Ctrl+,"))
-        settings_action.triggered.connect(self.open_settings)
-        file_menu.addAction(settings_action)
-        # copy & paste: whole objects above the outliner, otherwise the selection in the viewport
-        edit_menu = self.menuBar().addMenu(tr("&Bearbeiten"))
-        for text, shortcut, slot in (
-            (tr("&Kopieren"), QKeySequence.Copy, lambda: self.viewport.copy_selection(objects_only=self._over_outliner())),
-            (tr("&Einfügen"), QKeySequence.Paste, lambda: self.viewport.paste(self._paste_mode())),
-            (tr("&Duplizieren"), QKeySequence("Ctrl+D"), lambda: self.viewport.duplicate(self._paste_mode())),
-            (tr("Duplizieren &wiederholen (gleicher Versatz)"), QKeySequence("Ctrl+Shift+D"),
-             lambda: self.viewport.duplicate_repeat(self._paste_mode())),
-            (tr("Auswahl in neues &Objekt"), QKeySequence("Ctrl+G"), lambda: self.viewport.group_selection()),
-            (tr("Ecken a&brunden (Punkte bzw. Ecken der Kanten)"), QKeySequence("Ctrl+B"), lambda: self.viewport.start_bevel()),
-            (tr("&Loft ringförmig (letzter Querschnitt zurück zum ersten)"), QKeySequence("Ctrl+Shift+F"),
-             lambda: self.viewport.do_loft(wrap=True)),
-        ):
-            action = QAction(text, self, shortcut=shortcut)
-            if shortcut is not None and QKeySequence(shortcut).toString() not in ("Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z"):
-                action.setAutoRepeat(False)  # held key: once (harbor test: Ctrl+B fired ~20x per second)
-            action.triggered.connect(slot)
-            edit_menu.addAction(action)
-
-    def _ink_color_action(self, menu):
-        """View: two color swatches - pencil (lines on paper) and chalk (lines on the chalkboard); saved."""
-        from PySide6.QtWidgets import QColorDialog, QPushButton
-        settings = QSettings("SketchMachine", "SketchMachine")
-        for key, name in (("pencil_color", "pencil"), ("chalk_color", "chalk")):
-            value = settings.value(key, "")
-            if isinstance(value, str) and len(value) == 7:
-                theme.set_stroke_colors(**{name: tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))})
-        box = QWidget()
-        lay = QHBoxLayout(box)
-        lay.setContentsMargins(12, 4, 12, 4)
-        buttons = {}
-
-        def paint():
-            for name, rgb in zip(("pencil", "chalk"), theme.stroke_colors()):
-                buttons[name].setStyleSheet(f"background: rgb{tuple(rgb)}; border: 1px solid {ui.LINE}; "
-                                            "min-width: 28px; min-height: 16px; border-radius: 3px;")
-
-        def pick(name):
-            menu.close()
-            current = theme.stroke_colors()[0 if name == "pencil" else 1]
-            color = QColorDialog.getColor(QColor(*current), self, tr("Bleistiftfarbe") if name == "pencil" else tr("Kreidefarbe"))
-            if not color.isValid():
-                return
-            rgb = color.getRgb()[:3]
-            theme.set_stroke_colors(**{name: rgb})
-            QSettings("SketchMachine", "SketchMachine").setValue(f"{name}_color", "#%02x%02x%02x" % rgb)
-            paint()
-            for vp in self.ws.viewports:
-                vp._changed()
-
-        def reset():
-            theme.set_stroke_colors(theme.PENCIL_DEFAULT, theme.CHALK_DEFAULT)
-            s = QSettings("SketchMachine", "SketchMachine")
-            s.remove("pencil_color")
-            s.remove("chalk_color")
-            paint()
-            for vp in self.ws.viewports:
-                vp._changed()
-
-        for name, text in (("pencil", tr("Bleistift")), ("chalk", tr("Kreide"))):
-            lay.addWidget(QLabel(text))
-            buttons[name] = QPushButton()
-            buttons[name].setToolTip(tr("{0}farbe der Linien ({1})").format(text, tr("Zeichenpapier") if name == 'pencil' else tr("Kreidetafel")))
-            buttons[name].clicked.connect(lambda _=False, n=name: pick(n))
-            lay.addWidget(buttons[name])
-        back = QPushButton("↺")
-        back.setToolTip(tr("Standardfarben"))
-        back.setFixedWidth(26)
-        back.clicked.connect(reset)
-        lay.addWidget(back)
-        paint()
-        holder = QWidgetAction(self)
-        holder.setDefaultWidget(box)
-        return holder
-
-    def _point_size_action(self):
-        """View: slider for the size of the points in edit (point and edge mode), 25-300 %; saved."""
-        settings = QSettings("SketchMachine", "SketchMachine")
-        self.ws.point_scale = min(max(float(settings.value("point_scale", 1.0)), 0.25), 3.0)
-        box = QWidget()
-        lay = QHBoxLayout(box)
-        lay.setContentsMargins(12, 4, 12, 4)
-        lay.addWidget(QLabel(tr("Punktgröße")))
-        slider = QSlider(Qt.Horizontal)
-        slider.setRange(25, 300)
-        slider.setValue(round(self.ws.point_scale * 100))
-        slider.setMinimumWidth(120)
-        slider.setToolTip(tr("Größe der Punkte im Edit-Modus (Punkt- und Kantenmodus)"))
-        value = QLabel(f"{slider.value()} %")
-        value.setMinimumWidth(40)
-
-        def changed(v):
-            self.ws.point_scale = v / 100
-            value.setText(f"{v} %")
-            QSettings("SketchMachine", "SketchMachine").setValue("point_scale", self.ws.point_scale)
-            for vp in self.ws.viewports:
-                vp.update()
-
-        slider.valueChanged.connect(changed)
-        lay.addWidget(slider)
-        lay.addWidget(value)
-        holder = QWidgetAction(self)
-        holder.setDefaultWidget(box)
-        return holder
-
-    def _build_view_menu(self):
-        # Objects: hierarchy like in Cinema 4D - null, symmetry, array (generators with instances)
-        obj_menu = self.menuBar().addMenu(tr("&Objekte"))
-        for text, slot in (
-            # keys act in the viewport (not as menu shortcuts: Shift+G is a capital G when typing a note)
-            (tr("&Null (Auswahl gruppieren)\tAlt+G"), lambda: self.viewport.create_null("null")),
-            (tr("&Symmetrie (Auswahl spiegeln)"), lambda: self.viewport.create_null("symmetry")),
-            (tr("&Array (Auswahl vervielfachen)"), lambda: self.viewport.create_null("array")),
-            (tr("Gruppe a&uflösen\tShift+G"), lambda: self.viewport.dissolve_null()),
-            (tr("&Konvertieren (echte Geometrie)\tAlt+C"), lambda: self.viewport.convert_generators()),
-        ):
-            action = QAction(text, self)
-            action.triggered.connect(slot)
-            obj_menu.addAction(action)
-        view_menu = self.menuBar().addMenu(tr("&Ansicht"))
-        view_menu.addAction(self.dark_action)
-        view_menu.addAction(self.notes_visible_action)
-        view_menu.addAction(self.planes_action)
-        view_menu.addAction(self.xray_action)
-        view_menu.addAction(self.wire_action)
-        bands_action = view_menu.addAction(tr("Licht-Stufen …"))  # slider; also via right-click on the light icon
-        bands_action.triggered.connect(lambda: self.viewport.show_light_bands(QCursor.pos()))
-        start_action = view_menu.addAction(tr("Startanimation"))
-        start_action.setCheckable(True)
-        start_action.setChecked(startup.enabled())
-        start_action.toggled.connect(startup.set_enabled)
-        lang_menu = view_menu.addMenu("Sprache / Language")
-        lang_group = QActionGroup(self)  # exactly one language: a click selects it, the check mark of the other goes off
-        lang_group.setExclusive(True)
-        for code, label in i18n.LANGUAGES:
-            action = lang_group.addAction(label)
-            action.setCheckable(True)
-            action.setChecked(code == i18n.saved_language())
-            action.triggered.connect(lambda _=False, c=code: self._set_language(c))
-            lang_menu.addAction(action)
-        view_menu.addSeparator()
-        view_menu.addAction(self._ink_color_action(view_menu))
-        view_menu.addAction(self._point_size_action())
-        view_menu.addAction(self.compress_action)
-        view_menu.addSeparator()
-        self.pin_note_action = view_menu.addAction(tr("Notizbrett in jedem Modus"))
-        self.pin_note_action.setToolTip(tr("Das Panel Notiz bleibt auch beim Zeichnen, Malen und im Edit sichtbar (wie 📌 im Panel)"))
-        self.pin_note_action.setCheckable(True)
-        self.pin_note_action.setChecked(self._note_pinned)
-        self.pin_note_action.toggled.connect(self.set_note_pinned)
-        reset_action = view_menu.addAction(tr("Arbeitsbereich zurücksetzen"))
-        reset_action.setToolTip(tr("Outliner, Notiz, Shots, Timeline und die Leisten wieder an ihren Platz – auch wenn "
-                                   "ein Panel abgekoppelt oder geschlossen wurde"))
-        reset_action.triggered.connect(self.reset_workspace)
-        rec_menu = view_menu.addMenu(tr("Aufnahme"))
-        self.rec_action = rec_menu.addAction(tr("Aufnahme starten"))
-        self.rec_action.setToolTip(tr("Schreibt jede Eingabe mit Zeitstempel und Rechendauer mit (zum Auswerten der eigenen Arbeit)"))
-        self.rec_action.triggered.connect(self.toggle_recording)
-        self.rec_obs_action = rec_menu.addAction(tr("OBS mitstarten"))
-        self.rec_obs_action.setToolTip(tr("Startet und stoppt die OBS-Aufnahme mit – Protokoll und Video laufen dann synchron"))
-        self.rec_obs_action.setCheckable(True)
-        self.rec_obs_action.setChecked(recorder.saved_obs_choice())
-        self.rec_obs_action.toggled.connect(recorder.save_obs_choice)
-        rec_folder_action = rec_menu.addAction(tr("Aufnahmen-Ordner öffnen"))
-        rec_folder_action.triggered.connect(lambda: _open_folder(recorder.recordings_dir()))
-        review_menu = view_menu.addMenu(tr("Review"))
-        self.review_action = QAction(tr("Review starten"), self)  # deliberately without a key (F9 held: crash 14.11.)
-        self.review_action.setToolTip(tr("Durch die Szene gehen und Feedback einsprechen: Mule nimmt deine Stimme auf "
-                                         "und merkt sich Kamera und Cursor – Claude macht daraus Entwurfs-Notizen"))
-        self.review_action.triggered.connect(self.toggle_review)
-        review_menu.addAction(self.review_action)
-        self._review_mark_action()  # the button next to "Review" uses it too (built beforehand)
-        review_menu.addAction(self.review_mark_action)
-        self.review_unmark_action = QAction(tr("Letzte Marke zurücknehmen\tStrg+Z beim Markieren"), self)
-        self.review_unmark_action.triggered.connect(lambda: self.review.undo_mark())
-        self.review_unmark_action.setEnabled(False)
-        review_menu.addAction(self.review_unmark_action)
-        self.addAction(self.review_action)
-        self._mic_menu = review_menu.addMenu(tr("Mikrofon"))
-        self._mic_menu.aboutToShow.connect(lambda: self._fill_mic_menu(self._mic_menu))
-        review_folder_action = review_menu.addAction(tr("Review-Ordner öffnen"))
-        review_folder_action.triggered.connect(lambda: _open_folder(review.reviews_dir()))
-        help_menu = self.menuBar().addMenu(tr("&Hilfe"))
-        manual_action = QAction(tr("&Handbuch"), self, shortcut=QKeySequence("F1"))
-        manual_action.triggered.connect(self.show_manual)
-        help_menu.addAction(manual_action)
-        from . import intro
-        help_menu.addAction(tr("&Einführung in Bildern"), lambda: intro.show_intro(self))
-        help_menu.addAction(tr("Mit der eigenen &KI fragen (AI_HANDBOOK.md) …"), lambda: intro.show_ai_handbook(self))
-        help_menu.addSeparator()
-        from . import data_info
-        help_menu.addAction(tr("Wo Mule &Dateien ablegt …"), lambda: data_info.show(self))
+    def _show_cleanup_dist(self):
+        lo, hi = CLEANUP_DIST_RANGE
+        _set_quiet(self.cleanup_dist_slider, round(math.log(self.ws.cleanup_dist / lo) / math.log(hi / lo) * 100))
+        self.cleanup_dist_value.setText(_length_text(self.ws.cleanup_dist))
 
     def show_manual(self):
         """Manual (Help -> Manual, F1) - opens at the tab of the current mode."""
@@ -466,8 +327,41 @@ class MainWindow(QMainWindow):
             from .manual import ManualWindow
             self._manual = ManualWindow(self)
         vp = self.viewport
-        self._manual.open_at("Shots" if vp.timing_mode else tr("Notizen") if vp.notes_mode else "Edit" if vp.select_mode
-                             else tr("Zeichnen"))
+        self._manual.open_at("Shots" if vp.timing_mode else tr("Notes") if vp.notes_mode else "Edit" if vp.select_mode
+                             else tr("Draw"))
+
+    def show_keymap(self):
+        """Help → Keyboard shortcuts: the Keymap page of the preferences."""
+        return self.open_settings(prefs.KEYMAP)
+
+    def history(self, redo=False):
+        """Undo/redo of the Edit menu – one history for the whole window, redo reachable wherever undo is (Felix' hand
+        test 30.11.: a panel that became empty on undo swallowed redo). The viewport and the boards take Ctrl+Z/Y
+        themselves (ShortcutOverride: a running tool decides), text fields have their own; everything else arrives here.
+        Focus in a board (overlay, Note or Shots panel): the board serves the history (it first adopts what the artist
+        did on it, afterwards it shows the new state) – otherwise the viewport."""
+        from .note_board import NoteBoard
+        w = QApplication.focusWidget()
+        while w is not None and not isinstance(w, NoteBoard):
+            w = w.parentWidget()
+        if w is not None and w.vp is not None:
+            return w.undo(redo=redo)
+        self.commit_boards()  # (like the board itself: what is on the open boards first – otherwise their next
+        # commit would write over what was undone, and redo would be gone)
+        (self.viewport.redo if redo else self.viewport.undo)()
+
+    def commit_boards(self):
+        """What the artist did on the open boards (large board, Note and Shots panel) into the scene – before saving,
+        exporting, undo, closing (note_board.commit_open_boards: the one way to all boards). A commit never closes the
+        open step of a running gesture (G5: closing mid-tool merged the boards into it): the gesture ends first, taken
+        over as when its input is withdrawn (Viewport.gesture_end); a step still open after that belongs to someone
+        else, and the boards wait."""
+        from .note_board import commit_open_boards
+        for v in self.ws.viewports:
+            v.gesture_end()
+        if self.viewport.scene.core.open:
+            return
+        commit_open_boards(self.viewport)
 
     def _over_outliner(self):
         o = self.outliner
@@ -477,32 +371,41 @@ class MainWindow(QMainWindow):
         return "objects" if self._over_outliner() else "elements"
 
     def _build_toolbar(self):
-        settings = QSettings("SketchMachine", "SketchMachine")
-        for attr in ("snap_angle", "snap_scale", "snap_move"):  # snap steps (right-click menu)
-            setattr(self.ws, attr, float(settings.value(attr, getattr(self.ws, attr))))
+        settings = prefs.settings()  # (internal: recent colors)
+        for attr in ("snap_angle", "snap_scale", "snap_move"):  # snap steps (Preferences → Input & Navigation)
+            setattr(self.ws, attr, prefs.get(attr))
         vp_focus = lambda: self.viewport.setFocus()
 
         def act(icon_name, tip, checkable=True, text=None, group=None):
             a = QAction(ui.icon(icon_name) if icon_name else QIcon(), text or tip.split(":")[0], self, checkable=checkable)
-            a.setToolTip(tip)
+            keymap.bind_text(a, "setToolTip", tip)  # (keys in it follow the keymap)
             if group is not None:
                 group.addAction(a)
             return a
 
         # --- top: base state Draw | Select, on the right globals ---
-        top = QToolBar(tr("Modus"), self)
+        top = QToolBar(tr("Mode"), self)
         top.setObjectName("modes")
         top.setMovable(False)
         top.setToolButtonStyle(Qt.ToolButtonTextOnly)
         modes = QActionGroup(self)
-        self.draw_mode_action = QAction(tr("Zeichnen"), self, checkable=True, checked=True)
-        self.draw_mode_action.setToolTip(tr("Zeichnen: Stift/Pinsel (A), Radierer (D), F färbt die aktive Fläche ein – Tab wechselt zu Edit"))
+        self.draw_mode_action = QAction(tr("Draw"), self, checkable=True, checked=True)
+        keymap.bind_text(self.draw_mode_action, "setToolTip", keymap.fmt(tr('Draw: pen/brush ({key:tool.pen}), '
+        'eraser ({key:tool.eraser}), '
+        '{key:draw.colorize} colors the active '
+        'surface – {key:mode.edit} switches to '
+        'Edit')))
         self.select_action = QAction("Edit", self, checkable=True)
-        self.select_action.setToolTip(tr("Edit: wählen, transformieren, füllen, extrudieren (Tab wechselt wie in Blender)"))
-        self.notes_mode_action = QAction(tr("Notizen"), self, checkable=True)
-        self.notes_mode_action.setToolTip(tr("Notizen (N): Überschriften im Raum, mit Hinweislinien an Linien und Punkten, dahinter ein Notizbrett mit Text und Bildern – lokale Prompts"))
+        keymap.bind_text(self.select_action, "setToolTip", keymap.fmt(tr('Edit: select, transform, fill, extrude '
+        '({key:mode.edit} switches, as in Blender)')))
+        self.notes_mode_action = QAction(tr("Notes"), self, checkable=True)
+        keymap.bind_text(self.notes_mode_action, "setToolTip", keymap.fmt(tr('Notes ({key:mode.notes}): headings in '
+        'space, with leader lines to lines and '
+        'points, each backed by a note board '
+        'with text and images – local prompts')))
         self.timing_mode_action = QAction("Shots", self, checkable=True)
-        self.timing_mode_action.setToolTip(tr("Shots (Prototyp): Flipbook-Ebenen über die Zeit bemalen, Shot-Notizen mit Kameras – keine Keyframe-Animation"))
+        self.timing_mode_action.setToolTip(tr("Shots (prototype): paint flipbook layers over time, shot notes with "
+        "cameras – no keyframe animation"))
         for a in (self.draw_mode_action, self.select_action, self.notes_mode_action, self.timing_mode_action):
             modes.addAction(a)
             top.addAction(a)
@@ -517,19 +420,20 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         top.addWidget(spacer)
         top.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        self.planes_action = act("planes", tr("Zeichenhilfen ein-/ausblenden: eigene Ebenen und Zeichenflächen"))
+        self.planes_action = act("planes", tr("Show/hide drawing aids: own planes and drawing surfaces"))
         self.planes_action.setChecked(True)
         self.planes_action.toggled.connect(lambda on: self.viewport.set_planes_visible(on))
-        self.xray_action = act("xray", tr("X-Ray: alles halbtransparent, Verdecktes sanft sichtbar"))
+        self.xray_action = act("xray", tr("X-Ray: everything semi-transparent, hidden parts softly visible"))
         self.xray_action.toggled.connect(lambda on: self.viewport.set_xray(on))
-        self.wire_action = act("wire", tr("Drahtgitter: im X-Ray die Kanten importierter Meshes dazu – Rechtsklick: Deckkraft"))
+        self.wire_action = act("wire", tr("Wireframe: adds the edges of imported meshes in X-Ray – right-click: "
+        "opacity"))
         self.wire_action.toggled.connect(lambda on: (self.viewport.set_wireframe(on), vp_focus()))
         self.wire_slider = QSlider(Qt.Horizontal)
         self.wire_slider.setRange(0, 100)
         self.wire_slider.setValue(round(self.ws.wire_opacity * 100))
         self.wire_slider.setFixedWidth(140)
-        self.wire_slider.setToolTip(tr("Drahtgitter: Deckkraft der Kanten"))
-        self.wire_slider.valueChanged.connect(lambda v: self.viewport.set_wire_opacity(v / 100))
+        self.wire_slider.setToolTip(tr("Wireframe: edge opacity"))
+        self.wire_slider.valueChanged.connect(lambda v: prefs.put("wire_opacity", v / 100))
         self.wire_menu = QMenu(self)
         wire_box = QWidget()
         wire_lay = QHBoxLayout(wire_box)
@@ -544,10 +448,10 @@ class MainWindow(QMainWindow):
         # X-Ray opacity: right-click on the X-Ray icon
         self.opacity_slider = QSlider(Qt.Horizontal)
         self.opacity_slider.setRange(0, 100)
-        self.opacity_slider.setValue(60)
+        self.opacity_slider.setValue(round(self.ws.xray_opacity * 100))  # (saved: Preferences → Viewport)
         self.opacity_slider.setFixedWidth(140)
-        self.opacity_slider.setToolTip(tr("X-Ray: Deckkraft der vorderen Schicht (Verdecktes 40 % davon)"))
-        self.opacity_slider.valueChanged.connect(lambda v: self.viewport.set_xray_opacity(v / 100))
+        self.opacity_slider.setToolTip(tr("X-Ray: opacity of the front layer (hidden parts 40 % of it)"))
+        self.opacity_slider.valueChanged.connect(lambda v: prefs.put("xray_opacity", v / 100))
         self.mesh_menu = QMenu(self)
         box = QWidget()
         lay = QHBoxLayout(box)
@@ -567,16 +471,11 @@ class MainWindow(QMainWindow):
         self.material_slider = QSlider(Qt.Horizontal)
         self.material_slider.setRange(-100, 100)
         self.material_slider.setFixedWidth(140)
-        self.material_slider.setToolTip(tr("Material-Maßstab der Flächen: links feiner, rechts gröber (nur Anzeige)"))
-        start = float(settings.value("material_scale", 1.0))
+        self.material_slider.setToolTip(tr("Material scale of the surfaces: left finer, right coarser (display only)"))
+        start = prefs.get("material_scale")
         self.material_slider.setValue(round(math.log10(max(start, 0.1)) * 100))
         self.viewport.set_material_scale(start)
-
-        def on_material(v):
-            scale = 10 ** (v / 100)
-            self.viewport.set_material_scale(scale)
-            settings.setValue("material_scale", scale)
-        self.material_slider.valueChanged.connect(on_material)
+        self.material_slider.valueChanged.connect(lambda v: prefs.put("material_scale", 10 ** (v / 100)))
         mat_lay.addWidget(self.material_slider)
         mat_holder = QWidgetAction(self)
         mat_holder.setDefaultWidget(mat_box)
@@ -585,50 +484,31 @@ class MainWindow(QMainWindow):
         # at the top of the bar
         res_label = QLabel()
         res_label.setPixmap(ui.icon("mesh").pixmap(18, 18))
-        res_label.setToolTip(tr("Auflösung aller Flächen"))
+        res_label.setToolTip(tr("Resolution of all surfaces"))
         self.res_slider = QSlider(Qt.Horizontal)
         self.res_slider.setRange(0, 100)
         self.res_slider.setFixedWidth(90)
         self.res_slider.setTracking(False)  # recompute only on release (all surfaces)
-        self.res_slider.setToolTip(tr("Auflösung aller Flächen (Viewport-Qualität): multipliziert den Regler jeder Fläche im Outliner. Nur das angezeigte Netz – die Form bleibt, Rundungen werden jedes Mal neu berechnet. Der Export hat seinen eigenen Regler."))
-        res_value = QLabel()
+        self.res_slider.setToolTip(tr("Resolution of all surfaces (viewport quality): multiplies each surface's "
+        "slider in the Outliner. Displayed mesh only – the shape stays, curves are "
+        "recalculated each time. The export has its own slider."))
+        res_value = self.res_value = QLabel()
         res_value.setMinimumWidth(40)
-        start = min(max(float(settings.value("surface_res", 1.0)), 0.25), 4.0)
+        start = prefs.get("surface_res")
         self.res_slider.setValue(round((math.log(start) / math.log(16) + 0.5) * 100))
         res_value.setText(f"× {start:.2g}")
         self.viewport.set_display_resolution(start)
-
-        def on_res(v):
-            factor = 0.25 * 16 ** (v / 100)
-            res_value.setText(f"× {factor:.2g}")
-            self.viewport.set_display_resolution(factor)
-            settings.setValue("surface_res", factor)
-        self.res_slider.valueChanged.connect(on_res)
+        self.res_slider.valueChanged.connect(lambda v: prefs.put("surface_res", 0.25 * 16 ** (v / 100)))
         self.res_slider.sliderMoved.connect(lambda v: res_value.setText(f"× {0.25 * 16 ** (v / 100):.2g}"))
         self.res_slider.sliderReleased.connect(vp_focus)
-        # Color Compress: make grays (brush, tinting) readable against the background (display only) - in the
-        # View menu (below Point size)
-        compress_box = QWidget()
-        compress_lay = QHBoxLayout(compress_box)
-        compress_lay.setContentsMargins(12, 4, 12, 4)
-        compress_lay.addWidget(QLabel("Color Compress"))
-        self.compress_slider = QSlider(Qt.Horizontal)
-        self.compress_slider.setRange(0, 100)
-        self.compress_slider.setFixedWidth(140)
-        self.compress_slider.setToolTip(tr("Color Compress: Graustufen lesbar machen – auf der Kreidetafel wird der dunkelste Ton angehoben, auf dem Papier der hellste abgesenkt (nur Anzeige)"))
-        self.compress_slider.setValue(round(float(settings.value("color_compress", 0.0)) * 100))
-        theme.COLOR_COMPRESS = self.compress_slider.value() / 100
-        self.compress_slider.valueChanged.connect(self._set_compress)
-        compress_lay.addWidget(self.compress_slider)
-        self.compress_action = QWidgetAction(self)
-        self.compress_action.setDefaultWidget(compress_box)
-        self.dark_action = act("moon", tr("Kreidetafel: dunkler Viewport mit Kreidestrichen (Flächen bleiben gleich)"))
+        self.dark_action = act("moon", tr("Chalkboard: dark viewport with chalk strokes (surfaces stay the same)"))
         self.dark_action.toggled.connect(lambda on: self._set_dark(on))
-        self.color_view_action = act("palette", tr("Farbansicht: Flächen und Pinsel in Farbe – aus: alles in Schwarz-Weiß"))
-        self.color_view_action.setChecked(settings.value("color_view", True, type=bool))
+        self.color_view_action = act("palette", tr("Color view: surfaces and brush in color – off: everything black "
+        "and white"))
+        self.color_view_action.setChecked(prefs.get("color_view"))
         theme.COLOR_VIEW = self.color_view_action.isChecked()
         self.color_view_action.toggled.connect(lambda on: (self._set_color_view(on), vp_focus()))
-        self.notes_visible_action = act("note", tr("Notizen ein-/ausblenden"))
+        self.notes_visible_action = act("note", tr("Show/hide notes"))
         self.notes_visible_action.setChecked(True)
         self.notes_visible_action.toggled.connect(lambda on: (self.viewport.set_notes_visible(on), vp_focus()))
         for a in (self.notes_visible_action, self.planes_action, self.xray_action, self.wire_action):
@@ -641,7 +521,8 @@ class MainWindow(QMainWindow):
         wire_button = top.widgetForAction(self.wire_action)
         wire_button.setContextMenuPolicy(Qt.CustomContextMenu)
         wire_button.customContextMenuRequested.connect(lambda pos: self.wire_menu.popup(wire_button.mapToGlobal(pos)))
-        self.xray_action.setToolTip(tr("X-Ray: alles halbtransparent, Verdecktes sanft sichtbar – Rechtsklick: Deckkraft"))
+        self.xray_action.setToolTip(tr("X-Ray: everything semi-transparent, hidden parts softly visible – "
+        "right-click: opacity"))
         top.addWidget(res_label)
         top.addWidget(_spacer(4))
         top.addWidget(self.res_slider)
@@ -650,7 +531,7 @@ class MainWindow(QMainWindow):
         top.addSeparator()
         top.addAction(self.color_view_action)  # color / black-and-white next to paper / chalkboard
         top.addAction(self.dark_action)
-        if settings.value("viewport_dark", False, type=bool):
+        if prefs.get("viewport_dark"):
             self.dark_action.setChecked(True)
         self.addToolBar(Qt.TopToolBarArea, top)
         for a in top.actions():  # buttons with an icon show only the icon, mode switches only text
@@ -659,7 +540,7 @@ class MainWindow(QMainWindow):
                 w.setToolButtonStyle(Qt.ToolButtonTextOnly)
 
         # --- left: toolbar, depending on the mode ---
-        rail = QToolBar(tr("Werkzeuge"), self)
+        rail = QToolBar(tr("Tools"), self)
         rail.setObjectName("rail")
         rail.setMovable(False)
         rail.setOrientation(Qt.Vertical)
@@ -680,32 +561,57 @@ class MainWindow(QMainWindow):
             items.append(rail.addSeparator())
 
         tools = QActionGroup(self)
-        self.draw_action = act("pen", tr("Stift (A – nochmal A: Pinsel)"), group=tools)
-        self.brush_action = act("brush", tr("Pinsel (A – nochmal A: Stift): zeichnet wie der Stift, in Farbe mit Ölpinsel-Textur"), group=tools)
+        self.draw_action = act("pen", keymap.fmt(tr('Pen ({key:tool.pen} – {key:tool.pen} again: brush)')), group=tools)
+        self.brush_action = act("brush", keymap.fmt(tr('Brush ({key:tool.pen} – {key:tool.pen} again: pen): draws '
+        'like the pen, in color with an oil-brush texture')), group=tools)
         self.brush_action.triggered.connect(lambda: (self.viewport.set_draw_tool("brush"), vp_focus()))
         self.draw_action.setChecked(True)
-        self.erase_action = act("eraser", tr("Radierer (D): Linien und Malerei, Strg nur Linien, P durch alles"), group=tools)
+        self.erase_action = act("eraser", keymap.fmt(tr('Eraser ({key:tool.eraser}): lines and paint, Ctrl lines '
+        'only, {key:hold.penetrate} through everything')), group=tools)
         self.draw_action.triggered.connect(lambda: (self.viewport.set_draw_tool("pen"), vp_focus()))
         self.erase_action.triggered.connect(lambda: (self.viewport.set_draw_tool("eraser"), vp_focus()))
-        self.paint_mode_action = act("paintmode", tr("Malmodus (S): Stift und Pinsel malen Farbe flach auf die Fläche – keine editierbaren Linien, der neueste Strich liegt oben"))
+        self.paint_mode_action = act("paintmode", keymap.fmt(tr('Paint mode ({key:draw.paint_mode}): pen and brush '
+        'lay color flat on the surface – no editable lines, '
+        'the newest stroke is on top')))
         self.paint_mode_action.toggled.connect(lambda on: (self.viewport.set_paint_mode(on), vp_focus()))
-        self.free_action = act("free", tr("Frei-Modus (Q): an einer Linie oder einer Fläche ansetzen, gezeichnet wird in der Ebene zur Kamera durch diesen Punkt"))
+        self.free_action = act("free", keymap.fmt(tr('Free mode ({key:draw.free}): start on a line or a surface, '
+        'draws in the camera-facing plane through that point')))
         self.free_action.toggled.connect(lambda on: (self.viewport.set_free_draw(on), vp_focus()))
-        self.multi_action = act("multi", tr("Multi (B): auf mehrere Flächen zugleich zeichnen – ein Klick nimmt Flächen dazu/heraus, Klick ins Leere leert den Satz. Aus (Standard): nur die aktive Fläche, ein Klick wechselt sie"))
+        self.multi_action = act("multi", keymap.fmt(tr('Multi ({key:draw.multi}): draw on several surfaces at once – '
+        'a click adds/removes surfaces, a click on empty space clears '
+        'the set. Off (default): active surface only, a click '
+        'switches it')))
         self.multi_action.toggled.connect(lambda on: self.viewport.set_multi_mode(on))
-        self.magnet_action = act("magnet", tr("Magnet: Strichanfang und -ende rasten an Linien ein (Fangradius in Pixeln) – aus: frei zeichnen"))
-        self.magnet_action.setChecked(True)
+        self.magnet_action = act("magnet", tr("Magnet: stroke start and end snap to lines (snap radius in pixels) – "
+        "off: draw freely"))
+        self.magnet_action.setChecked(self.ws.magnet)  # (Preferences → Drawing: magnet at the start)
         self.magnet_action.toggled.connect(lambda on: (self.viewport.set_magnet(on), vp_focus()))
         add(self.draw_items, self.draw_action, self.brush_action, self.erase_action)
         sep(self.draw_items)
         # switches that modify the tools (not tools themselves): paint mode, Free, Multi, Magnet
         add(self.draw_items, self.paint_mode_action, self.free_action, self.multi_action, self.magnet_action)
+        # Right-click on the magnet: what it snaps to (backdrop is off, can be switched on – Felix 11.11.)
+        self.magnet_menu = QMenu(self)
+        snap_group = QActionGroup(self)
+        self.snap_own_action = QAction(tr("Edited objects only"), self, checkable=True, checked=True)
+        self.snap_all_action = QAction(tr("Backdrop too (position only, no connection)"), self, checkable=True)
+        for a in (self.snap_own_action, self.snap_all_action):
+            snap_group.addAction(a)
+            self.magnet_menu.addAction(a)
+        self.snap_all_action.setChecked(prefs.get("snap_backdrop"))
+        self.viewport.set_snap_backdrop(prefs.get("snap_backdrop"))
+        self.snap_all_action.toggled.connect(self._set_snap_backdrop)
+        magnet_button = self.rail.widgetForAction(self.magnet_action)
+        if magnet_button is not None:
+            magnet_button.setContextMenuPolicy(Qt.CustomContextMenu)
+            magnet_button.customContextMenuRequested.connect(
+                lambda pos: self.magnet_menu.popup(magnet_button.mapToGlobal(pos)))
         sep(self.draw_items)
         # tool options: pen/brush = Smooth
-        self.smooth_slider = self._rail_slider(tr("Smooth: Stiftspitze hängt an einer Schnur hinter dem Cursor (0 = aus)"))
+        self.smooth_slider = self._rail_slider(tr("Smooth: the pen tip trails behind the cursor on a string (0 = off)"))
         self.smooth_slider.valueChanged.connect(lambda v: self.viewport.set_smooth(v / 100))
-        self.viewport.smooth_max_factor = float(settings.value("smooth_max_factor", self.viewport.smooth_max_factor))
-        self.viewport.set_pen_max_world(settings.value("pen_max_world", self.viewport.pen_max_world))
+        self.viewport.smooth_max_factor = prefs.get("smooth_max_factor")
+        self.viewport.set_pen_max_world(prefs.get("pen_max_world"))
         smooth_icon = QLabel()
         smooth_icon.setPixmap(ui.icon("smooth").pixmap(20, 20))
         smooth_icon.setToolTip(self.smooth_slider.toolTip())
@@ -716,9 +622,11 @@ class MainWindow(QMainWindow):
         self.ws.recent_colors = [tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)) for h in recent
                                  if isinstance(h, str) and len(h) == 7][:theme.RECENT_COLORS]
         self.color_action = QAction(self)
-        self.color_action.setToolTip(tr("Farbe von Pinsel und Flächen (F im Zeichenmodus färbt ein) – Klick: Farbrad und die letzten Farben"))
+        keymap.bind_text(self.color_action, "setToolTip", keymap.fmt(tr('Color of brush and surfaces '
+        '({key:draw.colorize} in draw mode colors) – '
+        'click: color wheel and recent colors')))
         self.color_action.triggered.connect(self._open_color_popup)
-        self.swap_action = act("swap", tr("Felder umschalten: Grautöne ⇄ zuletzt benutzte Farben"), checkable=False)
+        self.swap_action = act("swap", tr("Switch swatches: grays ⇄ recently used colors"), checkable=False)
         self.swap_action.triggered.connect(self._swap_swatches)
         self.tone_actions = []
         tone_group = QActionGroup(self)
@@ -730,8 +638,8 @@ class MainWindow(QMainWindow):
         self._color_popup = None
         # pressure sensitivity (graphics tablet) per tool, saved in the settings
         for tool in self.ws.pressure:
-            self.ws.pressure[tool] = float(settings.value(f"pressure_{tool}", 0.0))
-        self.pressure_slider = self._rail_slider(tr("Druckempfindlichkeit"))
+            self.ws.pressure[tool] = prefs.get(f"pressure_{tool}")
+        self.pressure_slider = self._rail_slider(tr("Pressure sensitivity"))
         self.pressure_slider.valueChanged.connect(self._set_pressure)
         pressure_icon = QLabel()
         pressure_icon.setPixmap(ui.icon("pressure").pixmap(20, 20))
@@ -750,27 +658,44 @@ class MainWindow(QMainWindow):
         transforms = QActionGroup(self)
         transforms.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
         self.transform_actions = {}
-        for tool, name, tip in (("translate", "translate", tr("Verschieben (T)")), ("rotate", "rotate", tr("Drehen (R)")),
-                                ("scale", "scale", tr("Skalieren (E)"))):
+        for tool, name, tip in (("translate", "translate", keymap.fmt(tr('Move ({key:edit.translate})'))), ("rotate", "rotate", keymap.fmt(tr('Rotate ({key:edit.rotate})'))),
+                                ("scale", "scale", keymap.fmt(tr('Scale ({key:edit.scale})')))):
             a = act(name, tip, group=transforms)
             a.triggered.connect(lambda on, t=tool: (self.viewport.set_transform_tool(t if on else None), vp_focus()))
             self.transform_actions[tool] = a
-        self.axis_action = act("axis", tr("Achsenmodus (Alt+A): das Gizmo verschiebt/dreht nur den Pivot der Auswahl"))
+        self.axis_action = act("axis", keymap.fmt(tr('Axis mode ({key:edit.axis_mode}): the gizmo moves/rotates only '
+        'the pivot of the selection')))
         self.axis_action.toggled.connect(lambda on: self.viewport.set_axis_mode(on))
-        self.local_action = act("local", tr("Lokal statt Welt ausrichten (Space+M schaltet Welt, Lokal, Kamera durch)"))
+        # Right-click on the axis button: where the axis of the selected object belongs (Felix 11.11.)
+        self.axis_menu = QMenu(self)
+        self.axis_menu.addAction(tr("Axis to the center"), lambda: self.viewport.place_axis("center"))
+        self.axis_menu.addAction(tr("Axis to the bottom center"), lambda: self.viewport.place_axis("bottom"))
+        self.axis_menu.addAction(tr("Axis to the selection"), lambda: self.viewport.place_axis("selection"))
+        self.axis_menu.addAction(tr("Reset axis"), lambda: self.viewport.reset_pivot())
+        axis_button = self.rail.widgetForAction(self.axis_action)
+        if axis_button is not None:
+            axis_button.setContextMenuPolicy(Qt.CustomContextMenu)
+            axis_button.customContextMenuRequested.connect(
+                lambda pos: self.axis_menu.popup(axis_button.mapToGlobal(pos)))
+        self.local_action = act("local", keymap.fmt(tr('Align local instead of world ({key:view.space} cycles world, '
+        'local, camera)')))
         self.local_action.toggled.connect(lambda on: (self.viewport.set_local_space(on), vp_focus()))
         add(self.select_items, *self.transform_actions.values())
         sep(self.select_items)
-        self.view_space_action = act("view_space", tr("Aus Kameraperspektive ausrichten: Achsen wie die Ansicht, für Verschieben, Drehen und Skalieren (Space+M schaltet Welt, Lokal, Kamera durch)"))
+        self.view_space_action = act("view_space", keymap.fmt(tr('Align from view: axes follow the camera, for move, '
+        'rotate and scale ({key:view.space} cycles world, '
+        'local, camera)')))
         self.view_space_action.toggled.connect(lambda on: (self.viewport.set_view_space(on), vp_focus()))
         add(self.select_items, self.axis_action, self.local_action, self.view_space_action)
         sep(self.select_items)
         comp_group = QActionGroup(self)
         self.component_actions = {}
         for key, (comp, tip) in enumerate((
-                ("point", tr("Punkte wählen (1): Linienenden und Ecken; verbundene Linien verformen sich weich mit")),
-                ("edge", tr("Kanten wählen (2): Linien bzw. Stücke zwischen zwei Punkten")),
-                ("face", tr("Flächen wählen (3): Flächen (Doppelklick: samt Linien darauf)"))), start=1):
+                ("point", keymap.fmt(tr('Select points ({key:comp.point}): line ends and corners; connected lines '
+                'deform softly along'))),
+                ("edge", keymap.fmt(tr('Select edges ({key:comp.edge}): lines or pieces between two points'))),
+                ("face", keymap.fmt(tr('Select surfaces ({key:comp.face}): surfaces (double-click: with the lines on '
+                'them)')))), start=1):
             a = act(comp, tip, group=comp_group)
             a.setChecked(comp == "edge")
             a.triggered.connect(lambda _=False, c=comp: (self.viewport.set_component(c), vp_focus()))
@@ -779,9 +704,11 @@ class MainWindow(QMainWindow):
         # drag points: automatic / soft / hard (point and edge mode); hardness (K) and smoothing (J) only via key
         knot_group = QActionGroup(self)
         self.knot_actions = {}
-        for mode, tip in (("auto", tr("Punkte ziehen: automatisch – Punkte auf Rundungen weich, an Ecken hart (Standard)")),
-                          ("soft", tr("Punkte ziehen: immer weich – die Linie biegt sich ohne Knick bis zu den Nachbarpunkten")),
-                          ("hard", tr("Punkte ziehen: immer hart – geradlinig bis zu den Nachbarpunkten, mit Knick am Punkt"))):
+        for mode, tip in (("auto", tr("Drag points: automatic – points on curves soft, at corners hard (default)")),
+                          ("soft", tr("Drag points: always soft – the line bends without a kink up to the neighbor "
+                          "points")),
+                          ("hard", tr("Drag points: always hard – straight up to the neighbor points, with a kink at "
+                          "the point"))):
             a = act(f"knot_{mode}", tip, group=knot_group)
             a.setChecked(mode == "auto")
             a.triggered.connect(lambda _=False, m=mode: (self.viewport.set_knot_mode(m), vp_focus()))
@@ -798,14 +725,14 @@ class MainWindow(QMainWindow):
     def _build_layers_button(self, top):
         """Next to X-Ray: show/hide lines, color lines and painting individually (check marks, the menu stays open).
         The button lights up as long as something is hidden."""
-        self.layers_action = QAction(ui.icon("layers"), tr("Ein-/Ausblenden"), self, checkable=True)
-        self.layers_action.setToolTip(tr("Ein-/Ausblenden: Linien, Farblinien, Malerei und Flächen einzeln (nur Anzeige)"))
+        self.layers_action = QAction(ui.icon("layers"), tr("Show/Hide"), self, checkable=True)
+        self.layers_action.setToolTip(tr("Show/hide: lines, color lines, paint and surfaces separately (display only)"))
         menu = QMenu(self)
         box = QWidget()
         lay = QVBoxLayout(box)
         lay.setContentsMargins(12, 8, 12, 8)
         self.layer_checks = {}
-        for name, text in (("lines", tr("Linien")), ("brush", tr("Farblinien")), ("paint", tr("Malerei")), ("surfaces", tr("Flächen"))):
+        for name, text in (("lines", tr("Lines")), ("brush", tr("Color lines")), ("paint", tr("Paint")), ("surfaces", tr("Surfaces"))):
             check = QCheckBox(text)
             check.setChecked(True)
             check.toggled.connect(lambda on, n=name: self._set_layer(n, on))
@@ -830,9 +757,9 @@ class MainWindow(QMainWindow):
         button = QToolButton()
         button.setText("Cleanup")
         button.setPopupMode(QToolButton.InstantPopup)
-        button.setToolTip(tr("Aufräumen – wirkt auf die Auswahl; mit „Global“ auf die ganze Szene"))
+        button.setToolTip(tr("Clean up – acts on the selection; with “Global” on the whole scene"))
         menu = QMenu(button)
-        self.cleanup_global_action = menu.addAction(tr("Global – auf die ganze Szene anwenden"))
+        self.cleanup_global_action = menu.addAction(tr("Global – apply to the whole scene"))
         self.cleanup_global_action.setCheckable(True)
         self.cleanup_global_action.toggled.connect(lambda on: self.viewport.set_cleanup_global(on))
         # snap range: how close (in space, world units) ends or an end and a line must be to be welded,
@@ -840,43 +767,37 @@ class MainWindow(QMainWindow):
         gap_box = QWidget()
         gap_lay = QHBoxLayout(gap_box)
         gap_lay.setContentsMargins(10, 4, 10, 4)
-        gap_lay.addWidget(QLabel(tr("Fangweite")))
+        gap_lay.addWidget(QLabel(tr("Snap distance")))
         self.cleanup_dist_slider = QSlider(Qt.Horizontal)
         self.cleanup_dist_slider.setRange(0, 100)
         self.cleanup_dist_slider.setFixedWidth(120)
-        self.cleanup_dist_slider.setToolTip(tr("Lücken schließen, Verschweißen, Verschmelzen: Enden (bzw. Ende und Linie), die im Raum näher als das liegen, werden verbunden – unabhängig vom Zoom"))
-        gap_value = QLabel()
+        self.cleanup_dist_slider.setToolTip(tr("Close gaps, weld, merge: ends (or an end and a line) closer in space "
+        "than this get connected – independent of zoom"))
+        gap_value = self.cleanup_dist_value = QLabel()
         gap_value.setMinimumWidth(48)
-        settings = QSettings("SketchMachine", "SketchMachine")
         lo, hi = CLEANUP_DIST_RANGE
-        to_dist = lambda v: lo * (hi / lo) ** (v / 100)
-        self.ws.cleanup_dist = min(max(float(settings.value("cleanup_dist", self.ws.cleanup_dist)), lo), hi)
-        self.cleanup_dist_slider.setValue(round(math.log(self.ws.cleanup_dist / lo) / math.log(hi / lo) * 100))
-        gap_value.setText(_length_text(self.ws.cleanup_dist))
-
-        def on_gap(v):
-            self.ws.cleanup_dist = to_dist(v)
-            gap_value.setText(_length_text(self.ws.cleanup_dist))
-            QSettings("SketchMachine", "SketchMachine").setValue("cleanup_dist", self.ws.cleanup_dist)
-        self.cleanup_dist_slider.valueChanged.connect(on_gap)
+        self.ws.cleanup_dist = prefs.get("cleanup_dist")
+        self._show_cleanup_dist()
+        self.cleanup_dist_slider.valueChanged.connect(lambda v: prefs.put("cleanup_dist", lo * (hi / lo) ** (v / 100)))
         gap_lay.addWidget(self.cleanup_dist_slider)
         gap_lay.addWidget(gap_value)
         gap_holder = QWidgetAction(menu)
         gap_holder.setDefaultWidget(gap_box)
         menu.addAction(gap_holder)
         menu.addSeparator()
-        for key, text in (("all", tr("Aufräumen: verschweißen + verschmelzen")), ("weld", tr("Verschweißen (Lücken schließen)")),
-                          ("crossings", tr("Enden und Kreuzungen verbinden (lose Enden nah an Linien, Kreuzungen im Raum)")),
-                          ("fuse", tr("Verschmelzen (geteilte Linien wieder zu einer)")), (None, None),
-                          ("straighten", tr("Fast gerade Stücke begradigen")), ("dissolve", tr("Eingefügte Punkte auflösen")),
-                          ("duplicates", tr("Doppelte Linien entfernen")), ("tiny", tr("Winzige Linien und Punkte löschen")),
-                          ("empty", tr("Leere Stroke-Objekte löschen")), (None, None),
-                          ("relink", tr("Flächen wieder an ihre Linien hängen"))):
+        for key, text in (("all", tr("Clean up: weld + merge")), ("weld", tr("Weld (close gaps)")),
+                          ("crossings", tr("Connect ends and crossings (loose ends near lines, crossings in space)")),
+                          ("fuse", tr("Merge (split lines back into one)")), (None, None),
+                          ("straighten", tr("Straighten nearly straight pieces")), ("dissolve", tr("Dissolve inserted points")),
+                          ("duplicates", tr("Remove duplicate lines")), ("tiny", tr("Delete tiny lines and points")),
+                          ("empty", tr("Delete empty stroke objects")), (None, None),
+                          ("relink", tr("Reattach surfaces to their lines"))):
             if key is None:
                 menu.addSeparator()
                 continue
             menu.addAction(text, lambda k=key: self.viewport.run_cleanup(k))
         button.setMenu(menu)
+        self.cleanup_menu = menu  # (also Edit → Cleanup)
         self.cleanup_button = button
         self.cleanup_item = top.addWidget(button)
 
@@ -885,11 +806,11 @@ class MainWindow(QMainWindow):
         if getattr(self, "review_mark_action", None) is not None:
             return self.review_mark_action
         # "Mark" tool: on at start, every click into a view or onto a board sets a mark
-        self.review_mark_action = QAction(tr("Markieren"), self, checkable=True)
-        self.review_mark_action.setToolTip(tr("Während des Reviews: jeder Klick in die Ansicht oder auf ein Bild im Brett "
-                                              "setzt eine Marke (der Ring zeigt vorher, was getroffen wird). Navigieren "
-                                              "mit Alt oder Leertaste wie immer. Aus: normal weiterarbeiten, das Review "
-                                              "nimmt weiter auf"))
+        self.review_mark_action = QAction(tr("Mark"), self, checkable=True)
+        self.review_mark_action.setToolTip(tr("During the review: every click in the view or on a picture on a board "
+                                              "sets a mark (the ring shows first what it hits). Navigate with Alt or "
+                                              "Space as always. Off: keep working normally, the review keeps "
+                                              "recording"))
         self.review_mark_action.toggled.connect(lambda on: self.review.set_marking(on))
         self.review_mark_action.setEnabled(False)
         return self.review_mark_action
@@ -901,7 +822,8 @@ class MainWindow(QMainWindow):
         button = QToolButton()
         button.setText(tr("Review"))
         button.setPopupMode(QToolButton.InstantPopup)
-        button.setToolTip(tr("Review: durch die Szene gehen und Feedback einsprechen – Claude macht daraus Entwurfs-Notizen"))
+        button.setToolTip(tr("Review: walk through the scene and talk your feedback – your AI assistant turns it "
+        "into draft notes"))
         self.review_menu = QMenu(button)
         self.review_menu.aboutToShow.connect(self._fill_review_menu)
         button.setMenu(self.review_menu)
@@ -914,7 +836,7 @@ class MainWindow(QMainWindow):
         self.review_mark_item = top.addWidget(mark)
         self.review_mark_item.setVisible(False)
         send = QToolButton()
-        send.setText(tr("Review absenden"))
+        send.setText(tr("Send Review"))
         send.clicked.connect(self.send_review)
         self.review_send_button = send
         self.review_send_item = top.addWidget(send)
@@ -926,16 +848,16 @@ class MainWindow(QMainWindow):
         menu.addAction(self.review_mark_action)
         menu.addAction(self.review_unmark_action)
         menu.addSeparator()
-        mics = menu.addMenu(tr("Mikrofon"))
+        mics = menu.addMenu(tr("Microphone"))
         self._fill_mic_menu(mics)
         ready = review.whisper_python() is not None
-        menu.addAction(tr("Transkription eingerichtet ✓ – neu einrichten …") if ready else
-                       tr("Transkription einrichten …"), self.open_whisper_setup)
+        menu.addAction(tr("Transcription set up ✓ – set up again …") if ready else
+                       tr("Set Up Transcription …"), self.open_whisper_setup)
         last = review.find_review()
-        info = menu.addAction(tr("Letztes Review: {0}").format(os.path.basename(last)) if last else
-                              tr("Noch kein Review aufgenommen"))
+        info = menu.addAction(tr("Last review: {0}").format(os.path.basename(last)) if last else
+                              tr("No review recorded yet"))
         info.setEnabled(False)
-        menu.addAction(tr("Review-Ordner öffnen"), lambda: _open_folder(review.reviews_dir()))
+        menu.addAction(tr("Open Reviews Folder"), lambda: _open_folder(review.reviews_dir()))
 
     def send_review(self):
         if self.review_sender.phase == "working" and not self.review.active:  # click "Claude is working": off
@@ -943,20 +865,20 @@ class MainWindow(QMainWindow):
             return
         status, folder = self.review_sender.send()
         if status == "none":
-            self.statusBar().showMessage(tr("Noch kein Review aufgenommen – Review → Review starten"), 5000)
+            self.statusBar().showMessage(tr("No review recorded yet – Review → Start review"), 5000)
         elif status == "transcribing":
-            self.statusBar().showMessage(tr("Review abgeschickt – wird transkribiert, danach sag Claude Bescheid"), 8000)
+            self.statusBar().showMessage(tr("Review sent – transcribing, then tell your AI assistant"), 8000)
         elif status == "ready":
-            self.statusBar().showMessage(tr("Review bereit – im Claude-Chat „Review ist da“ schreiben (der Satz liegt in "
-                                            "der Zwischenablage, Strg+V)"), 15000)
+            self.statusBar().showMessage(tr("Review ready – write “Review is ready” in the chat with your AI "
+                                            "assistant (the sentence is on the clipboard, Ctrl+V)"), 15000)
 
     def _spin_send(self):
         self._send_frame += 1
         self._style_review()
 
     def _review_sent(self, name, made):
-        self.statusBar().showMessage(tr("Review „{0}“: {1} Entwurf/Entwürfe eingefügt – im Brett ✓ Übernehmen, Strg+Z "
-                                        "nimmt alle zurück").format(name, made), 20000)
+        self.statusBar().showMessage(keymap.fmt(tr('Review “{0}”: {1} draft(s) inserted – ✓ Accept on the board, '
+        '{key:edit.undo} takes them all back')).format(name, made), 20000)
 
     def _style_review(self):
         if getattr(self, "review", None) is None or getattr(self, "review_button", None) is None:
@@ -968,25 +890,25 @@ class MainWindow(QMainWindow):
         if phase in ("transcribing", "working"):
             if not self._send_spin.isActive():
                 self._send_spin.start()
-            wait = tr("Transkribiere …") if phase == "transcribing" else tr("Claude arbeitet …")
+            wait = tr("Transcribing …") if phase == "transcribing" else tr("AI assistant is working …")
             button.setText("◐◓◑◒"[self._send_frame % 4] + " " + wait)
             if phase == "working":
-                button.setToolTip(tr("Claude ruft gerade Mule-Werkzeuge auf. Kommt zwei Minuten nichts mehr, geht die "
-                                     "Anzeige von selbst aus. Klick: Anzeige jetzt ausschalten"))
+                button.setToolTip(tr("Your AI assistant is calling Mule tools right now. If nothing comes for two "
+                                     "minutes, this turns off by itself. Click: turn it off now"))
             button.setStyleSheet(f"QToolButton {{ color: {ui.ACCENT}; font-weight: bold; }}")
         else:
             if getattr(self, "_send_spin", None) is not None:
                 self._send_spin.stop()
             if phase == "ready":
-                button.setText(tr("Bereit – sag Claude Bescheid"))
-                button.setToolTip(tr("Im Claude-Chat „Review ist da“ schreiben – der Satz liegt in der Zwischenablage "
-                                     "(Strg+V). Nochmal klicken: Satz erneut kopieren"))
+                button.setText(tr("Ready – tell your AI assistant"))
+                button.setToolTip(tr("Write “Review is ready” in the chat with your AI assistant – the sentence is "
+                                     "on the clipboard (Ctrl+V). Click again: copy it again"))
                 button.setStyleSheet(f"QToolButton {{ color: {ui.ACCENT}; }}")
             else:
-                button.setText(tr("Review absenden"))
-                button.setToolTip(tr("Review fertig machen: Aufnahme beenden, transkribieren, Backup der Szene "
-                                     "(review_backups) – dann im Claude-Chat Bescheid sagen; die Entwürfe erscheinen "
-                                     "auf einmal in der offenen Szene"))
+                button.setText(tr("Send Review"))
+                button.setToolTip(tr("Finish the review: stop recording, transcribe, back up the scene "
+                                     "(review_backups) – then tell your AI assistant in the chat; the drafts appear "
+                                     "all at once in the open scene"))
                 button.setStyleSheet("")
         on = self.review.active
         if on:
@@ -1027,8 +949,8 @@ class MainWindow(QMainWindow):
         for k, (a, c) in enumerate(zip(self.tone_actions, self._swatch_colors())):
             a.setEnabled(c is not None)
             a.setIcon(ui.swatch(rgb255(c) if c is not None else [60, 60, 62]))
-            a.setToolTip((tr("Grauton {0}").format(k + 1) if self.ws.swatch_mode == "gray" else tr("Letzte Farbe {0}").format(k + 1))
-                         if c is not None else tr("noch keine Farbe benutzt"))
+            a.setToolTip((tr("Gray {0}").format(k + 1) if self.ws.swatch_mode == "gray" else tr("Recent color {0}").format(k + 1))
+                         if c is not None else tr("no color used yet"))
             a.blockSignals(True)
             a.setChecked(c is not None and tuple(round(x, 3) for x in c) == current)
             a.blockSignals(False)
@@ -1050,7 +972,7 @@ class MainWindow(QMainWindow):
             recent = [c for c in self.ws.recent_colors if max(abs(a - b) for a, b in zip(c, rgb)) > 1 / 255]
             self.ws.recent_colors = [tuple(rgb)] + recent[:theme.RECENT_COLORS - 1]
             if persist:
-                QSettings("SketchMachine", "SketchMachine").setValue(
+                prefs.settings().setValue(
                     "recent_colors", ["#" + "".join(f"{int(round(x * 255)):02x}" for x in c) for c in self.ws.recent_colors])
         self._refresh_swatches()
 
@@ -1077,7 +999,7 @@ class MainWindow(QMainWindow):
             self.color_view_action.setChecked(on)
             self.color_view_action.blockSignals(False)
         if persist:
-            QSettings("SketchMachine", "SketchMachine").setValue("color_view", bool(on))
+            prefs.put("color_view", bool(on))
         for vp in self.ws.viewports:
             vp.update()
 
@@ -1085,14 +1007,7 @@ class MainWindow(QMainWindow):
         tool = self.viewport.ws.draw_tool
         self.viewport.set_pressure(tool, value / 100)
         if persist:
-            QSettings("SketchMachine", "SketchMachine").setValue(f"pressure_{tool}", value / 100)
-
-    def _set_compress(self, value, persist=True):
-        theme.COLOR_COMPRESS = value / 100
-        if persist:
-            QSettings("SketchMachine", "SketchMachine").setValue("color_compress", value / 100)
-        for vp in self.ws.viewports:
-            vp.update()
+            prefs.put(f"pressure_{tool}", value / 100)
 
     def _set_dark(self, on, persist=True):
         """Viewport light (drawing paper) or dark (chalkboard) - applies to all viewports."""
@@ -1102,7 +1017,7 @@ class MainWindow(QMainWindow):
             self.dark_action.setChecked(on)
             self.dark_action.blockSignals(False)
         if persist:
-            QSettings("SketchMachine", "SketchMachine").setValue("viewport_dark", bool(on))
+            prefs.put("viewport_dark", bool(on))
         for vp in self.ws.viewports:
             vp.update()
 
@@ -1113,6 +1028,11 @@ class MainWindow(QMainWindow):
         s.setToolTip(tip)
         s.sliderReleased.connect(lambda: self.viewport.setFocus())  # keyboard shortcuts stay in the viewport
         return s
+
+    def _set_snap_backdrop(self, on):
+        prefs.put("snap_backdrop", bool(on))  # (saved; _pref_changed applies it)
+        self.magnet_action.setIcon(ui.icon("magnet_all" if on else "magnet"))
+        self.viewport.setFocus()
 
     def _sync_toggles(self):
         """Update the buttons when a mode was switched by key."""
@@ -1155,9 +1075,10 @@ class MainWindow(QMainWindow):
         if not sel and not notes:  # options only for the active tool
             for item in self.pen_option_items:
                 item.setVisible(tool in ("pen", "brush"))
-            tip = {"pen": tr("Druckempfindlichkeit des Stifts: Strichbreite – 0 = immer gleich, 1 = leichteste Berührung 10 %, festeste 200 % der Stiftgröße"),
-                   "brush": tr("Druckempfindlichkeit des Pinsels: Strichbreite – 0 = immer gleich, 1 = 10 % bis 200 %"),
-                   "eraser": tr("Druckempfindlichkeit des Radierers: Radiergröße – 0 = immer gleich, 1 = 10 % bis 200 %")}[tool]
+            tip = {"pen": tr("Pen pressure sensitivity: stroke width – 0 = always the same, 1 = lightest touch 10 %, "
+            "firmest 200 % of pen size"),
+                   "brush": tr("Brush pressure sensitivity: stroke width – 0 = always the same, 1 = 10 % to 200 %"),
+                   "eraser": tr("Eraser pressure sensitivity: eraser size – 0 = always the same, 1 = 10 % to 200 %")}[tool]
             self.pressure_slider.setToolTip(tip)
             self.pressure_icon.setToolTip(tip)
             value = round(vp.ws.pressure[tool] * 100)
@@ -1195,7 +1116,7 @@ class MainWindow(QMainWindow):
                 panel.commit()
                 panel.show_note(vp, None)
             return
-        tm = vp.scene.timing
+        tm = read.shots(vp.scene)
         if self._shot_scope == "global":
             note = tm.global_note
         else:
@@ -1243,10 +1164,10 @@ class MainWindow(QMainWindow):
                 panel.show_note(vp, None)
             return
         if self._note_scope == "global":
-            note = vp.scene.global_note
+            note = read.project_note(vp.scene)
         else:
-            note = vp.scene.note_by_id(vp.ws.active_note) if vp.ws.active_note is not None else None
-            if vp.scene.is_shot_note(note):
+            note = read.note(vp.scene, vp.ws.active_note)
+            if note is not None and read.is_shot_note(vp.scene, note.id):
                 note = None  # shot notes are in the Shots panel
         nid = note.id if note is not None else None
         if nid != panel.note_id:
@@ -1254,6 +1175,19 @@ class MainWindow(QMainWindow):
             panel.show_note(vp, nid)
         elif note is not None and not panel.edited() and (note.board != panel.loaded or note.title != panel.loaded_title):
             panel.show_note(vp, nid)  # undo, overlay or heading changed in the viewport
+
+    def _sync_note_overlay(self):
+        """Large note board (overlay): shows the core like the panels – after an undo/redo that did not come through
+        it (menu, toolbar, another board) it loads the new state; if its note is gone, it closes. Only shows: writes
+        nothing (what the artist did on it and has not yet adopted stays, as in the panels)."""
+        board = getattr(self, "_note_board", None)
+        if board is None or board.note_id is None or board.committing or board.vp is None:
+            return
+        note = read.note(board.vp.scene, board.note_id)
+        if note is None:
+            board.close_board()
+        elif not board.edited() and (note.board != board.loaded or note.title != board.loaded_title):
+            board._load(note, keep_view=True)
 
     def reset_workspace(self):
         """View -> Reset workspace: all panels and bars docked again at their factory place. The
@@ -1270,13 +1204,13 @@ class MainWindow(QMainWindow):
         self._sync_note_panel()
         self._sync_timing_docks()
         self.viewport.setFocus()
-        self.viewport.notify(tr("Arbeitsbereich zurückgesetzt"))
+        self.viewport.notify(tr("Workspace reset"))
 
     def set_note_pinned(self, on):
         """Pin the note board: the Note panel stays visible in every mode (pin in the panel, View menu)."""
         on = bool(on)
         self._note_pinned = on
-        QSettings("SketchMachine", "SketchMachine").setValue("note_pinned", on)
+        prefs.settings().setValue("note_pinned", on)
         for widget in (self.note_panel.pin_button, getattr(self, "pin_note_action", None)):
             if widget is not None and widget.isChecked() != on:
                 widget.blockSignals(True)
@@ -1294,7 +1228,7 @@ class MainWindow(QMainWindow):
 
     def _recorder_changed(self):
         rec = self.recorder
-        self.rec_action.setText(tr("Aufnahme beenden") if rec.active else tr("Aufnahme starten"))
+        self.rec_action.setText(tr("Stop Recording") if rec.active else tr("Start Recording"))
         self._rec_label.setVisible(rec.active or self.review.active)
         if rec.active or self.review.active:
             self._rec_timer.start()
@@ -1302,7 +1236,7 @@ class MainWindow(QMainWindow):
         else:
             self._rec_timer.stop()
             if rec.folder:
-                self.statusBar().showMessage(tr("Aufnahme gespeichert: {0}").format(rec.folder), 10000)
+                self.statusBar().showMessage(tr("Recording saved: {0}").format(rec.folder), 10000)
 
     # --- Review (review.py) ---
     def toggle_review(self):
@@ -1314,21 +1248,20 @@ class MainWindow(QMainWindow):
 
     def _offer_whisper(self):
         """Without Whisper, offer once to set up transcription (the review records anyway)."""
-        settings = QSettings("SketchMachine", "SketchMachine")
-        if review.whisper_python() is not None or settings.value("whisper_ask_off", False, type=bool):
+        if review.whisper_python() is not None or prefs.get("whisper_ask_off"):
             return
-        box = QMessageBox(QMessageBox.Question, tr("Transkription einrichten?"), tr(
-            "Das Review nimmt auf. Für das Transkript – damit die KI versteht, was du sagst – braucht Mule einmalig "
-            "Whisper (läuft nur auf diesem Rechner, etwa 2–4 GB). Jetzt einrichten? Es läuft im Hintergrund, du kannst "
-            "weiter reviewen."), parent=self)
-        go = box.addButton(tr("Einrichten …"), QMessageBox.AcceptRole)
-        box.addButton(tr("Später"), QMessageBox.RejectRole)
-        never = box.addButton(tr("Nicht mehr fragen"), QMessageBox.DestructiveRole)
+        box = QMessageBox(QMessageBox.Question, tr("Set up transcription?"), tr(
+            "The review is recording. For the transcript – so the AI understands what you say – Mule needs Whisper "
+            "once (runs only on this computer, about 2–4 GB). Set it up now? It runs in the background, you can keep "
+            "reviewing."), parent=self)
+        go = box.addButton(tr("Set Up …"), QMessageBox.AcceptRole)
+        box.addButton(tr("Later"), QMessageBox.RejectRole)
+        never = box.addButton(tr("Don't ask again"), QMessageBox.DestructiveRole)
         box.exec()
         if box.clickedButton() is go:
             self.open_whisper_setup()
         elif box.clickedButton() is never:
-            settings.setValue("whisper_ask_off", True)
+            prefs.put("whisper_ask_off", True)
 
     def open_whisper_setup(self):
         from . import whisper_setup
@@ -1347,38 +1280,39 @@ class MainWindow(QMainWindow):
 
     def _review_marked(self, n, hit, name):
         if hit:
-            self.statusBar().showMessage(tr("Hier! – Marke {0} auf {1}").format(n, name or "?"), 3000)
+            self.statusBar().showMessage(tr("Here! – mark {0} on {1}").format(n, name or "?"), 3000)
         else:
-            self.statusBar().showMessage(tr("Hier! – Marke {0}: nichts unter dem Cursor getroffen (nur Bild und Stelle)")
+            self.statusBar().showMessage(tr("Here! – mark {0}: nothing under the cursor (picture and spot only)")
                                          .format(n), 3500)
 
     def _review_unmarked(self, n):
-        self.statusBar().showMessage(tr("Marke {0} zurückgenommen").format(n) if n else tr("Keine Marke zum Zurücknehmen"),
+        self.statusBar().showMessage(tr("Mark {0} taken back").format(n) if n else tr("No mark to take back"),
                                      3000)
 
     def _review_aiming(self, name):
         if name == "-":
             return
-        self.statusBar().showMessage(tr("Markieren: {0} – Klick setzt die Marke").format(name) if name
-                                     else tr("Markieren: nichts unter dem Cursor – ein Klick setzt die Marke trotzdem (nur Bild und Stelle)"),
+        self.statusBar().showMessage(tr("Mark: {0} – a click sets the mark").format(name) if name
+                                     else tr("Mark: nothing under the cursor – a click still sets the mark (picture "
+                                     "and spot only)"),
                                      1500)
 
     def _fill_mic_menu(self, menu):
         menu.clear()
         chosen = review.saved_microphone()
         group = []
-        for dev_id, name in [("", tr("Standard des Systems"))] + review.microphones():
+        for dev_id, name in [("", tr("System default"))] + review.microphones():
             a = menu.addAction(name)
             a.setCheckable(True)
             a.setChecked(dev_id == chosen)
             a.triggered.connect(lambda _=False, d=dev_id: review.save_microphone(d))
             group.append(a)
         if len(group) == 1:
-            menu.addAction(tr("(kein Mikrofon gefunden)")).setEnabled(False)
+            menu.addAction(tr("(no microphone found)")).setEnabled(False)
 
     def _review_changed(self):
         rv = self.review
-        self.review_action.setText(tr("Review beenden") if rv.active else tr("Review starten"))
+        self.review_action.setText(tr("Stop Review") if rv.active else tr("Start Review"))
         self.review_mark_action.setEnabled(rv.active)
         self.review_unmark_action.setEnabled(rv.active)
         self._style_review()
@@ -1387,26 +1321,24 @@ class MainWindow(QMainWindow):
             self._rec_timer.start()
             self._update_rec_label()
             if not rv.audio.ok:
-                QMessageBox.warning(self, tr("Review"), tr("Ohne Ton: {0}. Kamera und Cursor werden trotzdem "
-                                                           "aufgezeichnet.").format(rv.audio.error))
+                QMessageBox.warning(self, tr("Review"), tr("No sound: {0}. Camera and cursor are recorded anyway.").format(rv.audio.error))
         else:
             if not self.recorder.active:
                 self._rec_label.hide()
                 self._rec_timer.stop()
             if rv.folder:
-                msg = tr("Review gespeichert – Transkript läuft im Hintergrund …") if rv.transcribing() else \
-                    tr("Review gespeichert: {0}").format(rv.folder)
+                msg = tr("Review saved – transcribing in the background …") if rv.transcribing() else \
+                    tr("Review saved: {0}").format(rv.folder)
                 self.statusBar().showMessage(msg, 10000)
 
     def _review_transcribed(self, folder, ok):
         name = os.path.basename(folder)
         if ok:
-            self.statusBar().showMessage(tr("Review „{0}“ transkribiert – sag Claude: „Mach aus dem letzten Review "
-                                            "Notizen“").format(name), 15000)
+            self.statusBar().showMessage(tr("Review “{0}” transcribed – tell your AI assistant: “Turn the last "
+                                            "review into notes”").format(name), 15000)
         else:
-            self.statusBar().showMessage(tr("Review „{0}“: kein Transkript (Whisper nicht gefunden oder Fehler – "
-                                            "siehe transkript_fehler.txt). Claude kann es später nochmal "
-                                            "versuchen.").format(name), 15000)
+            self.statusBar().showMessage(tr("Review “{0}”: no transcript (Whisper not found or an error – see "
+                                            "transkript_fehler.txt). Your AI assistant can try again later.").format(name), 15000)
 
     def _update_rec_label(self):
         rec = self.recorder
@@ -1420,9 +1352,9 @@ class MainWindow(QMainWindow):
         if self.review.active:
             self._style_review()
             s = int(self.review.elapsed())
-            parts.append(f"● REVIEW {s // 60:d}:{s % 60:02d}" + ("" if self.review.audio.ok else tr(" (ohne Ton)"))
-                         + (tr(" · Markieren: Klick setzt eine Marke, Strg+Z nimmt sie zurück") if self.review.marking
-                            else tr(" · Markieren aus")))
+            parts.append(f"● REVIEW {s // 60:d}:{s % 60:02d}" + ("" if self.review.audio.ok else tr(" (no sound)"))
+                         + (tr(" · Mark: a click sets a mark, Ctrl+Z takes it back") if self.review.marking
+                            else tr(" · marking off")))
         self._rec_label.setText("   ".join(parts))
 
     def _set_note_scope(self, scope):
@@ -1437,22 +1369,22 @@ class MainWindow(QMainWindow):
         nid = self.note_panel.note_id
         if nid is None:
             return
-        if nid == self.viewport.scene.global_note.id:
+        if nid == read.PROJECT_NOTE:
             from .note_board import open_board
             open_board(self.viewport, nid)
         else:
             self.viewport.notes_tool.open_board(nid)
 
     def _update_title(self):
-        name = os.path.basename(self.path) if self.path else tr("Unbenannt")
+        name = os.path.basename(self.location) if self.location else tr("Untitled")  # (converted: <name>_core.mule*)
         star = "*" if self.viewport.scene.dirty else ""
-        self.setWindowTitle(f"{name}{star} – Mule Create")
+        self.setWindowTitle(f"{name}{star} – Mule Create" + (f" [{tag}]" if (tag := os.environ.get("MULE_TITLE_TAG")) else ""))
 
     # --- File ---
     def _confirm_discard(self):
         if not self.viewport.scene.dirty:
             return True
-        answer = QMessageBox.question(self, tr("Ungespeicherte Änderungen"), tr("Änderungen speichern?"),
+        answer = QMessageBox.question(self, tr("Unsaved changes"), tr("Save changes?"),
                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
         if answer == QMessageBox.Save:
             return self.save_scene()
@@ -1460,120 +1392,151 @@ class MainWindow(QMainWindow):
 
     def new_scene(self):
         if self._confirm_discard():
-            self.path, self.last_brief = None, None
+            self.last_brief = None
             self._backup_hash = None
-            self.viewport.set_scene(Scene())
+            self.viewport.set_scene(file.empty())
 
     def open_scene(self):
         if not self._confirm_discard():
             return
-        path, _ = QFileDialog.getOpenFileName(self, tr("Szene öffnen"), "", FILE_FILTER)
+        path, _ = QFileDialog.getOpenFileName(self, tr("Open scene"), self.scene_folder(), FILE_FILTER)
         if path:
             self.load_path(path)
 
     def load_path(self, path):
         """Load a scene from a file (Open dialog, double-click on a scene)."""
+        from .core import model
         try:
-            scene, data = Scene.load(path)
+            # Mule runs on the core: a file in the core format is read directly, one of the file versions 1–6
+            # (older Mule) is converted once (core/file.py, core/from_legacy.py, sketch_machine/legacy_1_6)
+            scene, data = file.open_scene(path)
         except Exception as exc:  # file broken or wrong format
-            QMessageBox.warning(self, tr("Öffnen fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Open failed"), str(exc))
             return
-        self.path, self.last_brief = path, None
+        self.last_brief = None
+        # (converted: Save never overwrites the old file – the old Mule could no longer read it afterwards;
+        # file.save rejects it too. The session has no path yet, "Save" asks for the name and suggests
+        # Session.location: <name>_core.mule)
         self._backup_hash = None
         backup.add_recent(path)
         if data.get("views"):  # viewport layout with all cameras
             self.views.set_state(data["views"])
-        elif data.get("camera"):  # older files: one camera
-            self.views.set_single_camera(data["camera"])
         self.viewport.set_scene(scene)
-        report = scene.net_report
-        if report and report.get("migrated"):  # older file: curve net just created
-            self.viewport.notify(tr("Kurvennetz übernommen: {0} Punkte, davon {1} verbunden, {2} offene Linienenden – beim Speichern im neuen Format").format(report['points'], report['shared'], report['free_ends']))
-        if scene.load_warnings:
-            QMessageBox.warning(self, tr("Geometrie fehlt"),
-                                tr("Diese Dateien konnten nicht geladen werden:\n\n") + "\n".join(scene.load_warnings))
+        if data.get("format") != model.FORMAT:
+            missing = scene.report.get("missing") or {}
+            held = sum((scene.report.get("held") or {}).values())
+            self.statusBar().showMessage(
+                tr("Scene from an older Mule converted – saving creates a new file, the old one stays.")
+                + (" " + tr("{0} surface(s) carried over with their shape only (frozen: their border was not in "
+                            "their object).").format(held) if held else "")
+                + (" " + tr("Not carried over:") + " " + ", ".join(f"{k} {v}" for k, v in missing.items()) if missing else ""),
+                12000)
+        without = read.without_shape(scene.core)
+        if without:
+            self.statusBar().showMessage(tr("{0} surface(s) without a shape are not shown").format(len(without)), 12000)
+        if scene.warnings:
+            QMessageBox.warning(self, tr("Geometry missing"),
+                                tr("These files could not be loaded:\n\n") + "\n".join(scene.warnings))
 
     def import_geometry(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, tr("Geometrie importieren"), os.path.dirname(self.path or ""),
+        paths, _ = QFileDialog.getOpenFileNames(self, tr("Import geometry"), os.path.dirname(self.location or ""),
                                                 GEOMETRY_FILTER)
         for path in paths:
-            self.statusBar().showMessage(tr("Lade {0} …").format(os.path.basename(path)))
+            self.statusBar().showMessage(tr("Loading {0} …").format(os.path.basename(path)))
             QApplication.setOverrideCursor(Qt.WaitCursor)
             QApplication.processEvents()
             try:
-                mesh = self.viewport.import_mesh(path)
+                top = self.viewport.import_mesh(path)
             except Exception as exc:
-                QMessageBox.warning(self, tr("Import fehlgeschlagen"), f"{os.path.basename(path)}:\n{exc}")
+                QMessageBox.warning(self, tr("Import failed"), f"{os.path.basename(path)}:\n{exc}")
                 continue
             finally:
                 QApplication.restoreOverrideCursor()
-            parts = [mesh] if hasattr(mesh, "geo") else \
-                [o for o in self.viewport.scene.descendants(mesh) if hasattr(o, "geo")]
-            tris = sum(m.geo.triangle_count for m in parts)
-            self.statusBar().showMessage(tr("Importiert: {0} ({1:,} Dreiecke").format(mesh.name, tris)
-                                         + (tr(", {0} Meshes in der Hierarchie der Datei)").format(len(parts)) if len(parts) > 1 else ")"),
+            from .core import read
+            sc = self.viewport.scene
+            core = sc.core
+            parts = [core.objects[i] for i in [top] + core.below(top) if core.objects[i].kind == "mesh"]
+            tris = sum(read.mesh_net(m).triangle_count for m in parts)
+            self.statusBar().showMessage(tr("Imported: {0} ({1:,} triangles").format(core.objects[top].name, tris)
+                                         + (tr(", {0} meshes in the file's hierarchy)").format(len(parts)) if len(parts) > 1 else ")"),
                                          5000)
 
     def import_reference(self, name):
         """Reference object in real size (person 1.80 m, car, house) at the origin – only for comparing sizes."""
+        from .core import hierarchy
         path = os.path.join(paths.REFERENCE_DIR, name + ".usda")
         try:
-            mesh = self.viewport.import_mesh(path)
+            top = self.viewport.import_mesh(path)
         except Exception as exc:
-            QMessageBox.warning(self, tr("Import fehlgeschlagen"), f"{os.path.basename(path)}:\n{exc}")
+            QMessageBox.warning(self, tr("Import failed"), f"{os.path.basename(path)}:\n{exc}")
             return
-        lo, hi = mesh.world_bounds()
-        self.statusBar().showMessage(tr("Referenzobjekt eingefügt: {0} ({1:.2f} × {2:.2f} × {3:.2f} m)").format(
-            mesh.name, *(hi - lo)), 5000)
+        sc = self.viewport.scene
+        lo, hi = hierarchy.box(sc.core, [top])
+        self.statusBar().showMessage(tr("Reference object inserted: {0} ({1:.2f} × {2:.2f} × {3:.2f} m)").format(
+            sc.core.objects[top].name, *(hi - lo)), 5000)
 
     def save_scene(self, quiet=False):
         """Save; quiet: without a window - an error comes back as OSError (MCP: a dialog blocked the call)."""
         if self.path is None:
             return self.save_scene_as()
-        board = getattr(self.views, "_note_board", None)
-        if board is not None and board.note_id is not None:
-            board.commit()  # open note board first into the note
-        self.note_panel.commit()
-        self.shots_panel.commit()
+        self.commit_boards()
         try:
-            self.viewport.scene.save(self.path, extra={"views": self.views.state()})
+            file.save(self.viewport.scene, self.path, extra={"views": self.views.state()})
         except OSError as exc:
             if quiet:
                 raise
-            QMessageBox.warning(self, tr("Speichern fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Save failed"), str(exc))
             return False
         backup.add_recent(self.path)
         self._update_title()
-        self.statusBar().showMessage(tr("Gespeichert: {0}").format(self.path), 4000)
+        self.statusBar().showMessage(tr("Saved: {0}").format(self.path), 4000)
         return True
 
+    @property
+    def path(self):
+        """The file that "Save" writes to without asking – it belongs to the open session (Session.path; None: new
+        or converted and not yet saved)."""
+        return self.viewport.scene.path
+
+    @path.setter
+    def path(self, value):
+        self.viewport.scene.path = value or None
+
+    @property
+    def location(self):
+        """What the open scene stands for – name and folder for backups, brief export, review (Session.location)."""
+        return self.viewport.scene.location
+
+    def scene_folder(self):
+        """The folder of the open scene (next to its file; new and unsaved: Documents/Mule, like the backups)."""
+        return os.path.dirname(os.path.abspath(self.location)) if self.location else backup.home()
+
     def scene_base(self):
-        return assoc.strip_ext(os.path.basename(self.path or "skizze"))
+        return assoc.strip_ext(os.path.basename(self.location or "skizze"))
 
     def export_brief_to(self, folder=None):
         """Export the brief without a dialog (MCP export_brief): with the saved assignment, without focus. Without folder
         next to the scene as <scene>_brief. Returns the folder."""
         from . import brief
         base = self.scene_base()
-        self.note_panel.commit()
-        self.shots_panel.commit()
-        task = brief.task_clean(self.viewport.scene.brief_task)
-        if folder is None and task.get("based_on") and task.get("kind") != "discuss":  # review round
+        self.commit_boards()
+        task = brief.task_clean(read.brief(self.viewport.scene.core)[0])
+        if folder is None and task.get("based_on"):  # review round
             return self._export_review_round(task, None, None)
-        target = folder or os.path.join(os.path.dirname(self.path or os.path.abspath(".")), f"{base}_brief")
+        target = folder or os.path.join(self.scene_folder(), f"{base}_brief")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             brief.export(self.viewport.scene, self.viewport, target, base)
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = target
-        self.statusBar().showMessage(tr("Sketch Brief (über Claude): {0}").format(target), 8000)
+        self.statusBar().showMessage(tr("Sketch Brief (via the AI assistant): {0}").format(target), 8000)
         return target
 
     def claude_prompt(self, target):
         """Autoprompt for the AI chat after the export (as in the brief dialog)."""
         from .brief_dialog import autoprompt
-        return autoprompt(self.scene_base(), target, self.viewport.scene.brief_task)
+        return autoprompt(self.scene_base(), target, read.brief(self.viewport.scene.core)[0])
 
     def export_brief(self):
         """Export the Sketch Brief (brief.md, brief.json, views, scene.usd, note images) into a folder."""
@@ -1582,65 +1545,64 @@ class MainWindow(QMainWindow):
         from .brief_dialog import BriefDialog
         scene = self.viewport.scene
         # selection as focus only if checked (otherwise a forgotten selection would narrow the brief)
-        chosen = [i for i in self.viewport.ws.selection if scene.object_by_id(i) is not None]
-        self.note_panel.commit()
-        self.shots_panel.commit()
+        chosen = [i for i in self.viewport.ws.selection if read.find(scene.core, i) is not None]
+        self.commit_boards()
         QApplication.setOverrideCursor(Qt.WaitCursor)  # analysis for the hints in the dialog (reused on export)
         try:
             data = brief.analyse(scene)
         finally:
             QApplication.restoreOverrideCursor()
         base = self.scene_base()
-        start = os.path.join(os.path.dirname(self.path or os.path.abspath(".")), f"{base}_brief")
+        start = os.path.join(self.scene_folder(), f"{base}_brief")
         from . import timing_export
-        dlg = BriefDialog(self, scene.brief_task, len(chosen), brief.precheck(scene, data), base, start,
-                          scene.brief_clarified, scene.timing.interp if timing_export.has_cameras(scene) else None)
+        old_task, clarified = read.brief(scene.core)  # (task and clarifications are in the core, object "brief")
+        interp = read.shots(scene).interp
+        dlg = BriefDialog(self, old_task, len(chosen), brief.precheck(scene, data), base, start,
+                          clarified, interp if timing_export.has_cameras(scene) else None)
         if dlg.exec() != QDialog.Accepted:
             return
         task = dlg.values()
-        if timing_export.has_cameras(scene) and dlg.timing_interp() != scene.timing.interp:
-            scene.timing.interp = dlg.timing_interp()  # remembered with the scene (also applies to the USD export)
-            scene.dirty = True
-        if task != scene.brief_task:
-            scene.brief_task = task
-            scene.dirty = True
-            self._update_title()
-        if dlg.clear_clarified:  # discard what was clarified with the AI (in the dialog "Delete")
-            scene.brief_clarified = {}
-            scene.dirty = True
-            self._update_title()
+        if timing_export.has_cameras(scene) and dlg.timing_interp() != interp:
+            self._set_timing_interp(dlg.timing_interp())  # remembered with the scene (also applies to the USD export)
+        if task != old_task or dlg.clear_clarified:  # (Delete in the dialog: discard what was clarified with the AI)
+            hierarchy.write_brief(scene.core, task, {} if dlg.clear_clarified else None)
+        self._update_title()
         focus = chosen if dlg.focus.isChecked() else None
         copy_prompt = dlg.copy_prompt.isChecked()
-        QSettings("SketchMachine", "SketchMachine").setValue("brief_copy_prompt", copy_prompt)
-        if task.get("based_on") and task.get("kind") != "discuss":  # review round for the running chat
+        prefs.put("brief_copy_prompt", copy_prompt)
+        if task.get("based_on"):  # review round for the running chat
             return self._export_review_round(task, focus, data, copy_prompt, dlg)
-        folder = QFileDialog.getExistingDirectory(self, tr("Ordner für den Sketch Brief wählen"), os.path.dirname(start))
+        folder = QFileDialog.getExistingDirectory(self, tr("Choose a folder for the Sketch Brief"), os.path.dirname(start))
         if not folder:
             return
         target = os.path.join(folder, f"{base}_brief")
         from . import brief_v4, recipes
-        if task.get("kind") != "discuss" and task.get("recipe") and recipes.find(task["recipe"]) is None:
+        if task.get("recipe") and recipes.find(task["recipe"]) is None:
             # the chosen recipe went missing or broke after the dialog (e.g. edited meanwhile): never switch silently
-            if QMessageBox.question(self, tr("Brief-Recipe"), tr("Das Recipe „{0}“ ist nicht installiert oder gerade nicht nutzbar. Mit Mule Default exportieren?").format(task["recipe"])) != QMessageBox.Yes:
+            if QMessageBox.question(self, tr("Brief recipe"), tr("The recipe „{0}“ is not installed or not usable "
+            "right now. Export with Mule Default?").format(task["recipe"])) != QMessageBox.Yes:
                 return
-        if task.get("kind") != "discuss" and brief_v4.running(target, recipes.get(task.get("recipe"))):  # do not swap rules in the middle of a run
-            if QMessageBox.question(self, tr("Laufender Lauf"), tr("Im Ordner {0} läuft schon ein Lauf. Regeln, Rollen und Hooks bleiben, wie sie sind; neu geschrieben werden nur Inhalt und Bilder (brief.md, project.md, views, notes). Trotzdem exportieren?").format(brief_v4.work_dir(target))) != QMessageBox.Yes:
+        if brief_v4.running(target, recipes.get(task.get("recipe"))):  # do not swap rules in the middle of a run
+            if QMessageBox.question(self, tr("Run in progress"), tr("A run is already going on in {0}. Rules, roles "
+            "and hooks stay as they are; only content and "
+            "pictures are rewritten (brief.md, project.md, "
+            "views, notes). Export anyway?").format(brief_v4.work_dir(target))) != QMessageBox.Yes:
                 return
-        self.note_panel.commit()
-        self.shots_panel.commit()
+        self.commit_boards()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             files = brief.export(self.viewport.scene, self.viewport, target, base, focus=focus, data=data)
         except Exception as exc:
-            QMessageBox.warning(self, tr("Export fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Export failed"), str(exc))
             return
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = target
-        self.statusBar().showMessage(tr("Sketch Brief: {0} Dateien in {1}").format(len(files), target), 8000)
+        self.statusBar().showMessage(tr("Sketch Brief: {0} files in {1}").format(len(files), target), 8000)
         if copy_prompt and dlg.prompt_text():  # autoprompt for the AI chat (subscription): paste, the AI reads the brief
             QApplication.clipboard().setText(dlg.prompt_text(target))
-            self.statusBar().showMessage(tr("Sketch Brief in {0} – Autoprompt kopiert: neue KI-Sitzung in genau diesem Ordner starten, dann Strg+V").format(target), 10000)
+            self.statusBar().showMessage(tr("Sketch Brief in {0} – autoprompt copied: start a new AI session in "
+            "exactly this folder, then Ctrl+V").format(target), 10000)
 
     def _export_review_round(self, task, focus, data, copy_prompt=False, dlg=None):
         """"Builds on": export as a review round into the brief folder of the running chat (review_round.py) - without
@@ -1651,7 +1613,9 @@ class MainWindow(QMainWindow):
             if dlg is None:  # MCP: message to Claude instead of dialog
                 raise ValueError(f"no Sketch Brief (brief.json) in {task['based_on']} – the review round needs the "
                                  "brief folder of the running chat (export dialog, „Baut auf“)")
-            QMessageBox.warning(self, tr("Review-Runde"), tr("In {0} liegt kein Sketch Brief (brief.json). Wähl unter „Baut auf“ den Brief-Ordner, in dem der laufende Chat arbeitet.").format(task["based_on"]))
+            QMessageBox.warning(self, tr("Review round"), tr("There is no Sketch Brief (brief.json) in {0}. Under "
+            "“Builds on”, choose the brief folder the running chat "
+            "works in.").format(task["based_on"]))
             return None
         base = review_round.base_of(task["based_on"])
         target = review_round.next_folder(base)
@@ -1662,44 +1626,43 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             if dlg is None:
                 raise
-            QMessageBox.warning(self, tr("Export fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Export failed"), str(exc))
             return None
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = base  # what was clarified (write_clarified) belongs into the brief of the running run
         n = review_round.round_number(target)
-        self.statusBar().showMessage(tr("Review-Runde {0}: {1} Dateien in {2}").format(n, len(files), target), 8000)
+        self.statusBar().showMessage(tr("Review round {0}: {1} files in {2}").format(n, len(files), target), 8000)
         if copy_prompt:
             own = dlg is not None and not dlg._prompt_auto and dlg.prompt.toPlainText().strip()
             QApplication.clipboard().setText(own or autoprompt(self.scene_base(), target, task))
-            self.statusBar().showMessage(tr("Review-Runde {0} in {1} – Satz kopiert: im laufenden Chat einfügen (Strg+V)").format(n, target), 12000)
+            self.statusBar().showMessage(tr("Review round {0} in {1} – sentence copied: paste it into the running "
+            "chat (Ctrl+V)").format(n, target), 12000)
         return target
 
     def export_usd(self):
         """Scene as USD (usd_export): hierarchy, surfaces as polymeshes, imported meshes referenced -
         resolution of the surfaces as a multiple of the one in the viewport."""
         from . import usd_export
-        base = assoc.strip_ext(os.path.basename(self.path or "skizze"))
-        start = os.path.join(os.path.dirname(self.path or os.path.abspath(".")), f"{base}.usd")
-        path, _ = QFileDialog.getSaveFileName(self, tr("Szene als USD exportieren"), start,
-                                              tr("USD binär (*.usd *.usdc);;USD Text (*.usda)"))
+        start = os.path.join(self.scene_folder(), f"{self.scene_base()}.usd")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export scene as USD"), start,
+                                              tr("USD binary (*.usd *.usdc);;USD text (*.usda)"))
         if not path:
             return
         options = self._usd_options()
         if options is None:
             return
         mult, tubes = options
-        self.note_panel.commit()
-        self.shots_panel.commit()
+        self.commit_boards()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             usd_export.write(self.viewport.scene, path, mult=mult, tubes=tubes)
         except Exception as exc:
-            QMessageBox.warning(self, tr("Export fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Export failed"), str(exc))
             return
         finally:
             QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(tr("Szene als USD: {0}").format(path), 8000)
+        self.statusBar().showMessage(tr("Scene as USD: {0}").format(path), 8000)
 
     def _usd_options(self):
         """Small dialog: resolution of the surfaces (x viewport) and whether lines additionally come as tubes.
@@ -1707,21 +1670,22 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout
         from . import usd_export
         dlg = QDialog(self)
-        dlg.setWindowTitle(tr("Szene als USD"))
+        dlg.setWindowTitle(tr("Scene as USD"))
         form = QFormLayout(dlg)
         mult = QDoubleSpinBox(decimals=2, minimum=0.25, maximum=4.0, singleStep=0.25, value=usd_export.DEFAULT_MULT)
-        mult.setToolTip(tr("Raster-Flächen (Lofts, Kurvenflächen) im Verhältnis zur Dichte im Viewport – der ist zum glatten Anzeigen sehr dicht; importierte Geometrie bleibt immer, wie sie ist"))
-        form.addRow(tr("Auflösung der Flächen (× Viewport):"), mult)
-        tubes = QCheckBox(tr("Linien zusätzlich als Röhren (Polymesh, Durchmesser = Strichbreite)"))
+        mult.setToolTip(tr("Grid surfaces (lofts, curve surfaces) relative to the viewport density – which is very "
+        "dense for smooth display; imported geometry always stays as it is"))
+        form.addRow(tr("Surface resolution (× viewport):"), mult)
+        tubes = QCheckBox(tr("Also export lines as tubes (polymesh, diameter = stroke width)"))
         form.addRow(tubes)
         from PySide6.QtWidgets import QComboBox
         from . import timing_export
         scene = self.viewport.scene
         interp = QComboBox()  # timing cameras: only if there are any
-        interp.addItem(tr("gestuft – wie in Mule (jede Stellung hält bis zur nächsten)"), "step")
-        interp.addItem(tr("linear zwischen den Stellungen (weich machst du danach im 3D-Programm)"), "linear")
-        interp.setCurrentIndex(1 if scene.timing.interp == "linear" else 0)
-        form.addRow(tr("Shot-Kameras:"), interp)
+        interp.addItem(tr("stepped – as in Mule (each position holds until the next)"), "step")
+        interp.addItem(tr("linear between the positions (make it smooth afterwards in your 3D software)"), "linear")
+        interp.setCurrentIndex(1 if read.shots(scene).interp == "linear" else 0)
+        form.addRow(tr("Shot cameras:"), interp)
         form.setRowVisible(interp, timing_export.has_cameras(scene))
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dlg.accept)
@@ -1729,10 +1693,19 @@ class MainWindow(QMainWindow):
         form.addRow(buttons)
         if dlg.exec() != QDialog.Accepted:
             return None
-        if timing_export.has_cameras(scene) and interp.currentData() != scene.timing.interp:
-            scene.timing.interp = interp.currentData()
-            scene.dirty = True
+        if timing_export.has_cameras(scene) and interp.currentData() != read.shots(scene).interp:
+            self._set_timing_interp(interp.currentData())
         return mult.value(), tubes.isChecked()
+
+    def _set_timing_interp(self, interp):
+        """Camera interpolation for the export ("step"/"linear"): content of the scene, written into the core (timing
+        settings of the scene object) as an undo step of its own."""
+        core = self.viewport.scene.core
+        e = core.objects[0].settings
+        core.write(0, settings=dict(e, timing=dict(e["timing"], interp=interp)))
+        core.step()
+        self.viewport._changed()
+        self._update_title()
 
     def export_curves(self):
         """Only the curves (curve_export): USD for 3D programs or JSON for scripts and AI chats."""
@@ -1741,9 +1714,10 @@ class MainWindow(QMainWindow):
         if options is None:
             return
         kind, hidden, tubes = options
-        filters = tr("Kurven als JSON (*.json)") if kind == "json" else tr("USD binär (*.usd *.usdc);;USD Text (*.usda)")
-        path, _ = QFileDialog.getSaveFileName(self, tr("Kurven exportieren"),
-                                              curve_export.default_path(self.path, kind), filters)
+        filters = tr("Curves as JSON (*.json)") if kind == "json" else tr("USD binary (*.usd *.usdc);;USD text "
+        "(*.usda)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export curves"),
+                                              curve_export.default_path(self.location, kind), filters)
         if not path:
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1753,24 +1727,24 @@ class MainWindow(QMainWindow):
             else:
                 count, dropped = curve_export.write_usd(self.viewport.scene, path, hidden, tubes, self.viewport.fov)
         except Exception as exc:
-            QMessageBox.warning(self, tr("Export fehlgeschlagen"), str(exc))
+            QMessageBox.warning(self, tr("Export failed"), str(exc))
             return
         finally:
             QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(tr("{0} Kurven, {1} doppelte weggelassen: {2}").format(count, dropped, path), 8000)
+        self.statusBar().showMessage(tr("{0} curves, {1} duplicates left out: {2}").format(count, dropped, path), 8000)
 
     def _curve_options(self):
         """Small dialog: format, hidden items, tubes (USD only). None: cancelled; otherwise (format, hidden, tubes)."""
         from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QRadioButton
         dlg = QDialog(self)
-        dlg.setWindowTitle(tr("Kurven exportieren"))
+        dlg.setWindowTitle(tr("Export curves"))
         form = QFormLayout(dlg)
-        usd = QRadioButton(tr("USD – für Houdini, Blender, Maya"), checked=True)
+        usd = QRadioButton(tr("USD – for Houdini, Blender, Maya"), checked=True)
         form.addRow(usd)
-        form.addRow(QRadioButton(tr("JSON – für Skripte und KI-Chats (lesbarer Text)")))
-        hidden = QCheckBox(tr("Ausgeblendetes mitnehmen"))
+        form.addRow(QRadioButton(tr("JSON – for scripts and AI chats (readable text)")))
+        hidden = QCheckBox(tr("Include hidden objects"))
         form.addRow(hidden)
-        tubes = QCheckBox(tr("Zusätzlich als Röhren (Polymesh, Durchmesser = Strichbreite)"))
+        tubes = QCheckBox(tr("Also as tubes (polymesh, diameter = stroke width)"))
         usd.toggled.connect(tubes.setEnabled)
         form.addRow(tubes)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -1782,29 +1756,25 @@ class MainWindow(QMainWindow):
         return ("usd" if usd.isChecked() else "json"), hidden.isChecked(), usd.isChecked() and tubes.isChecked()
 
     def save_scene_as(self):
-        path, _ = QFileDialog.getSaveFileName(self, tr("Szene speichern"), self.path or "szene" + assoc.EXT, FILE_FILTER)
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save scene"),
+                                              self.location or os.path.join(self.scene_folder(), "szene" + assoc.EXT),
+                                              FILE_FILTER)
         if not path:
             return False
-        self.path = assoc.with_ext(path)
-        return self.save_scene()
-
-    def _set_language(self, code):
-        if code == i18n.saved_language():
-            return
-        i18n.set_language(code)
-        QMessageBox.information(self, "Sprache / Language",  # in both languages: the new one is what is meant
-                                "Die neue Sprache gilt nach dem nächsten Start von Mule.\n\n"
-                                "The new language applies the next time Mule starts.")
+        before, self.path = self.path, assoc.with_ext(path)
+        if not self.save_scene():
+            self.path = before  # (rejected, e.g. a scene of an older Mule as target: file.save)
+            return False
+        return True
 
     def closeEvent(self, e):
-        self.note_panel.commit()
-        self.shots_panel.commit()
+        self.commit_boards()
         if self._confirm_discard():
             if self.recorder.active:
                 self.recorder.stop()
             if self.review.active:
                 self.review.stop()  # Claude fetches the transcript later (review_read)
-            QSettings("SketchMachine", "SketchMachine").setValue("window_state", self.saveState())
+            prefs.settings().setValue("window_state", self.saveState())
             e.accept()
         else:
             e.ignore()
@@ -1830,8 +1800,12 @@ def make_window(app):
         from . import selftest
         sys.exit(selftest.run(window, app, sys.argv[sys.argv.index("--selftest") + 1]))
     from . import mcp_server
-    window.mcp = mcp_server.start(window)  # Claude (subscription) sees the scene: http://127.0.0.1:8770/mcp
-    assoc.register()  # double-click on a .mule scene opens this Mule (Windows only, per user)
+    window.mcp = None
+    if prefs.get("mcp_on"):  # the AI assistant sees the scene: http://127.0.0.1:<port>/mcp (Preferences → Brief & AI)
+        mcp_server.PORT = prefs.get("mcp_port")
+        window.mcp = mcp_server.start(window, mcp_server.PORT)
+    if not os.environ.get("MULE_TITLE_TAG"):  # (a tagged prototype does not grab the double-click)
+        assoc.register()  # double-click on a .mule scene opens this Mule (Windows only, per user)
     return window
 
 
@@ -1843,10 +1817,22 @@ def show_window(window):
         QTimer.singleShot(startup.FADE_MS + 50, lambda: window.load_path(sys.argv[1]))
     from . import intro
     QTimer.singleShot(startup.FADE_MS + 600, lambda: intro.ask_at_first_start(window))  # once: offer the intro
-    if window.mcp is None:  # port taken: otherwise the AI silently talks to the other Mule
+    if window.mcp is None and prefs.get("mcp_on"):  # port taken: otherwise the AI silently talks to the other Mule
         QTimer.singleShot(startup.FADE_MS + 100, lambda: window.statusBar().showMessage(tr(
-            "KI-Anbindung aus: Port {0} ist belegt (läuft schon eine Mule?) – die KI sieht dann die andere Mule"
+            "AI connection off: port {0} is in use (is another Mule running?) – the AI then sees the other Mule"
         ).format(mcp_server.PORT), 20000))
+
+
+def _set_quiet(widget, value):
+    """Set a slider or check without triggering its own handler (the value comes from the preferences)."""
+    if (widget.isChecked() if hasattr(widget, "isChecked") and widget.isCheckable() else widget.value()) == value:
+        return
+    widget.blockSignals(True)
+    if hasattr(widget, "setChecked") and widget.isCheckable():
+        widget.setChecked(bool(value))
+    else:
+        widget.setValue(value)
+    widget.blockSignals(False)
 
 
 def _open_folder(path):

@@ -9,7 +9,7 @@ Only light imports here: this module runs while the big modules are still loadin
 import os
 import sys
 
-from PySide6.QtCore import QRect, QSettings, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QRect, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -26,11 +26,13 @@ LONGEST_MS = 8000  # safeguard after loading: if playback hangs, Mule starts any
 
 
 def enabled():
-    return QSettings("SketchMachine", "SketchMachine").value(SETTING, True, type=bool)
+    from . import prefs
+    return prefs.get(SETTING)
 
 
 def set_enabled(on):
-    QSettings("SketchMachine", "SketchMachine").setValue(SETTING, bool(on))
+    from . import prefs
+    prefs.put(SETTING, bool(on))
 
 
 def make_application():
@@ -45,6 +47,10 @@ def make_application():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("felixbfx.Mule")
         except Exception:
             pass
+    from . import prefs
+    scale = prefs.get("ui_scale")  # Preferences → Interface (applies at the start)
+    if scale and not os.environ.get("QT_SCALE_FACTOR"):
+        os.environ["QT_SCALE_FACTOR"] = scale
     app = QApplication(sys.argv)
     if os.path.isfile(ICON):
         app.setWindowIcon(QIcon(ICON))

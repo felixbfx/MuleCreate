@@ -21,17 +21,18 @@ def test_straight_line_by_holding_still(h: H):
 
 
 def test_scale_line_thickness(h: H):
-    sc = h.sc
-    sc.new_stroke()
-    for k in range(3):
-        sc.add_curve(line([k, 0, 0], [k, 0, 2], 10), sc.planes[0].id)
-    h.v._changed()
-    w0 = {c.id: c.widths.copy() for c in h.curves()}
+    """Drawing, Ctrl+Shift+wheel: all lines thicker (× 1.1 per notch; a wheel event is one undo step – the core merges
+    no separate notches)."""
+    from tests import core_build as ka
+    oid = ka.object(h)
+    refs = [ka.Ref(h, oid, ka.line(h, oid, line([k, 0, 0], [k, 0, 2], 10))) for k in range(3)]
+    ka.done(h)
+    w0 = [np.array(r.line.width) for r in refs]
     h.wheel(2, Qt.ControlModifier | Qt.ShiftModifier)
-    ratio = np.mean([c.widths.mean() / w0[c.id].mean() for c in h.curves()])
+    ratio = np.mean([r.line.width.mean() / w.mean() for r, w in zip(refs, w0)])
     assert abs(ratio - 1.21) < 0.01, ratio
     h.key(Qt.Key_Z, Qt.ControlModifier)
-    assert all(np.allclose(c.widths, w0[c.id]) for c in h.curves()), "one undo restores everything"
+    assert all(np.allclose(r.line.width, w) for r, w in zip(refs, w0)), "one undo restores everything"
 
 
 def test_light_levels_slider(h: H):
@@ -41,25 +42,25 @@ def test_light_levels_slider(h: H):
 
 def test_stroke_ends_in_shadow(h: H):
     """The round ends get the same shadow as the line segment beside them."""
-    sc = h.sc
-    sc.new_stroke()
+    from tests import core_build as ka
+    from sketch_machine.core import hierarchy
+    oid = ka.object(h)
     t = np.linspace(0, 1, 40)
-    sc.add_curve(np.stack([t * 4 - 2, np.zeros_like(t), np.zeros_like(t)], 1), None, np.full(40, 0.12))
-    sc.curves[-1].style, sc.curves[-1].color = "brush", (0.75, 0.25, 0.15)
+    band = ka.Ref(h, oid, ka.line(h, oid, np.stack([t * 4 - 2, np.zeros_like(t), np.zeros_like(t)], 1), width=0.12,
+                                  style="brush", color=(0.75, 0.25, 0.15)))
     corners = [np.array(p) for p in ([-3.0, 1.0, -0.6], [-0.6, 1.0, -0.6], [-0.6, 1.0, 0.6], [-3.0, 1.0, 0.6])]
-    roof = []
-    for k in range(4):  # roof as a surface: casts the shadow
-        sc.add_curve(np.linspace(corners[k], corners[(k + 1) % 4], 8), None)
-        roof.append(sc.curves[-1])
-    sc.create_fill([(c, False) for c in roof])
-    sc.sun = (0.0, 89.0)
+    roof_obj = ka.object(h)
+    roof = [ka.line(h, roof_obj, np.linspace(corners[k], corners[(k + 1) % 4], 8)) for k in range(4)]
+    ka.fill_surface(h, roof_obj, roof)  # roof as a surface: casts the shadow
+    hierarchy.settings_set(h.sc.core, 0, sun=(0.0, 89.0))
+    ka.done(h)
     h.v.ws.light_on = True
     h.v.set_planes_visible(False)
     h.camera([-1.6, 0, 0], 2.6, [0.2, 0.25, 0.9])
     img = h.save_image("cap_schatten.png")
-    end = h.scr(sc.curves[-1].points[0])
-    beside = h.scr(sc.curves[-1].points[3])
-    cap = h.pixel(img, h.scrf(sc.curves[-1].points[0] - np.array([0.04, 0, 0])).toPoint())
+    end = h.scr(band.points[0])
+    beside = h.scr(band.points[3])
+    cap = h.pixel(img, h.scrf(band.points[0] - np.array([0.04, 0, 0])).toPoint())
     rib = h.pixel(img, beside)
     h.v.ws.light_on = False
     assert abs(sum(cap) - sum(rib)) < 120, f"cap {cap} vs. ribbon {rib} (end at {end.x()}, {end.y()})"
@@ -67,10 +68,11 @@ def test_stroke_ends_in_shadow(h: H):
 
 def test_pencil_and_chalk_colour(h: H):
     from sketch_machine import theme
-    sc = h.new_scene()
-    sc.new_stroke()
-    sc.add_curve(np.linspace([0, 0, 1], [2, 0, 1], 10), sc.planes[0].id, np.full(10, 0.06))
-    h.v._changed()
+    from tests import core_build as ka
+    h.new_scene()
+    oid = ka.object(h)
+    ka.line(h, oid, np.linspace([0, 0, 1], [2, 0, 1], 10), width=0.06)
+    ka.done(h)
     h.camera([1, 0, 1], 3, [0, 1, 0.01])
     try:
         theme.set_stroke_colors((30, 60, 160), (240, 200, 60))
@@ -99,22 +101,21 @@ def test_cleanup_snap_distance(h: H):
     """Cleanup menu, snap distance in space: a 5 cm gap stays open at 2 cm and is welded at 10 cm -
     independent of zoom (far away the same as near)."""
     from sketch_machine.workspace import CLEANUP_DIST_DEFAULT
+    from tests import core_build as ka
     sc = h.sc
-    sc.new_stroke()
-    sc.add_curve(line([0, 0, 0], [1, 0, 0], 8), None)
-    a = sc.curves[-1]
-    sc.add_curve(line([1.05, 0, 0], [2, 0, 0], 8), None)
-    b = sc.curves[-1]
-    h.v._changed()
+    oid = ka.object(h)  # (built on the core; a and b read the state of now)
+    a = ka.Ref(h, oid, ka.line(h, oid, line([0, 0, 0], [1, 0, 0], 8)))
+    b = ka.Ref(h, oid, ka.line(h, oid, line([1.05, 0, 0], [2, 0, 0], 8)))
+    ka.done(h)
     h.camera([1, 0, 0], 200, [0.0, 1.0, 0.02])  # far away: under one pixel on screen
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.strokes[-1].id, c.id) for c in (a, b)]
+    h.v.edge_selection = [("line", oid, c.id) for c in (a, b)]
     try:
         h.v.ws.cleanup_dist = 0.02
         h.v.weld()
         assert np.linalg.norm(a.points[-1] - b.points[0]) > 0.04, "2 cm: gap stays"
         h.camera([1, 0, 0], 0.3, [0.0, 1.0, 0.02])  # very close
-        h.v.edge_selection = [("line", sc.strokes[-1].id, c.id) for c in (a, b)]
+        h.v.edge_selection = [("line", oid, c.id) for c in (a, b)]
         h.v.ws.cleanup_dist = 0.1
         h.v.weld()
         assert np.linalg.norm(a.points[-1] - b.points[0]) < 1e-6, "10 cm: welded"

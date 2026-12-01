@@ -1,0 +1,158 @@
+{
+ "verts": 1634,
+ "faces": 1632,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 8,
+  "4": 1626
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "3": 8
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 1440,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.0,
+    0.2894
+   ]
+  },
+  {
+   "v": 1448,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.2894,
+    0.0
+   ]
+  },
+  {
+   "v": 1456,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.0,
+    -0.2894
+   ]
+  },
+  {
+   "v": 1464,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    0.2894,
+    -0.0
+   ]
+  },
+  {
+   "v": 1553,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    0.0,
+    0.2893
+   ]
+  },
+  {
+   "v": 1561,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    -0.2893,
+    0.0
+   ]
+  },
+  {
+   "v": 1569,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    -0.0,
+    -0.2893
+   ]
+  },
+  {
+   "v": 1577,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 99,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    0.2893,
+    -0.0
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "lofted hull, 32 vertices on every section, grid caps"
+}

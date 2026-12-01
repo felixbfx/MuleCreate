@@ -240,12 +240,12 @@ def build(sections, closed, samples=SPAN_SAMPLES, g=None):
     cols = m if closed else m - 1
     i = np.arange(cols)
     j = (i + 1) % m
-    tris = []
-    for row in range(r - 1):
-        a, b = row * m, (row + 1) * m
-        tris += [np.stack([a + i, a + j, b + j], 1), np.stack([a + i, b + j, b + i], 1)]
+    a = (np.arange(r - 1) * m)[:, None]  # per row the two triangles of each cell, rows one after the other
+    first = np.stack([a + i, a + j, a + m + j], 2)
+    second = np.stack([a + i, a + m + j, a + m + i], 2)
+    tris = np.concatenate([first, second], axis=1).reshape(-1, 3)
     uv = np.zeros((len(verts), 2))
-    return verts, np.concatenate(tris).astype(np.int32), uv
+    return verts, tris.astype(np.int32), uv
 
 
 def _cr_axis(g, n, periodic):
@@ -327,12 +327,14 @@ def _rows_needed(g, periodic, tol, angle=ADAPT_ANGLE):
         return r
     limit = max(angle, 1.2 * _max_turn(g, periodic))
     k = np.arange(r, dtype=float)
+    # every column is resampled on its own: if already a few columns deviate too much, the whole grid does - most rungs
+    # of the ladder are rejected on them, only a rung that passes them is checked on all columns (the same answer)
+    few = g[:, ::g.shape[1] // 8] if g.shape[1] > 16 else None
     for n in _LADDER:
         if n < lo:
             continue
         if n >= r:
             break
-        c = _cr_axis(g, n, periodic)
         if periodic:
             t = k * n / r
             i = np.floor(t).astype(int) % n
@@ -342,6 +344,11 @@ def _rows_needed(g, periodic, tol, angle=ADAPT_ANGLE):
             i = np.minimum(np.floor(t).astype(int), n - 2)
             j = i + 1
         f = (t - np.floor(t) if periodic else t - i)[:, None, None]
+        if few is not None:
+            cf = _cr_axis(few, n, periodic)
+            if float(np.linalg.norm(cf[i] * (1 - f) + cf[j] * f - few, axis=2).max()) > tol:
+                continue
+        c = _cr_axis(g, n, periodic)
         dev = float(np.linalg.norm(c[i] * (1 - f) + c[j] * f - g, axis=2).max())
         if dev <= tol and _max_turn(c, periodic) <= limit:
             return n
@@ -376,29 +383,6 @@ def _apply_plan(g, plan, periodic):
     return np.concatenate(out)
 
 
-# The division depends only on the shape, not on the position: if a surface is moved as a whole or scaled evenly,
-# the same division still holds. Remembered per shape (fingerprint that does not change in the process; when rotated the
-# size on which the tolerance hangs changes - then it is searched anew) -
-# after releasing a drag, every surface moved along otherwise searched its division anew (harbor 11.11.: 94 surfaces of an
-# object, 0.15 s per release and per undo for this alone).
-_PLANS = {}
-
-
-def _shape_print(g, flat, size):
-    """Fingerprint of a point grid, the same for every rigidly moved copy: distances of all points to four grid points
-    and to the centroid, plus length and kink of all pieces in both directions - relative to the size, to 1e-7."""
-    r, m = g.shape[:2]
-    refs = (g[0, 0], g[r - 1, m // 3], g[r // 3, m - 1], g[r // 2, m // 2], flat.mean(axis=0))
-    parts = [np.linalg.norm(flat - p, axis=1) for p in refs]
-    for axis in (0, 1):
-        d = np.diff(g, axis=axis)
-        parts.append(np.linalg.norm(d, axis=2).ravel())
-        if d.shape[axis] > 1:
-            parts.append(np.linalg.norm(np.diff(d, axis=axis), axis=2).ravel())
-    rad = float(parts[4].max())  # size without reference to the axes; size (hull, the tolerance hangs on it) in proportion
-    return np.round(np.concatenate([*parts, [size]]) * (1e7 / max(rad, 1e-300))).astype(np.int64).tobytes()
-
-
 def adaptive_grid(g, scale, closed, breaks_r=(), breaks_c=(), ring=False, tol=ADAPT_TOL):
     """Resample a point grid (R, M, 3) for display as coarsely as its shape allows (ADAPT_TOL, ADAPT_ANGLE) -
     each direction on its own, both measured on the original grid. Otherwise like resample_grid (closed, creases at
@@ -410,32 +394,16 @@ def adaptive_grid(g, scale, closed, breaks_r=(), breaks_c=(), ring=False, tol=AD
         return g
     eps = 0.5 * tol * size  # half for each direction
     whole_ring = ring and len(g) >= 4
-    key = (g.shape, float(scale), bool(closed), bool(ring), float(tol), tuple(int(b) for b in breaks_r),
-           tuple(int(b) for b in breaks_c), _shape_print(g, flat, size))
-    plan = _PLANS.get(key)
-    if plan is None:
-        if len(_PLANS) > 4096:
-            _PLANS.clear()
-        plan = _PLANS[key] = (
-            _axis_plan(g[:-1] if whole_ring else g, eps, scale, whole_ring, () if whole_ring else breaks_r),
-            _axis_plan(np.swapaxes(g, 0, 1), eps, scale, closed, breaks_c))
-    plan_r, plan_c = plan
+    # (The division depends only on the shape: moved or uniformly scaled, the same one. It is not remembered - the
+    # display net hangs on the computed result of the surface, which a move of the object keeps; only a new shape asks.)
+    plan_r = _axis_plan(g[:-1] if whole_ring else g, eps, scale, whole_ring, () if whole_ring else breaks_r)
+    plan_c = _axis_plan(np.swapaxes(g, 0, 1), eps, scale, closed, breaks_c)
     if whole_ring:
         rows = _apply_plan(g[:-1], plan_r, True)
         rows = np.concatenate([rows, rows[:1]])
     else:
         rows = _apply_plan(g, plan_r, False)
     return np.swapaxes(_apply_plan(np.swapaxes(rows, 0, 1), plan_c, closed), 0, 1)
-
-
-def outlines(sections, closed, samples=SPAN_SAMPLES):
-    """Outline for display: first and last cross-section, for open ones also the two sides."""
-    secs = np.asarray(sections, float)
-    first, last = secs[0], secs[-1]
-    if closed:
-        return [np.vstack([first, first[:1]]), np.vstack([last, last[:1]])]
-    grid = _catmull_rom(secs, samples)
-    return [first, last, grid[:, 0], grid[:, -1]]
 
 
 # --- Lines drawn onto a loft: bound to the surface ---
@@ -491,7 +459,7 @@ def bind(points, sections, closed, tolerance, g=None):
             if out.any():
                 po = p[out]
                 best = np.full(len(po), np.inf)
-                wo = np.zeros((len(po), 3))
+                where = np.zeros((len(po), 3))
                 for X, Y, ix, iy in ((A, B, 0, 1), (B, C, 1, 2), (C, A, 2, 0)):
                     X, Y = X[out], Y[out]
                     xy = Y - X
@@ -501,10 +469,10 @@ def bind(points, sections, closed, tolerance, g=None):
                     best = np.where(better, de, best)
                     we = np.zeros((len(po), 3))
                     we[:, ix], we[:, iy] = 1 - t, t
-                    wo = np.where(better[:, None], we, wo)
+                    where = np.where(better[:, None], we, where)
                 d[out] = best
                 w0, w1, w2 = w0.copy(), w1.copy(), w2.copy()
-                w0[out], w1[out], w2[out] = wo[:, 0], wo[:, 1], wo[:, 2]
+                w0[out], w1[out], w2[out] = where[:, 0], where[:, 1], where[:, 2]
             order = np.lexsort((d, pi))                  # per point the nearest hit first
             first = order[np.r_[True, pi[order][1:] != pi[order][:-1]]]
             keep = np.isfinite(d[first])

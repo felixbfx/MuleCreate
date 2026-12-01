@@ -38,6 +38,13 @@ def _combos():
         if any(k in ("LMB", "MMB", "RMB") for k in keys):
             continue  # mouse gestures are described in words
         found.add("+".join(k.lower() for k in keys))
+    # the manual writes changeable keys as {k:action}: their combinations come from the keymap (Mule Default)
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from sketch_machine import keymap
+    for a in keymap.ACTIONS:
+        if not a.fixed:
+            found.update(k.lower() for k in a.keys if "+" in k)
     return sorted(found)
 
 

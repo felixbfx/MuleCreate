@@ -31,6 +31,7 @@ NAMES = {
     "strich_objekte": "line objects whose stroke entries were reassembled",
     "strich_objekte_geprueft": "line objects whose state was checked for the stroke list",
     "strich_upload": "strokes that were reprocessed and uploaded",
+    "strich_neu_gelegt": "stroke regions of all objects laid anew into new buffers (growing, too much dead room)",
     "flaechen_upload": "surfaces whose corners were uploaded again",
     "zeichenaufrufe": "draw calls for surfaces (one per surface and pass)",
     "undo_geprueft": "lines and surfaces the undo copy checked for changes",

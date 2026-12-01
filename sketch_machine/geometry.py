@@ -123,7 +123,7 @@ def load(path, prim=None):
         return load_obj(path)
     if ext in USD_EXT:
         return load_usd(path, prim)
-    raise ValueError(tr("Format nicht unterstützt: {0}").format(ext))
+    raise ValueError(tr("Format not supported: {0}").format(ext))
 
 
 # --- OBJ -------------------------------------------------------------------
@@ -135,7 +135,7 @@ def load_obj(path):
     except TypeError:  # older trimesh versions do not know skip_materials
         mesh = trimesh.load(path, force="mesh", process=False)
     if mesh.is_empty:
-        raise ValueError(tr("Die OBJ-Datei enthält keine Flächen."))
+        raise ValueError(tr("The OBJ file contains no faces."))
     colors = None
     visual = getattr(mesh, "visual", None)
     if visual is not None and getattr(visual, "kind", None) == "vertex":
@@ -175,7 +175,7 @@ def _open_stage(path):
         return hit[1], hit[2]
     stage = Usd.Stage.Open(path)
     if stage is None:
-        raise ValueError(tr("USD-Datei konnte nicht geöffnet werden."))
+        raise ValueError(tr("The USD file could not be opened."))
     to_y_up = Z_UP_TO_Y_UP if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else np.eye(3)
     # Without a value, centimeters apply per the USD specification. But many tools do not write the value
     # and mean meters (Houdini creates stages with 1 m per unit) -> only an explicitly set unit counts.
@@ -239,7 +239,7 @@ def load_usd(path, prim=None):
     if prim is not None:
         p = stage.GetPrimAtPath(prim)
         if not p or not p.IsA(UsdGeom.Mesh):
-            raise ValueError(tr("Prim {0} fehlt in der USD-Datei.").format(prim))
+            raise ValueError(tr("Prim {0} is missing from the USD file.").format(prim))
         prims = [p]
     else:
         prims = [p for p in Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies())
@@ -258,7 +258,7 @@ def load_usd(path, prim=None):
     if not all_v:
         if prim is not None:
             return EMPTY
-        raise ValueError(tr("Die USD-Datei enthält keine sichtbaren Meshes."))
+        raise ValueError(tr("The USD file contains no visible meshes."))
     return Geometry(np.vstack(all_v), np.vstack(all_f), np.vstack(all_c), np.vstack(all_e))
 
 

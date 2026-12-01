@@ -75,7 +75,7 @@
    ],
    [
     null,
-    "Paint follows its surface (lofts, fill surfaces); S again: back to lines"
+    "Paint belongs to the surface under the brush and follows it; S again: back to lines"
    ]
   ]
  },
@@ -153,7 +153,7 @@
    ],
    [
     null,
-    "Draw on it like on paper; wheel or [ ]: move it along its normal"
+    "Draw on it like on paper; [ ] or Shift+wheel: move it along its normal"
    ],
    [
     null,
@@ -215,6 +215,10 @@
    [
     4,
     "The gizmo sits on the selection: drag an arrow, ring or square"
+   ],
+   [
+    null,
+    "Whole objects scale at their position: line width, surfaces and paint grow along"
    ],
    [
     null,
@@ -370,7 +374,7 @@
   "legend": [
    [
     1,
-    "Objects → Symmetry: a generator null; the selected objects go under it"
+    "Object → Symmetry: a generator null; the selected objects go under it"
    ],
    [
     null,
@@ -378,7 +382,7 @@
    ],
    [
     null,
-    "Alt+G: plain group (null); Objects → Array: copies on a circle, line or path"
+    "Alt+G: plain group (null); Object → Array: copies on a circle, line or path"
    ],
    [
     null,
@@ -466,19 +470,19 @@
    ],
    [
     3,
-    "Discuss only – nothing gets built"
+    "Builds on: a review round for a chat that is already working"
    ],
    [
     4,
-    "Brief recipe: the way of working – Mule Default or your own (…)"
+    "Brief recipe with one line on what the brief is – Mule Default, Mule Image (look pictures first) or your own (…)"
    ],
    [
     5,
-    "Autoprompt: a ready sentence for the AI chat lands on the clipboard"
+    "Autoprompt: a ready sentence for the AI chat lands on the clipboard (its text folded below)"
    ],
    [
     null,
-    "Then choose a folder; start Claude Code or Codex in that brief folder"
+    "Then choose a folder; start your AI assistant (Claude Code, Codex …) in that brief folder"
    ]
   ]
  },
@@ -498,7 +502,7 @@
    ],
    [
     null,
-    "Review → Start Review: voice, camera and pointer are recorded"
+    "Brief → Start Review: voice, camera and pointer are recorded"
    ],
    [
     null,

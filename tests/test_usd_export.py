@@ -4,9 +4,10 @@ import tempfile
 
 import numpy as np
 
+from tests import core_build as ka
 from tests.harness import H, line
 from sketch_machine import usd_export
-from sketch_machine.scene import LoftSurface
+from sketch_machine.core import read
 
 
 def _open(path):
@@ -30,22 +31,24 @@ def test_surfaces_as_quads_with_normals_and_resolution(h: H):
     """Teacup: lofts as quads (shape as in the viewport), fill surface as triangles, normals and UV included; the
     multiplier refines the grid surfaces."""
     from pxr import UsdGeom
-    h.load("tests/scenes/teacup.sketch.json")
+    h.load("tests/scenes/teacup.mule")
     folder = tempfile.mkdtemp()
     usd_export.write(h.sc, os.path.join(folder, "a.usda"), mult=1.0)
     usd_export.write(h.sc, os.path.join(folder, "b.usd"), mult=2.0)
     usd_export.write(h.sc, os.path.join(folder, "c.usd"))  # default: a quarter of the viewport resolution
     stages = [_open(os.path.join(folder, n)) for n in ("a.usda", "b.usd", "c.usd")]  # keep them: otherwise the prims are gone
     a, b, c = (_by_id(st) for st in stages)
-    for k, f in enumerate(h.sc.surfaces):
+    surfaces = [(o, fl) for o in read.line_objects(h.sc.core) for fl in o.surfaces if read.has_shape(o, fl)]
+    assert any(read.grid_surface(fl) for _o, fl in surfaces) and any(not read.grid_surface(fl) for _o, fl in surfaces)
+    for k, (o, f) in enumerate(surfaces):
         mesh = UsdGeom.Mesh(a[f"F{k + 1}"][0])
         counts = set(mesh.GetFaceVertexCountsAttr().Get())
-        assert counts == ({4} if isinstance(f, LoftSurface) else {3}), (f.name, counts)
+        assert counts == ({4} if read.grid_surface(f) else {3}), (f.name, counts)
         pts = np.array(mesh.GetPointsAttr().Get())
-        ref = f.fill_mesh()[0]
+        ref = read.net_world(o, f)[0]
         assert np.allclose(pts.min(0), ref.min(0), atol=1e-3) and np.allclose(pts.max(0), ref.max(0), atol=1e-3)
         assert len(mesh.GetNormalsAttr().Get()) and UsdGeom.PrimvarsAPI(mesh).GetPrimvar("st").IsDefined()
-        if isinstance(f, LoftSurface):
+        if read.grid_surface(f):
             fine = len(UsdGeom.Mesh(b[f"F{k + 1}"][0]).GetFaceVertexCountsAttr().Get())
             assert fine > 3 * len(mesh.GetFaceVertexCountsAttr().Get()), "double resolution: about four times as many quads"
             coarse = len(UsdGeom.Mesh(c[f"F{k + 1}"][0]).GetFaceVertexCountsAttr().Get())
@@ -70,11 +73,12 @@ def test_hierarchy_symmetry_and_referenced_usd(h: H):
     stage.SetDefaultPrim(stage.GetPrimAtPath("/Part"))
     stage.GetRootLayer().Save()
     sc = h.new_scene()
-    top = sc.import_mesh(src)
-    st = sc.new_stroke(parent=None)
-    sc.add_curve(line([0.2, 0, 0], [1, 0, 0], 5), None)
+    top = h.v.import_mesh(src)
+    st = ka.object(h)
+    ka.line(h, st, line([0.2, 0, 0], [1, 0, 0], 5))
+    ka.done(h)
     h.edit_mode("edge")
-    h.v.set_selection([st.id])
+    h.v.set_selection([st])
     sym = h.v.create_null("symmetry")
     h.v._changed()
     out = os.path.join(folder, "scene.usda")
@@ -84,10 +88,10 @@ def test_hierarchy_symmetry_and_referenced_usd(h: H):
     opened = _open(out)
     ids = _by_id(opened)
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"])
-    for k, mesh in enumerate(sc.meshes):  # sits exactly as in the scene (position in the source file included)
+    for k, mid in enumerate(ka.kinds(h, "mesh")):  # sits exactly as in the scene (position in the source file included)
         prim = ids[f"M{k + 1}"][0]
         r = cache.ComputeWorldBound(prim).ComputeAlignedRange()
-        lo, hi = mesh.world_bounds()
+        lo, hi = read.mesh_frame(sc.core.objects[mid])
         assert np.allclose(r.GetMin(), lo, atol=1e-6) and np.allclose(r.GetMax(), hi, atol=1e-6), (r, lo, hi)
     assert ids["M1"][0].GetParent().GetAttribute("sketch:name").Get() == "Part", "under the null of its group"
     strokes = ids["S1"]  # symmetry: original + mirrored copy
@@ -112,15 +116,14 @@ def test_file_with_one_mesh_is_referenced_whole(h: H):
     stage.SetDefaultPrim(stage.GetPrimAtPath("/One"))
     stage.GetRootLayer().Save()
     sc = h.new_scene()
-    sc.import_mesh(src)
-    m = sc.meshes[0]
-    assert m.prim is None
+    m = sc.core.objects[h.v.import_mesh(src)]
+    assert m.kind == "mesh" and m.settings.get("prim") is None
     out = os.path.join(folder, "scene.usda")
     usd_export.write(sc, out)
     assert "@one.usda@" in open(out, encoding="utf-8").read()
     opened = _open(out)
     r = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default"]).ComputeWorldBound(_by_id(opened)["M1"][0])
-    lo, hi = m.world_bounds()
+    lo, hi = read.mesh_frame(m)
     assert np.allclose(r.ComputeAlignedRange().GetMin(), lo, atol=1e-6) and         np.allclose(r.ComputeAlignedRange().GetMax(), hi, atol=1e-6)
 
 
@@ -128,8 +131,8 @@ def test_lines_as_tubes(h: H):
     """tubes: every line additionally as a tube (8 sides, radius = half the stroke width) next to its curve."""
     from pxr import UsdGeom
     sc = h.new_scene()
-    sc.new_stroke(parent=None)
-    sc.add_curve(line([0, 0, 0], [2, 0, 0], 5), None)
+    lid = ka.line(h, ka.object(h), line([0, 0, 0], [2, 0, 0], 5))
+    ka.done(h)
     folder = tempfile.mkdtemp()
     out = os.path.join(folder, "r.usd")
     usd_export.write(sc, out, tubes=True)
@@ -140,7 +143,20 @@ def test_lines_as_tubes(h: H):
     pts = np.array(mesh.GetPointsAttr().Get())
     assert len(mesh.GetFaceVertexCountsAttr().Get()) == 8 * 4, "8 sides × 4 pieces"
     radius = np.linalg.norm(pts[:, 1:], axis=1)
-    assert np.allclose(radius, sc.strokes[0].curves[0].widths[0] / 2, atol=1e-6)
+    assert np.allclose(radius, ka.WIDTH / 2, atol=1e-6)
     usd_export.write(sc, os.path.join(folder, "plain.usd"))
     plain = _open(os.path.join(folder, "plain.usd"))  # keep it, otherwise the prims expire
     assert not [p for p in plain.Traverse() if p.GetName().endswith("_tube")], "without tubes: no tubes"
+
+
+def test_copy_wholly_behind_its_cut_plane_is_left_out(h: H):
+    """A mirrored copy whose surface lies wholly behind the cut plane has no triangles left: no corner normals to
+    compute and no mesh to write (the submarine export failed with "operands could not be broadcast")."""
+    from sketch_machine import renderer
+    normals, split = renderer._corner_normals(np.zeros((0, 3)), np.zeros((0, 3), int))
+    assert normals.shape == (0, 3, 3) and split.shape == (0, 3)
+    pts = np.array([[1.0, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0]])
+    faces = np.array([[0, 1, 2, 3]])
+    clip = ("clip", np.array([-1.0, 0, 0]), np.zeros(3))  # keeps x <= 0, the quad lies at x >= 1
+    v, f, uv, n = usd_export._apply_ops(pts, faces, np.zeros((1, 4, 2)), usd_export.corner_normals(pts, faces), [clip])
+    assert len(f) == 0 and len(n) == 0

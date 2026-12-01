@@ -11,7 +11,7 @@ import numpy as np
 from .i18n import tr
 
 SIZES = {"s": 0.22, "m": 0.35, "l": 0.55, "xl": 0.9}  # line height of the heading in world units
-SIZE_NAMES = {"s": tr("Klein"), "m": tr("Mittel"), "l": tr("Groß"), "xl": tr("Sehr groß")}
+SIZE_NAMES = {"s": tr("Small"), "m": tr("Medium"), "l": tr("Large"), "xl": tr("Very large")}
 RELINK_TOL = 0.02  # Line split/replaced: re-link when a line lies this close to the old anchor point
 UP = np.array([0.0, 1.0, 0.0])
 
@@ -63,10 +63,10 @@ def relink(curves, point, tol=RELINK_TOL):
     return best[0], best[1]
 
 
-def right_vector(note, cam_right):
-    """Horizontal reading direction of the note: with the camera (yaw None) or fixed, rotated."""
-    if note.yaw is not None:
-        return np.array([math.cos(note.yaw), 0.0, -math.sin(note.yaw)])
+def right_vector(yaw, cam_right):
+    """Horizontal reading direction of a note: with the camera (yaw None) or fixed, rotated by yaw."""
+    if yaw is not None:
+        return np.array([math.cos(yaw), 0.0, -math.sin(yaw)])
     r = np.array([cam_right[0], 0.0, cam_right[2]], float)
     n = float(np.linalg.norm(r))
     return r / n if n > 1e-6 else np.array([1.0, 0.0, 0.0])

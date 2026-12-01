@@ -1,0 +1,305 @@
+{
+ "verts": 1264,
+ "faces": 1216,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 8,
+  "4": 1152,
+  "5": 8,
+  "b3": 96
+ },
+ "poles": 16,
+ "poles_by_valence": {
+  "5": 8,
+  "3": 8
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 529,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.4,
+   "hops": 6,
+   "tags": [
+    "boss",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.7369,
+    -1.1622,
+    0.3114
+   ]
+  },
+  {
+   "v": 533,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.4,
+   "hops": 6,
+   "tags": [
+    "boss",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.7369,
+    -1.1622,
+    -0.3114
+   ]
+  },
+  {
+   "v": 712,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.4,
+   "hops": 7,
+   "tags": [
+    "boss",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.3684,
+    -1.1622,
+    0.3114
+   ]
+  },
+  {
+   "v": 716,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.4,
+   "hops": 7,
+   "tags": [
+    "boss",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.3684,
+    -1.1622,
+    -0.3114
+   ]
+  },
+  {
+   "v": 202,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hole",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.6316,
+    -1.1622,
+    0.3114
+   ]
+  },
+  {
+   "v": 206,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hole",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.6316,
+    -1.1622,
+    -0.3114
+   ]
+  },
+  {
+   "v": 385,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hole",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.2631,
+    -1.1622,
+    0.3114
+   ]
+  },
+  {
+   "v": 389,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hole",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.2631,
+    -1.1622,
+    -0.3114
+   ]
+  },
+  {
+   "v": 1070,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "hole"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.8431,
+    -1.0355,
+    0.1041
+   ]
+  },
+  {
+   "v": 1074,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "hole"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.8431,
+    -1.0355,
+    -0.1041
+   ]
+  },
+  {
+   "v": 1078,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "hole"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.0516,
+    -1.0355,
+    -0.1041
+   ]
+  },
+  {
+   "v": 1082,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "hole"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.0516,
+    -1.0355,
+    0.1041
+   ]
+  },
+  {
+   "v": 1239,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "boss"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.9473,
+    -1.3154,
+    0.1052
+   ]
+  },
+  {
+   "v": 1243,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "boss"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.9473,
+    -1.3154,
+    -0.1052
+   ]
+  },
+  {
+   "v": 1247,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "boss"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.158,
+    -1.3154,
+    -0.1052
+   ]
+  },
+  {
+   "v": 1251,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "boss"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.158,
+    -1.3154,
+    0.1052
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "16-segment hole (recess) and boss in 4x4-cell blocks"
+}

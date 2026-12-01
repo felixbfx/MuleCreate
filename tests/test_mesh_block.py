@@ -4,9 +4,9 @@ mesh – notes and paint stay attached to the individual part."""
 import numpy as np
 
 from tests.harness import H
-from sketch_machine import renderer as rmod
+from sketch_machine.render import meshes as rmod  # (BLOCK_MIN lives in the mesh module of the renderer)
 from sketch_machine.geometry import Geometry
-from sketch_machine.scene import MeshObject
+from sketch_machine.core import model
 
 
 def _box(size=0.4):
@@ -18,17 +18,26 @@ def _box(size=0.4):
 
 
 def _grid_scene(h: H, n=10):
-    """n×n crates on the ground (more than BLOCK_MIN), each its own mesh with its own placement."""
+    """n×n crates on the ground (more than BLOCK_MIN), each its own mesh object of the core with its own transform.
+    -> [id]"""
     h.new_scene()
     geo = _box()
+    core = h.sc.core
+    ids = []
     for i in range(n):
         for j in range(n):
-            xf = np.eye(4)
-            xf[:3, 3] = [i - n / 2, 0.0, j - n / 2]
-            h.sc.meshes.append(MeshObject(f"Kiste {i}-{j}", "", geo, xform=xf))
+            mid = core.new_id()
+            core.write(mid, kind="mesh", name=f"Kiste {i}-{j}", geo=model.Geo(net=geo), settings={"path": ""},
+                          transform=model.Transform(np.eye(3), [i - n / 2, 0.0, j - n / 2]))
+            ids.append(mid)
+    core.step()
     h.v._changed()
     h.camera([0.0, 0.0, 0.0], 14, [0.3, 0.7, 0.6])
-    return h.sc.meshes
+    return ids
+
+
+def _location(h, mid):
+    return np.array(h.sc.core.objects[mid].transform.t)
 
 
 def _arr(img):
@@ -62,19 +71,21 @@ def _same(a, b, label):
 def test_block_image_as_per_mesh_also_hidden_moved_selected(h: H):
     meshes = _grid_scene(h)
     _same(*_both(h), "base image")
-    meshes[3].hidden = True  # hidden: only the table, no rebuild
+    core = h.sc.core
+    core.write(meshes[3], visible=False)  # hidden: only the table, no rebuild
+    core.step()
     h.v._changed()
     _same(*_both(h), "hidden")
     h.grab()
     block = h.v.renderer._block
-    xf = meshes[17].xform.copy()
-    xf[:3, 3] += [0.0, 0.8, 0.0]
-    meshes[17].xform = xf  # moved: this part individually until a rebuild pays off
+    o = core.objects[meshes[17]]
+    core.write(o.id, transform=o.transform.then(np.eye(3), np.array([0.0, 0.8, 0.0])))  # moved: this part individually
+    core.step()                                                                 # until a rebuild pays off
     h.v._changed()
     with_block = _arr(h.grab())
     assert h.v.renderer._block is block, "a moved part does not rebuild the block"
-    assert block.current(meshes[17]) is None
-    h.v.selection = [meshes[40].id]  # selected: different tint from the table
+    assert block.current(h.v._mesh_entry(core.objects[meshes[17]])) is None
+    h.v.selection = [meshes[40]]  # selected: different tint from the table
     h.v.ws.select_mode = True
     h.v._changed()
     _same(*_both(h), "moved and selected")
@@ -86,9 +97,9 @@ def test_block_picking_hits_the_individual_part(h: H):
     h.grab()
     assert h.v.renderer._block is not None
     for m in (meshes[0], meshes[55], meshes[99]):
-        top = m.xform[:3, 3] + [0.0, 0.4, 0.0]  # middle of the lid
+        top = _location(h, m) + [0.0, 0.4, 0.0]  # middle of the lid
         hit, point, _ = h.v._mesh_under(h.scrf(top))
-        assert hit is m, (m.name, getattr(hit, "name", None))
+        assert hit == m, (m, hit)
         assert np.allclose(point, top, atol=0.03), point
 
 
@@ -106,7 +117,7 @@ def test_block_with_light_and_color_id(h: H):
     assert h.v.renderer._block is not None
     img, ids = h.v.clean_image(ids=True)
     m = meshes[55]
-    top = h.scrf(m.xform[:3, 3] + [0.0, 0.4, 0.0])
+    top = h.scrf(_location(h, m) + [0.0, 0.4, 0.0])
     hh, ww = ids.shape
     x, y = int(top.x() * ww / h.v.width()), int(top.y() * hh / h.v.height())  # row 0 on top
-    assert int(round(float(ids[y, x]))) == m.id, (ids[y, x], m.id)
+    assert int(round(float(ids[y, x]))) == m, (ids[y, x], m)

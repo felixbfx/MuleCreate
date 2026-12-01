@@ -1,5 +1,108 @@
 # Changelog
 
+## Mule Create Alpha 2 – v0.99.309 (2026-12-01)
+
+Alpha 2 rebuilds how Mule keeps a scene. It covers everything since Alpha 1.8 (v0.99.289), including the versions
+v0.99.290–305 that were not released on their own. **Scene files change**: read "Your scenes" before updating.
+
+**Your scenes**
+
+- **Scenes from Alpha 1 and earlier open directly.** Mule reads them the way the old program did and converts them
+  once while opening; a large scene takes noticeably longer the first time. The converted scene is unsaved: Save
+  asks for a name and suggests `<name>_kern.mule`.
+- **The old file is never overwritten** – not by Save, not by Save as…, not over MCP. Mule also refuses to overwrite
+  a file it cannot read (perhaps a damaged scene). Automatic backups of old scenes are never cleaned up.
+- **Alpha 1 cannot open scenes saved by Alpha 2.** `.mule` files are now binary; `.mulea` holds the same scene as
+  text. Keep your old files (and Alpha 1, which stays available under Releases) as long as you may go back. Copy
+  important scenes before updating.
+- When converting, lines that were connected across objects are separated, and a surface whose border lay in
+  another object keeps its last shape as a frozen surface (the status line says how many). Curve surfaces that carry
+  lines on them no longer depend on how the object is rotated; in old scenes such a surface can therefore look
+  slightly different than in Alpha 1 (in the scenes we checked by up to about 2 %).
+
+**Objects**
+
+- **Every object is one unit with one position.** Its points are stored once relative to it; its surfaces and paint
+  belong to it. Moving, rotating and scaling a whole object or group only sets its position and recomputes nothing.
+  **Scaling sits on the position**, as in Blender: line widths, surfaces and paint grow along.
+- **Objects are islands.** Lines connect only inside their object. Everything you are not editing is the
+  **backdrop**: you see it and can draw on its surfaces, but nothing connects to it. A line drawn on a backdrop
+  surface belongs to the object you are editing and does not follow that surface; the surface is tinted red while
+  you draw. The magnet snaps only to edited objects; right-click on the magnet button → "Also backdrop" snaps to
+  backdrop positions without connecting. The eraser leaves backdrop lines alone.
+- **Double-click jumps to another object**, now also while drawing – without a stroke and without an undo step.
+  Shift+click on a backdrop line takes its object in as well.
+- **Paint follows the surface under the brush**, whichever object you are editing, also on the backdrop. A stroke
+  over several surfaces is split at their borders. Every object lists its paint as an Outliner row "Paint" with its
+  own eye and "Delete paint". Colouring surfaces (F) also works on the backdrop.
+- **Instances:** Ctrl+D on whole objects in the Outliner, or Object → Create Instance (Ctrl+Alt+D), shows the same
+  lines, surfaces and paint again at a position of its own. Double-click on an instance jumps to its source;
+  Alt+C makes it independent; Object → Real Copy (Ctrl+Alt+Shift+D) copies for real right away.
+- **Place the axis:** right-click on the axis button (or Object → Axis): to the centre, to the bottom centre, to the
+  selection.
+- **Undo remembers references instead of copying the scene.** No limit of 150 steps any more, and long sessions no
+  longer grow by a copy of the scene per step. A drag is one step; the selection is not a step. If Mule loses the
+  focus in the middle of a drag (Alt+Tab, a dialog), the drag is kept as if released. Undo and Redo also work from
+  note boards and panels and are in the Edit menu.
+- **The frame of an object includes its symmetry and array copies** – for the brief's measurements and views, for
+  Focus and for placing the camera.
+
+**Speed**
+
+Measured on our largest test scene (about 9,000 lines, 944 surfaces) on one Windows machine that was busy with other
+work at the time, per mouse movement until the picture is drawn: dragging a group about 35 ms, an edge about 50 ms,
+a point about 40 ms; drawing a stroke about 15 ms per movement and 30 ms on release; Ctrl+Z about 65–85 ms;
+switching point/edge/surface mode about 130–150 ms; an automatic backup interrupts for about 15–40 ms (it is packed
+and written in the background); saving about 0.2 s; opening the saved scene 12–16 s, with the surfaces computed on
+several processor cores. Rounding many corners at once (Ctrl+B) is still slow: about 120–250 ms per movement.
+Other machines and scenes were not measured.
+
+**Menus, settings, keys**
+
+- **New menu bar:** File · Edit · Object · View · Brief · Window · Help. "Objects" is now "Object"; Review and the
+  microphone moved into Brief; Window opens each panel; Help has Keyboard Shortcuts and Record Session; File has
+  Open Backup Folder and Quit (Ctrl+Q).
+- **Preferences in one window** (Edit → Preferences…, Ctrl+,): eight pages, a search over all of them, reset per page,
+  changes apply at once. New: UI scale, keys in tooltips, focal length of new viewports, zoom direction, navigate
+  with Alt, Space or both, orbit around the cursor, the selection or the picture centre, 3-button emulation, pen
+  and eraser size at start, magnet at start and its snap radius, backups kept per scene, default folder, default
+  brief recipe, AI connection on/off and port. Six switches that were forgotten on restart are now saved.
+- **Every shortcut can be changed** (Preferences → Keymap): search by name or by pressing a key, clashes are shown
+  (swap, remove there, cancel). Mule Default stays read-only; your own presets store only the keys you changed and
+  can be renamed, exported and imported. Menus, tooltips, the status line and the manual always show the key that
+  is set.
+- **The mouse wheel zooms.** Moving the active plane with the wheel is an option; otherwise `[` `]` or Shift+wheel
+  move it.
+- The interface says **"AI assistant"** instead of "Claude": Mule works with any agent. **Brief → AI Assistant
+  Connection …** shows the MCP address with a copy button.
+- The generator switch in the Outliner says "On" in English (was "An").
+
+**Sketch Brief**
+
+- **Mule Default is now a light brief** (v0.99.305). A build brief says what is built, not how: `START_HERE.md`, a
+  short `CONTRACT.md` with seven commitments, one page of lessons from earlier runs plus a small library to look
+  things up, the measuring tools, and one-line `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`, so Claude Code, Codex,
+  Gemini and other agents find the contract on their own. No hooks, roles or levels. The earlier package stays
+  choosable as **Mule Legacy**; briefs made with it keep it, and their review rounds go on with it.
+- **Brief dialog tidied up:** "Discuss only" and the look pre-stage are gone (for look pictures before building
+  there is the recipe Mule Image). Each recipe shows one line on what it is (details in the tooltip); the open
+  points and the autoprompt text fold away. Settings saved with older scenes for the removed options are ignored.
+- **Mule Legacy package v5.2 – v5.5.1** (v0.99.290–302): rule 9 "two sources, two questions"; a subdivision
+  topology kit for hard surfaces (hard corners, tubes at an angle) that learns at every export, with a three-way
+  package update; every round has a confirmed goal and every run serves it (enforced by hooks); messages from other
+  sessions no longer count as the artist's words; smaller fixes to the lock check and the kit harvest.
+- **Review:** clicks on board pictures become notes with an arrow, each picture once, condensed into one statement
+  with one text and few arrows (v0.99.294, v0.99.298). A review draft can be redone after undo. Saving, export and
+  backups take over what is open on the large note board.
+- MCP: reading tools answer at once; writing tools wait until a drag ends and give up with a clear message after a
+  while.
+
+**Fixes**
+
+- USD export: a mirrored copy lying entirely behind the cut plane no longer aborts the export (v0.99.291).
+- The Outliner no longer leaks memory over long sessions (v0.99.303/304).
+- A damaged scene file gives one clear sentence instead of a raw error.
+
 ## Mule Create Alpha 1.8 – v0.99.289 (2026-11-25)
 
 - **Loft (Shift+F) uses only the selected pieces.** When you select single pieces of lines and loft them, the

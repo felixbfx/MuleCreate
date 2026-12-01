@@ -1,5 +1,7 @@
 """Eraser."""
 from .common import *  # noqa: F401,F403
+from ..i18n import tr
+from ..core import read, model
 
 
 _NORMAL_TREES = {}  # id(net points) -> (points, KD tree of the triangle centers, normals of the usable triangles)
@@ -27,11 +29,11 @@ def _normal_tree(mesh):
 
 class EraserMixin:
     @staticmethod
-    def _surface_normals_at(surface, points, fallback):
-        """Normal of the drawing surface at each point (triangle with the nearest centroid) – all points in one
-        go via a KD tree of the triangle centers, remembered per surface shape (before: point by point in Python:
-        painting that follows a surface was slow when dragging – harbor test 09.11.)."""
-        mesh = surface.fill_mesh()
+    def _surface_normals_at(mesh, points, fallback):
+        """Normal of a surface - its net mesh = (points, triangles) - at each point (triangle with the nearest
+        centroid), in the coordinates of the net – all points in one go via a KD tree of the triangle centers,
+        remembered per net (before: point by point in Python: painting that follows a surface was slow when dragging
+        – harbor test 09.11.). fallback: what comes back where the net gives no normals."""
         if mesh is None or not len(mesh[1]):
             return fallback
         pts = np.asarray(points, float).reshape(-1, 3)
@@ -65,8 +67,10 @@ class EraserMixin:
         _, hit, _ = self._mesh_under(pos)  # drawing surfaces and meshes (planes do not occlude)
         if hit is not None:
             consider(hit)
-        for _, curve, i, t in self._near_segments(pos, None, r, cache="curves"):
-            consider(self._segment_point(pos, curve.points[i], curve.points[i + 1], t))
+        from ..core import selection
+        bl = self._cam_projection()
+        for cand in selection.lines_near(self._vis(), bl, pos.x(), pos.y(), r):
+            consider(selection.hit_from(bl, cand, pos.x(), pos.y()).point)
         for point in also:
             consider(point)
         anchor = best[1] if best is not None else self._erase_last
@@ -103,24 +107,32 @@ class EraserMixin:
             self.ws.draw_tool = self.ws.last_draw_tool
 
     def _erase_near(self, lines, a, b, r):
-        """Preselection for the eraser: only lines whose bounding sphere (including stroke width) can reach the path a-b
-        of the eraser on screen – all checked at once. Before, on every mouse move every line of the
-        scene was projected individually (harbor 10.11.: 3,800 lines, 0.4 s per move). When in doubt a line stays in."""
+        """Preselection for the eraser: only lines [(line object, line or painting stroke)] whose bounding sphere
+        (including stroke width) can reach the path a-b of the eraser on screen – all checked at once. Before, on
+        every mouse move every line of the scene was projected individually (harbor 10.11.: 3,800 lines, 0.4 s per
+        move). When in doubt a line stays in. The extent of a line is derived at it (relative to its object: the same
+        as long as its points are) and placed with the transform of its object."""
         if len(lines) < 32:
             return lines
-        sc = self.scene
-        widths = self.__dict__.setdefault("_erase_wmax", {})
-        lo, hi, wmax = np.empty((len(lines), 3)), np.empty((len(lines), 3)), np.empty(len(lines))
-        for k, (_, c) in enumerate(lines):
-            lo[k], hi[k] = sc.curve_bounds(c)
-            hit = widths.get(id(c))
-            if hit is None or hit[0] is not c.widths:
-                if len(widths) > 20000:
-                    widths.clear()
-                hit = widths[id(c)] = (c.widths, float(np.max(c.widths)) if len(c.widths) else 0.0, c)
-            wmax[k] = hit[1]
+        n = len(lines)
+        lo, hi, wmax = np.empty((n, 3)), np.empty((n, 3)), np.empty(n)
+        for k, (o, t) in enumerate(lines):
+            lp = read.local(o, t)
+            lo[k], hi[k], wmax[k] = model.derived(
+                t, "radierer.rahmen", (lp, t.width),
+                lambda lp=lp, t=t: (lp.min(axis=0), lp.max(axis=0), float(np.max(t.width)) if len(t.width) else 0.0))
         center = (lo + hi) / 2
         radius = np.linalg.norm(hi - lo, axis=1) / 2 + wmax / 2
+        start = 0
+        while start < n:  # into the world, per object (the lines of an object stand together)
+            o, end = lines[start][0], start + 1
+            while end < n and lines[end][0] is o:
+                end += 1
+            if o.transform is not model.ONE:
+                center[start:end] = o.transform.world(center[start:end])
+                radius[start:end] *= model.derived(o.transform, "streckung", (o.transform,),
+                                                       lambda o=o: float(np.linalg.norm(o.transform.a, 2)))
+            start = end
         screen, ok = self.project(center)
         depth = (center - self.cam.eye) @ -self.cam.back
         front = depth - radius  # the nearest point of the sphere: there it is largest on screen
@@ -130,10 +142,12 @@ class EraserMixin:
         keep = ~sure | (dist <= r + px + 2.0)
         return [lines[k] for k in np.flatnonzero(keep)]
 
-    def _erase_samples(self, curve, a, b, r):
-        """Check points of a line for the eraser path a-b: line pieces within reach are
-        subdivided to pixel precision. Returns (points, widths, original, hit, screen) or None."""
-        pts, wid = curve.points, curve.widths
+    def _erase_samples(self, o, part, a, b, r):
+        """Check points of a line or painting stroke (part of the line object o) for the eraser path a-b: line pieces
+        within reach are subdivided to pixel precision. Returns (points, widths, original, hit, screen, place) or None
+        – points in the world; place: where each check point lies on the line (3.25: a quarter of the way from point
+        3 to point 4)."""
+        pts, wid = o.transform.world(read.local(o, part)), read.widths(o, part)
         screen, ok = self.project(pts)
         if not ok.any():
             return None
@@ -145,22 +159,25 @@ class EraserMixin:
         near = (np.minimum(d[:-1], d[1:]) - seg_len < np.maximum(reach[:-1], reach[1:])) & ok[:-1] & ok[1:]
         if not near.any():
             return None
-        P, W, O = [], [], []
+        P, W, O, Q = [], [], [], []
         for i in range(len(pts) - 1):
             n = int(min(max(math.ceil(seg_len[i] / ERASE_SAMPLE_PX), 1), ERASE_MAX_SAMPLES)) if near[i] else 1
             t = np.arange(n) / n
             P.append(pts[i] + t[:, None] * (pts[i + 1] - pts[i]))
             W.append(wid[i] + t * (wid[i + 1] - wid[i]))
             O.append(t == 0)
+            Q.append(i + t)
         P, W, O = np.vstack(P + [pts[-1:]]), np.concatenate(W + [wid[-1:]]), np.concatenate(O + [[True]])
+        Q = np.concatenate(Q + [[len(pts) - 1.0]])
         s, sok = self.project(P)
         s = np.nan_to_num(s, nan=1e9)
         sdepth = (P - self.cam.eye) @ -self.cam.back
         hit = sok & (_capsule_dist(s, a, b) < r + W / self._world_per_px(sdepth) / 2)
-        return (P, W, O, hit, s) if hit.any() else None
+        return (P, W, O, hit, s, Q) if hit.any() else None
 
     def _erase_occlusion(self, candidates):
         """Release hit points behind meshes/surfaces again (only what is visible gets erased)."""
+        # (candidates: (line object, line, points, widths, original, hit, screen, place))
         idx = [(k, j) for k, c in enumerate(candidates) for j in np.flatnonzero(c[5])]
         positions = [QPointF(*candidates[k][6][j]) for k, j in idx]
         for (k, j), pos, (mesh, _, m_dist) in zip(idx, positions, self._mesh_samples(positions)):
@@ -172,9 +189,9 @@ class EraserMixin:
                 candidates[k][5][j] = False
 
     @staticmethod
-    def _erase_runs(P, W, O, hit):
-        """What remains of a line: [(points, widths)] of the pieces not hit.
-        The original points are kept plus the new ends at the cut points."""
+    def _erase_runs(P, hit, O, Q):
+        """What remains of a line: the pieces not hit, each as the places of its points on the old line
+        (core/painting.erased_*). The original points are kept plus the new ends at the cut points."""
         runs, start = [], None
         for i in range(len(P) + 1):
             if i < len(P) and not hit[i]:
@@ -183,7 +200,7 @@ class EraserMixin:
             elif start is not None:
                 keep = [j for j in range(start, i) if O[j] or j in (start, i - 1)]
                 if len(keep) >= 2 and np.linalg.norm(np.diff(P[keep], axis=0), axis=1).sum() > 1e-9:
-                    runs.append((P[keep].copy(), W[keep].copy()))
+                    runs.append(Q[keep].copy())
                 start = None
         return runs
 
@@ -196,14 +213,27 @@ class EraserMixin:
         p = self._current_pressure()  # tablet: the pressure scales the eraser circle like the pen width
         if p is not None:
             r *= float(self._pressure_factor(p, "eraser"))
-        candidates = []  # (stroke, curve, points, widths, original, hit, screen)
-        lines = [(stroke, curve) for stroke, curve in self._shown_lines(include_paint=True)  # hidden ones determined once
-                 if (curve.frame is not None) == bool(self.ws.timing_mode)  # timing erases only flipbook, otherwise never
-                 and not (curve.paint and self._erase_filter == "lines")]  # Ctrl: lines only, painting stays
-        for stroke, curve in self._erase_near(lines, a, b, r):
-            samples = self._erase_samples(curve, a, b, r)
+        candidates = []  # (line object, line or painting stroke, points, widths, original, hit, screen, place)
+        lines = [(o, t) for o, t in self._shown_lines(include_paint=True)  # hidden ones determined once
+                 if (read.image(t) is not None) == bool(self.ws.timing_mode)  # timing erases only flipbook, otherwise never
+                 and not (read.is_paint(t) and self._erase_filter == "lines")]  # Ctrl: lines only, painting stays
+        # Backdrop: it erases lines only in edited objects (empty = all); painting everywhere - it follows the surface
+        # it lies on and does not change the shape (Felix 30 Nov). Shots/flipbook stay free.
+        editing = None if self.ws.timing_mode else self._active_strokes()
+        backdrop = []
+        if editing:
+            backdrop = [x for x in lines if x[0].id not in editing and not read.is_paint(x[1])]
+            lines = [x for x in lines if x[0].id in editing or read.is_paint(x[1])]
+        for o, t in self._erase_near(lines, a, b, r):
+            samples = self._erase_samples(o, t, a, b, r)
             if samples is not None:
-                candidates.append((stroke, curve, *samples))
+                candidates.append((o, t, *samples))
+        if not candidates and backdrop and not getattr(self, "_erase_warned", False):
+            # hit nothing of its own, but backdrop under the eraser: say once per drag why nothing happens
+            if any(self._erase_samples(o, t, a, b, r) is not None for o, t in self._erase_near(backdrop, a, b, r)):
+                self._erase_warned = True
+                self.notify(tr("Lines of the backdrop are not erased – add the object to the edited ones or "
+                "double-click to switch to it"))
         if candidates and not self.xray:
             self._erase_occlusion(candidates)
         under = [c[2][c[5]] for c in candidates if c[5].any()]  # what the circle visibly hits
@@ -211,28 +241,66 @@ class EraserMixin:
         if limit is not None:  # only what lies in the sphere around the frontmost hit
             for c in candidates:
                 c[5][:] = c[5] & limit(c[2])
-        changed = [(c[0], c[1], [] if self._erase_whole else self._erase_runs(*c[2:6]))
+        changed = [(c[0], c[1], [] if self._erase_whole else self._erase_runs(c[2], c[5], c[4], c[7]))
                    for c in candidates if c[5].any()]
         if not changed:
             return
-        if not self._erase_checkpointed:  # one undo step per erase drag
-            self.scene.checkpoint()
-            self._erase_checkpointed = True
-        if self.ws.timing_mode:  # timing: erasing happens in the drawing of this frame (if missing: copy of the current one)
-            changed = self._timing_erase_targets(changed)
-        for stroke, curve, runs in changed:
-            k = next(i for i, c in enumerate(stroke.curves) if c is curve)
-            stroke.curves[k:k + 1] = [inherit(Curve(p, curve.plane_id, w, curve.generated), curve) for p, w in runs]
-        if all(curve.paint for _, curve, _ in changed) and not self.ws.timing_mode:
-            # only painting is erased: no surface changes because of it – the reconciliation of all surfaces (and the binding of the
-            # remaining pieces) waits until release, instead of running on every mouse move
-            self.ws.sync_hold = self.scene
-        else:
-            self.ws.sync_hold = None
-        if self.ws.timing_mode:  # shots: erased empty stays an (empty) drawing – otherwise the previous one would apply again
-            t = int(self.scene.timing.frame)
-            for pid in {c.plane_id for _, c, _ in changed}:
-                plane = self.scene.plane_by_id(pid)
-                if plane is not None and plane.flipbook and not timing_mod.key_curves(self.scene, pid, t):
-                    timing_mod.add_blank_key(plane, t)
+        self._erase_at(changed)
+
+    def _erase_at(self, changed):
+        """Write what the eraser has hit into the core (core/painting.erased_line, erased_stroke): per object
+                ONE Scene.write; the whole drag is ONE undo step (closed by letting go). changed: [(line object,
+                line or paint stroke, [locations per piece that remains])]. Note anchors on erased lines move to the piece
+                they lie on (or stay put). Shots: erasing happens in the drawing of this frame - if an earlier one applies here, it is
+                copied here first (the earlier one stays as it was); if a drawing is erased
+                empty, it stays as an empty drawing (otherwise the previous one would apply again)."""
+        from ..core import delete, painting
+        sc, core = self.scene, self.scene.core
+        je = {}
+        t = int(sc.image)
+        copies = {}
+        for o, part, runs in changed:
+            oid, cid, image = o.id, part.id, read.image(part)
+            if self.ws.timing_mode and image is not None and int(image) != t:
+                pid = read.plane(part)
+                if read.kind(core, pid) != "plane":
+                    continue
+                if pid not in copies:
+                    copies[pid] = self._timing_copy_key(pid)
+                cid = copies[pid].get(cid)
+                if cid is None:
+                    continue
+                oid = painting.flipbook_object(core, pid).id
+            je.setdefault(oid, []).append((cid, read.is_paint(part), runs))
+        gone_lines = {}
+        new = {}
+        for oid, hit in je.items():
+            o = core.objects.get(oid)
+            if o is None or o.kind != "lines":
+                continue
+            geo, paint_flag = o.geo, list(o.paint)
+            for cid, paint, runs in hit:
+                if paint:
+                    k = next((i for i, x in enumerate(paint_flag) if x.id == cid), None)
+                    if k is not None:
+                        paint_flag[k:k + 1] = list(painting.erased_stroke(o, paint_flag[k], runs, core.new_id))
+                elif geo.line(cid) is not None:
+                    prior = np.array(geo.points(geo.line(cid)))
+                    geo, ids = painting.erased_line(geo, cid, runs, core.new_id)
+                    gone_lines.setdefault(oid, {})[cid] = (prior, [(i, np.array(geo.points(geo.line(i)))) for i in ids])
+            new[oid] = dict(geo=geo, paint=tuple(paint_flag))
+        notes = delete._notes_detached(core, gone_lines, ()) if gone_lines else {}
+        for oid, parts in new.items():
+            core.write(oid, **parts)
+        for nid, settings in notes.items():
+            core.write(nid, settings=settings)
+        if self.ws.timing_mode:  # erased empty: an empty drawing at this frame
+            for pid in {read.plane(part) for _o, part, _l in changed if read.image(part) is not None}:
+                eb = core.objects.get(pid)
+                if eb is None or eb.kind != "plane" or not eb.settings.get("flipbook"):
+                    continue
+                if not painting.drawings(core, pid).get(t):
+                    empty = sorted(set(int(k) for k in eb.settings.get("blank_keys") or ()) | {t})
+                    core.write(pid, settings=dict(eb.settings, blank_keys=empty))
             self.ws.flip_cache = None
+        self._changed()

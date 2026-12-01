@@ -43,21 +43,6 @@ def samples(points, uv, on, knots=()):
     return np.array(sorted(k for k in idx if on is None or on[k]), int)
 
 
-def _frac_index_uniform(side, n):
-    """Fractional point indices of n evenly distributed (by arc length) places on the polyline side."""
-    arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(side, axis=0), axis=1))])
-    if arc[-1] <= 1e-12:
-        return np.zeros(n)
-    return np.interp(np.linspace(0, arc[-1], n), arc, np.arange(len(side), dtype=float))
-
-
-def _at_index(side, idx):
-    side = np.asarray(side, float)
-    i0 = np.clip(np.floor(idx).astype(int), 0, len(side) - 2)
-    t = np.clip(idx - i0, 0.0, 1.0)[:, None]
-    return side[i0] * (1 - t) + side[i0 + 1] * t
-
-
 def _index_of(side, pts):
     """Fractional point indices of the nearest places on the polyline side to pts (in order, never backwards)."""
     side, pts = np.asarray(side, float), np.asarray(pts, float)
@@ -67,42 +52,6 @@ def _index_of(side, pts):
     d = np.linalg.norm(a[None] + t[..., None] * ab[None] - pts[:, None], axis=2)
     i = np.argmin(d, axis=1)
     return np.maximum.accumulate(i + t[np.arange(len(pts)), i])
-
-
-def boundary_track(state, sides, r, m):
-    """Attach border nodes to fixed places of the border lines: per side one fractional point index per node. If
-    only parts of the border line move, only the border nodes there move (redistributing evenly by arc length
-    would shift all nodes of the side – the surface shears and folds). If the point count of a side changes
-    (new point inserted, shape the same), it is converted via the location. Returns (state, target places per side)."""
-    sizes = [m, r, m, r]
-    out, targets = [], []
-    for k, side in enumerate(sides):
-        side = np.asarray(side, float)
-        st = state[k] if state and len(state) == 4 and state[k] is not None else None
-        if st is None or len(st["idx"]) != sizes[k]:
-            idx = _frac_index_uniform(side, sizes[k])
-        elif st["n"] != len(side):
-            if st.get("pts") is not None:
-                idx = _index_of(side, _at_index(st["pts"], st["idx"]))
-            else:
-                idx = _frac_index_uniform(side, sizes[k])
-        else:
-            idx = np.asarray(st["idx"], float)
-        idx = idx.copy()
-        idx[0], idx[-1] = 0.0, float(len(side) - 1)  # corners
-        out.append({"idx": idx, "n": len(side), "pts": side.copy()})
-        targets.append(_at_index(side, idx))
-    return out, targets
-
-
-def boundary_from_targets(base, targets):
-    """Displacement of the border nodes (r, m, 3; inside 0) to the target places of the four sides (bottom, right, top, left)."""
-    out = np.zeros_like(base)
-    out[0] = targets[0] - base[0]
-    out[:, -1] = targets[1] - base[:, -1]
-    out[-1] = targets[2][::-1] - base[-1]
-    out[:, 0] = targets[3][::-1] - base[:, 0]
-    return out
 
 
 def _q(x):
@@ -187,6 +136,15 @@ def _normals_at(uv, base):
     return n / np.maximum(np.linalg.norm(n, axis=1), 1e-12)[:, None]
 
 
+def _extent(base):
+    """Size of a grid, independent of its position in space: root of 12 × mean squared distance to the center -
+        for a rectangle its diagonal. Before, the diagonal of the axis-aligned frame: that changes when rotating,
+        so the tension of the surface depended on the direction in space, and a rotated surface was recomputed differently
+        from the one rigidly rotated along with it (review 24 Nov, finding 4)."""
+    p = base.reshape(-1, 3)
+    return float(np.sqrt(12.0 * np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=1)))) or 1.0
+
+
 def solve(base, uv, targets, groups=None, boundary=None, hard=None):
     """Displacement (r, m, 3) of the grid base (r, m, 3) so that the surface at uv (N, 2) goes through targets (N, 3)
     (contradictions between lines – groups: line per sample point – averaged). The border gets the displacement
@@ -200,7 +158,7 @@ def solve(base, uv, targets, groups=None, boundary=None, hard=None):
         targets = at + average_conflicts(at, np.asarray(targets, float).reshape(-1, 3) - at, groups, _normals_at(uv, base))
     hr = float(np.mean(np.linalg.norm(np.diff(base, axis=0), axis=2))) or 1.0
     hc = float(np.mean(np.linalg.norm(np.diff(base, axis=1), axis=2))) or 1.0
-    size = float(np.linalg.norm(np.ptp(base.reshape(-1, 3), axis=0))) or 1.0
+    size = _extent(base)
     uv = np.asarray(uv, float)
     crease = _crease_grid(r, m, uv, groups, hard)
     key = ("sparse", r, m, _q(hr), _q(hc), _q(size), STIFF, uv.tobytes(), np.round(crease, 3).tobytes())
@@ -295,23 +253,6 @@ def transfer(old_pts, old_uv, old_on, new_pts):
 
 
 
-REREST = 2.5  # redistribute when the grid cells are stretched more unequally than this relative to each other (compared to the rest shape)
-
-
-def distortion(g, rest):
-    """How unevenly is the grid g stretched compared to the rest shape? Ratio of the strongly to the weakly stretched
-    cells (98th to 2nd percentile, per direction); tiny cells of the rest shape (converging corners) do not count."""
-    out = 1.0
-    for axis in (0, 1):
-        lg = np.linalg.norm(np.diff(g, axis=axis), axis=2)
-        lr = np.linalg.norm(np.diff(rest, axis=axis), axis=2)
-        ok = lr > 0.2 * float(np.median(lr))
-        if ok.sum() < 4:
-            continue
-        ratio = lg[ok] / lr[ok]
-        out = max(out, float(np.percentile(ratio, 98)) / max(float(np.percentile(ratio, 2)), 1e-12))
-    return out
-
 
 def project(g, uv, pts, window=2, rounds=8):
     """Determine the position (uv) of the points pts on the grid g: nearest point of the surface near the start value uv
@@ -373,37 +314,6 @@ def _closest_bary(p, a, b, c):
     return np.stack([1 - v - w, v, w], axis=1)
 
 
-def _even(values, pos):
-    """1D: resample values (n, k) evenly along their arc length; returns (new values, old indices)."""
-    n = len(values)
-    arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(pos, axis=0), axis=1))])
-    if arc[-1] <= 1e-12:
-        return values.copy(), np.arange(n, dtype=float)
-    idx = np.interp(np.linspace(0, arc[-1], n), arc, np.arange(n, dtype=float))
-    i0 = np.clip(np.floor(idx).astype(int), 0, n - 2)
-    t = (idx - i0)[:, None]
-    return values[i0] * (1 - t) + values[i0 + 1] * t, idx
-
-
-def even_grid(g):
-    """Redistribute the grid evenly without changing the shape: first each column, then each row by arc length.
-    Returns (new grid, old row per new node, old column per new node)."""
-    r, m = g.shape[:2]
-    g1 = np.empty_like(g)
-    i1 = np.empty((r, m))
-    for j in range(m):
-        vals = np.concatenate([g[:, j], np.arange(r, dtype=float)[:, None]], axis=1)
-        new, _ = _even(vals, g[:, j])
-        g1[:, j], i1[:, j] = new[:, :3], new[:, 3]
-    g2 = np.empty_like(g)
-    i2, j2 = np.empty((r, m)), np.empty((r, m))
-    for a in range(r):
-        vals = np.concatenate([g1[a], i1[a][:, None], np.arange(m, dtype=float)[:, None]], axis=1)
-        new, _ = _even(vals, g1[a])
-        g2[a], i2[a], j2[a] = new[:, :3], new[:, 3], new[:, 4]
-    return g2, i2, j2
-
-
 def locate(g, pts):
     """Position (uv) of the points pts on the grid g: searched exactly starting from the spatially nearest grid point. (uv, distance)"""
     from scipy.spatial import cKDTree
@@ -429,7 +339,7 @@ def solve_rows(base, uv, targets, groups, fixed_rows, closed, hard=None):
                                      _normals_at_loft(uv, base, closed))
     hr = float(np.mean(np.linalg.norm(np.diff(base, axis=0), axis=2))) or 1.0
     hc = float(np.mean(np.linalg.norm(np.diff(base, axis=1), axis=2))) or 1.0
-    size = float(np.linalg.norm(np.ptp(base.reshape(-1, 3), axis=0))) or 1.0
+    size = _extent(base)
     fixed_rows = tuple(sorted({int(x) for x in fixed_rows if 0 <= x < r}))
     crease = _crease_grid(r, m, uv, groups, hard, closed)
     key = ("rows", r, m, _q(hr), _q(hc), _q(size), STIFF, closed, fixed_rows, uv.tobytes(),

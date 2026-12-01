@@ -5,8 +5,22 @@ types, the hooks that guard the run, the tools it gets, the process part of `pro
 into the chat. Mule writes the *content* of a brief (the scene, the notes, the pictures, the cameras); the recipe
 decides *how the AI works with it*.
 
-Mule ships one recipe, **Mule Default** (`sketch_machine/brief_package/`). You can write your own, or load one
-somebody else made, and choose it per export in the brief dialog under **Brief recipe**. One recipe might suit a
+Mule ships three recipes:
+
+- **Mule Default** (`sketch_machine/brief_recipes/mule_light/`, id `mule_light`) – preselected. A *light brief*: it
+  says **what** is built, not how. The brief gets `START_HERE.md`, a short `CONTRACT.md` with seven commitments (the
+  AI proposes the goal of the round and its own run brief, the artist confirms; the sketch binds form; a pass needs a
+  picture and an independent check; honest reports), `LESSONS.md` (one page of experience from earlier runs), the
+  library `lessons/` (one short file per field, read only when the build touches it), one-line `CLAUDE.md`,
+  `AGENTS.md` and `GEMINI.md` that point at `START_HERE.md` – so Claude Code, Codex, Gemini or any other agent finds
+  the contract on its own – and the measuring tools in the work folder. No hooks, no roles, no levels.
+- **Mule Legacy** (`sketch_machine/brief_package/`, id `default`) – Mule's earlier package (v5.5): a conducting main
+  chat, roles, gate hooks, levels, round goals enforced by hooks. It keeps the id `default`, so briefs made with it
+  before v0.99.305 still name exactly it in their lock file, and their review rounds go on with it.
+- **Mule Image** (`sketch_machine/brief_recipes/mule_image/`) – look pictures before 3D; nothing is built.
+
+You can write your own, or load one somebody else made, and choose it per export in the brief dialog under
+**Brief recipe**. One recipe might suit a
 small prop, another a creature, another a whole landscape; comparing them on the same sketches is how we find out
 what works.
 
@@ -17,7 +31,8 @@ what works.
 
 ## Where recipes live
 
-- Mule's own: `sketch_machine/brief_package/` in the program (read-only for you).
+- Mule's own: `sketch_machine/brief_recipes/` (Mule Default, Mule Image) and `sketch_machine/brief_package/`
+  (Mule Legacy) in the program (read-only for you).
 - Yours: the recipe folder – `%APPDATA%\Mule\recipes\` on Windows, `~/Library/Application Support/Mule/recipes/` on
   macOS, `~/.local/share/Mule/recipes/` on Linux. One sub-folder per recipe. The brief dialog opens it for you
   (**…** → **Open recipe folder**). The environment variable `MULE_RECIPES` points Mule at another folder.
@@ -30,7 +45,8 @@ only for passing recipes on.
 
 ## Making your own
 
-To see how a complete recipe fits together, read [Mule Default – how the recipe works](mule_default_recipe.md).
+For a small, complete recipe, look at Mule Default (`sketch_machine/brief_recipes/mule_light/`). How a large
+recipe with hooks fits together is explained in [Mule Legacy – how the recipe works](mule_default_recipe.md).
 
 In the brief dialog, **Brief recipe** → **…**:
 
@@ -68,10 +84,11 @@ lean_prop/
 ## recipe.toml
 
 ```toml
-id = "lean_prop"                 # lower-case letters, digits, - _ . ; unique; "default" is Mule's
+id = "lean_prop"                 # lower-case letters, digits, - _ . ; unique; "mule_light" and "default" are Mule's
 name = "Lean Prop"
 version = "v1.0"                 # v<major>.<minor>[.<patch>] – review rounds compare it
 author = "Your name"
+summary = "One builder, one QC pass – for small props."   # one line in the brief dialog
 description = "One builder, one QC pass, no levels – for small props."
 made_for = ["objects"]           # free words: objects, creatures, vehicles, buildings, environments …
 size = "small"                   # free word: small, medium, large, any
@@ -89,7 +106,6 @@ review_start = "templates/review_start.md"
 review_intro = "templates/review_intro.md"
 package_update = "templates/package_update.md"
 reading = "templates/reading.md"
-look = "templates/look.md"
 open_points = "templates/open_points.md"
 context_head = "templates/context_head.md"
 
@@ -98,6 +114,7 @@ context_head = "templates/context_head.md"
 "CLAUDE.md" = "brief/CLAUDE.md"
 "claude/" = "brief/.claude/"
 "tools/" = "work/tools/"
+"@default/tools/vis_map/" = "work/tools/vis_map/"   # "@<id>/…": a file or folder of a recipe that comes with Mule
 
 [config]                         # optional: a key=value file, e.g. for your hooks
 file = "brief/.claude/hooks/run.conf"
@@ -122,6 +139,10 @@ LEVEL = "study"
 - Folders are copied with everything inside except `__pycache__`, `.git`, `*.pyc`, `.DS_Store`, `Thumbs.db`.
 - If the recipe installs `brief/.claude/settings.json`, Mule adds the work folder to
   `permissions.additionalDirectories`, so Claude Code may write there.
+- **Borrowed files:** a source `"@<id>/<path>"` takes a file or folder of a recipe that comes with Mule (`default` =
+  Mule Legacy, or a folder in `sketch_machine/brief_recipes/`), never one of the user's recipes and never a path out of
+  it. Mule Default borrows its measuring tools from Mule Legacy this way (`"@default/tools/" = "work/tools/"`), so there
+  is one copy of every kit and what runs teach it reaches both (see [Kits that learn](#kits-that-learn)).
 
 ### Tokens in copied files
 
@@ -162,8 +183,7 @@ English (the AI reads them; it talks to the artist in the artist's language anyw
 ### `start` – the sentence for the chat (required)
 
 Mule puts it into the clipboard after the export (the artist can still change it in the dialog).
-Facts: `project_name`, `brief_dir`, `look` (the look pre-stage is ticked), `recipe.id`, `recipe.name`,
-`recipe.version`.
+Facts: `project_name`, `brief_dir`, `recipe.id`, `recipe.name`, `recipe.version`.
 
 ### `project` – project.md
 
@@ -179,7 +199,6 @@ Written on every export; without the template there is no `project.md`. Facts:
 | `task_sentence` | the task in one sentence from the dialog, or empty |
 | `task_notes` | the export notes, as written |
 | `task_notes_quoted` | the same as a Markdown quote (`> …`) |
-| `look` | the look pre-stage is ticked |
 | `round_map` | list: `word` (the artist's name for a part), `ids`, `group` (a group and everything in it), `binding` (`fixed`, `authoritative`, `basis`, `guide`, or empty) – from the focus and the Outliner "Brief" column |
 | `focus` | when only the selection is built: `count` (ids in all), `parts` (list of `id`, `name`); else empty |
 | `cameras` | list of `name`, `image` (hero cameras) |
@@ -209,11 +228,10 @@ Everything in it that tells the AI *how to work* is the recipe's:
 | Template | Where it goes | Facts | Without it |
 |---|---|---|---|
 | `reading` | "Reading the scene", after the list of what the scene contains: how to read notes, marks and existing geometry | – | nothing |
-| `look` | the section for the look pre-stage (only when the artist ticked it in the dialog) | `cameras`: list of `id`, `name`, `image`, `prompt` (approved prompt or empty) | a heading, one sentence that the artist wants look images, the approved prompts |
 | `open_points` | the line between "Open points the tool noticed" and the list | – | no line, only the list |
 | `context_head` | the line under the heading of `context.md` (notes outside the focus) | – | "Read for intent and for how the parts belong together; they are not built in this round." |
 
-Mule Default has all four with Mule's own texts. A recipe made with **New recipe** has none of them – its briefs
+Mule Default has all three with Mule's own texts. A recipe made with **New recipe** has none of them – its briefs
 carry content only.
 
 Every build brief, whatever its recipe, also says under its head: brief.md is content; where a reading aid or
@@ -252,6 +270,32 @@ brief folder, where an AI or a download could change it:
 
 Briefs made before the lock listed its files (Mule v0.99.263–272) are cleaned by the plan of the installed recipe:
 a file the new version moved elsewhere stays in its old place.
+
+**Three-way update** (since v0.99.295): the lock also keeps the **hash** of every file as installed. When a review
+round brings a newer version into a running brief:
+- a work-folder file the run changed itself (a tool it fixed) stays as the run has it when the new version did not
+  change that file;
+- when both changed, the new version goes in and the run's version is kept in `work/_kept/<date>/<path>`;
+- brief files (rules, roles, hooks) always come from the new version; a copy the run changed is kept aside first.
+
+`review.md` lists every such file. Locks without hashes (older briefs) keep every differing file aside before
+replacing it.
+
+## Kits that learn
+
+A recipe may ship a kit that runs improve (Mule's own: `tools/subd_topology`, see its README, "Improve the kit").
+The kit goes back to the folder the recipe installed it from – for a borrowed kit, the recipe it borrowed from; every
+recipe of Mule's that installs the same kit gets the version step.
+Mule remembers every run it exported (`runs.json` in Mule's user folder). At every brief export, whether a new brief
+or a review round, for any project, it takes what those runs have **proven** back into the recipe's own kit:
+- *Proven:* a full selftest written after the last change, covering at least the kit's own patterns, without a FAIL.
+- *Conflicts:* a file another run already improved is not overwritten; the run is reported as a conflict to merge by
+  hand.
+- *Version:* each take raises the recipe's version one step (v5.3 → v5.3.1) and adds a section to its changes file,
+  so running briefs get it with their next review round.
+- *Kit log:* the kit's `LEARNED.md` collects every run's entries.
+
+By hand: `python -m sketch_machine.kit_harvest --all`.
 
 ## Versions and review rounds
 
@@ -297,6 +341,10 @@ model you ran it with, and what the lock file says.
 
 - Start from a copy of Mule Default (**Copy as my own recipe**) and change one thing at a time, so a comparison
   tells you what that one thing did.
+- **Files of your own in every brief** (a list of your Houdini tools, a studio style guide): put them into a copy of
+  Mule Default, list them under `[files]` (for example `"MY_TOOLS.md" = "brief/MY_TOOLS.md"`) and name them in its
+  `START_HERE.md`. Mule's own recipes carry nothing project-specific. A file you drop into a brief folder after the
+  export also stays there when you export into the same folder again; a new folder does not get it.
 - Rules that hold for every project beat rules that fix one project's problem.
 - Everything Mule knows about the scene is in `brief.md` and `brief.json`; the MCP server `sketch_machine` (see the
   AI handbook) lets the AI look at the live scene and write back what was clarified.

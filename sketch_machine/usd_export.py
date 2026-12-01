@@ -20,8 +20,8 @@ import re
 
 import numpy as np
 
-from . import components, generators, loft, network, timing_export
-from .scene import ExtrudeSurface, LoftSurface
+from . import generators, loft, timing_export
+from .core import read, model
 
 NEUTRAL = (0.8, 0.8, 0.8)  # displayColor of a surface without coloring
 DEFAULT_MULT = 0.25  # resolution of the grid surfaces in the export (× viewport): the viewport is very dense for smooth display
@@ -31,28 +31,22 @@ _TRANSLIT = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö":
 
 # --- Surfaces as polymesh -----------------------------------------------------------------------------------
 
-def surface_polymesh(f, mult=1.0):
-    """(points (N,3), faces as index arrays (F,4) or (F,3), UV per face corner (F,k,2)) of a surface – quads
-    from its grid, fill surfaces as triangles; None: no geometry. mult: resolution in addition to that of the surface
-    (slider in the outliner) – grid surfaces only, the shape stays (resampled smoothly, hard net lines stay)."""
-    if isinstance(f, LoftSurface):
-        if len(f.curves) < 2:
+def surface_polymesh(o, f, mult=1.0):
+    """(points (N,3), faces as index arrays (F,4) or (F,3), UV per face corner (F,k,2)) of the surface f of the line
+    object o (core) in the world – quads from its grid (loft, curve surface), fill surfaces as triangles of the net as
+    shown; None: no geometry. mult: resolution in addition to that of the surface (slider in the outliner) – grid
+    surfaces only, the shape stays (resampled smoothly, hard net lines stay)."""
+    if read.grid_surface(f):
+        g = read.grid_world(o, f)
+        if g is None or read.rows(f, g) < 2:
             return None
-        g = np.asarray(f.grid(), float)
-        ring = bool(f.wrap) and len(f.curves) >= 3
-        factor = float(f.resolution) * float(mult)
-        if abs(factor - 1.0) > 1e-9:
-            geo = getattr(f, "_net_geo", None)  # like LoftSurface._build: sample separately at hard net lines
-            br = [r for r, h in zip(geo["rows"], geo["hard_u"]) if h.max() > 1e-3] if geo else ()
-            bc = [c for c, h in zip(geo["cols"], geo["hard_v"]) if h.max() > 1e-3] if geo else ()
-            g = loft.resample_grid(g, factor, f.closed, br, bc, ring=ring)
-        return _grid_quads(g, bool(f.closed), ring)
-    if isinstance(f, ExtrudeSurface):
-        rows = f.rows()
-        if len(rows) < 2 or len(rows[0]) < 2 or any(len(r) != len(rows[0]) for r in rows):
-            return None
-        return _grid_quads(np.array(rows, float), False, False)
-    mesh = f.fill_mesh()
+        ring = read.ring(f, g)
+        factor = read.resolution(f) * float(mult)
+        if abs(factor - 1.0) > 1e-9:  # like the display: sample separately at hard net lines
+            br, bc = read.hard_rows(f, o.geo)
+            g = loft.resample_grid(g, factor, read.to(f), br, bc, ring=ring)
+        return _grid_quads(g, read.to(f), ring)
+    mesh = read.net_world(o, f, read.BUILD_QUALITY, read.BUILD_FINE)  # fixed build quality, not the display's
     if mesh is None or not len(mesh[1]):
         return None
     v, t = np.asarray(mesh[0], float), np.asarray(mesh[1]).reshape(-1, 3)
@@ -194,17 +188,17 @@ def _matrix(m):
     return "(" + ", ".join("(" + ", ".join(f"{float(x):.9g}" for x in row) + ")" for row in np.asarray(m).T) + ")"
 
 
-def _source_frame(m):
+def _source_frame(path, prim_path):
     """Position of the referenced prim in its file (4x4, column vectors), including conversion to Y up and meters –
     on import it is already in the points (geometry._mesh_arrays), on the reference prim it has to go into the matrix.
     None: file or prim not readable (then embedded). Without prim (older scenes: whole file): the
     default prim."""
     from . import geometry
     try:
-        stage, (to_y_up, meters, cache) = geometry._open_stage(m.path)
+        stage, (to_y_up, meters, cache) = geometry._open_stage(path)
     except Exception:
         return None
-    prim = stage.GetPrimAtPath(m.prim) if m.prim else stage.GetDefaultPrim()
+    prim = stage.GetPrimAtPath(prim_path) if prim_path else stage.GetDefaultPrim()
     if not prim or not prim.IsValid():
         return None
     conv = np.eye(4)
@@ -228,7 +222,7 @@ def _light_data(scene):
     vis, maps = brief.index(scene)
     ids = {**maps["sid"], **maps["fid"], **maps["mid"], **maps["hid"]}
     notes = []
-    for n in scene.notes:
+    for n in read.notes(scene):
         items = n.board.get("items", [])
         notes.append({"id": maps["nid"][n.id], "title": n.title or "(untitled)",
                       "text": [it["text"] for it in items if it.get("kind") == "text"],
@@ -245,9 +239,8 @@ class _Writer:
         self.vis = self.data["_vis"]
         maps = self.data["_maps"]
         self.lid, self.sid, self.fid, self.mid, self.hid = (maps[k] for k in ("lid", "sid", "fid", "mid", "hid"))
-        self.copies = generators.copies_by_object(scene)
+        self.copies = read.copies(scene.core)
         self.focus = self.data.get("_focus") or set()  # focus on brief export: these prims carry sketch:focus
-        self.refs = network.refs_by_pid(scene)
         self.out = []
 
     def write(self, path):
@@ -260,17 +253,17 @@ class _Writer:
         self._block(kids, 1)
         self._notes(1)
         self._cameras(1)
-        o += timing_export.usd_lines(self.scene, 1, self.scene.timing.interp)  # timing cameras
+        o += timing_export.usd_lines(self.scene, 1, read.shots(self.scene).interp)  # timing cameras
         o += ["}", ""]
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(o))
 
     def _children(self, parent_id):
+        from .brief import _parent
         vis = self.vis
-        return ([n for n in vis["nulls"] if n.parent == parent_id or (parent_id is None and n.parent not in self.hid)]
-                + [s for s in vis["strokes"] if s.parent == parent_id or (parent_id is None and s.parent not in self.hid)]
-                + [f for f in vis["surfaces"] if f.parent == parent_id or (parent_id is None and f.parent not in self.hid)]
-                + [m for m in vis["meshes"] if m.parent == parent_id or (parent_id is None and m.parent not in self.hid)])
+        under = lambda o: (p := _parent(vis, o)) == parent_id or (parent_id is None and p not in self.hid)
+        return ([n for n in vis["nulls"] if under(n)] + [s for s in vis["strokes"] if under(s)]
+                + [f for f in vis["surfaces"] if under(f)] + [m for m in vis["meshes"] if under(m)])
 
     def _block(self, objs, depth):
         used = set()
@@ -307,15 +300,17 @@ class _Writer:
         return out
 
     def _null(self, n, name, depth):
+        """n: the null in the core (position = its transform, kind and settings: read.null_kind / null_parameter)."""
+        kind = read.null_kind(n)
         pad = "    " * depth
         self.out += [f'{pad}def Xform "{name}"', f"{pad}{{",
                      f"{pad}    custom string sketch:id = {_str(self.hid[n.id])}",
                      *([f"{pad}    custom bool sketch:focus = 1"] if n.id in self.focus else []),
                      f"{pad}    custom string sketch:name = {_str(n.name)}",
-                     f"{pad}    custom string sketch:kind = {_str(n.kind)}",
-                     f"{pad}    custom point3d sketch:origin = {tuple(round(float(x), 6) for x in n.origin)}",
-                     f"{pad}    custom matrix3d sketch:axes = ({', '.join(str(tuple(round(float(x), 6) for x in row)) for row in n.axes.T)})"]
-        if n.kind != "null":  # generator: factored out; its settings stand next to it for rebuilding
+                     f"{pad}    custom string sketch:kind = {_str(kind)}",
+                     f"{pad}    custom point3d sketch:origin = {tuple(round(float(x), 6) for x in n.transform.t)}",
+                     f"{pad}    custom matrix3d sketch:axes = ({', '.join(str(tuple(round(float(x), 6) for x in row)) for row in n.transform.axes.T)})"]
+        if kind in ("symmetry", "array"):  # generator: factored out; its settings stand next to it for rebuilding
             h = next((x for x in self.data["hierarchy"] if x["id"] == self.hid[n.id]), {})
             self.out.append(f"{pad}    custom bool sketch:baked = {int(generators.is_on(n))}")
             if "mirror" in h:
@@ -328,16 +323,19 @@ class _Writer:
         self.out.append(f"{pad}}}")
 
     def _surface(self, f, name, ops, depth):
-        poly = surface_polymesh(f, self.mult)
+        poly = surface_polymesh(self.vis["owner"][f.id], f, self.mult)
         if poly is None:
             return
         pts, faces, uv = poly
         normals = corner_normals(pts, faces)
         if ops:
             pts, faces, uv, normals = _apply_ops(pts, faces, uv, normals, ops)
+            if len(faces) == 0:  # the copy lies wholly behind its cut plane: nothing to show, as in the viewport
+                return
         pad = "    " * depth
-        color = tuple(f.tint) if getattr(f, "tint", None) is not None else NEUTRAL
-        kind = {"patch": "curve_surface"}.get(f.kind, f.kind)
+        e = f.settings
+        color = tuple(e["tint"]) if e.get("tint") is not None else NEUTRAL
+        kind = {"patch": "curve_surface"}.get(read.KIND_NAME[f.kind], read.KIND_NAME[f.kind])
         o = self.out
         nrm, nrm_mode = _per_point(faces, normals, len(pts), 1e-4)
         st, st_mode = _per_point(faces, uv, len(pts), 1e-6)
@@ -350,14 +348,14 @@ class _Writer:
               f'{pad}    uniform token subdivisionScheme = "none"',
               f'{pad}    uniform token orientation = "rightHanded"',
               f'{pad}    color3f[] primvars:displayColor = {_f3([color])} (interpolation = "constant")']
-        if getattr(f, "opacity", 1.0) < 1.0:
-            o.append(f'{pad}    float[] primvars:displayOpacity = [{float(f.opacity):.3g}] (interpolation = "constant")')
+        if float(e.get("opacity", 1.0)) < 1.0:
+            o.append(f'{pad}    float[] primvars:displayOpacity = [{float(e["opacity"]):.3g}] (interpolation = "constant")')
         o += [f'{pad}    string primvars:sketch_id = {_str(self.fid[f.id])} (interpolation = "constant")',
               *([f"{pad}    custom bool sketch:focus = 1"] if f.id in self.focus else []),
               f'{pad}    string primvars:sketch_name = {_str(f.name)} (interpolation = "constant")',
               f'{pad}    string primvars:sketch_kind = {_str(kind)} (interpolation = "constant")',
-              f'{pad}    string primvars:sketch_material = {_str(getattr(f, "material", "papier"))} (interpolation = "constant")']
-        if getattr(f, "aid", False):
+              f'{pad}    string primvars:sketch_material = {_str(e.get("material", "paper"))} (interpolation = "constant")']
+        if model.helper_surface(f):
             o.append(f'{pad}    token purpose = "guide"')  # helper surface: drawing aid only
         o.append(f"{pad}}}")
 
@@ -369,10 +367,11 @@ class _Writer:
               f"{pad}    custom string sketch:id = {_str(self.sid[st.id])}",
               *([f"{pad}    custom bool sketch:focus = 1"] if st.id in self.focus else []),
               f"{pad}    custom string sketch:name = {_str(st.name)}"]
-        for c in st.curves:
+        for c in read.parts(st):
             if c.id not in self.lid:
                 continue
-            pieces = generators.apply_polyline(c.points, ops, (c.widths,)) if ops else [(c.points, (c.widths,))]
+            pts, widths = read.points(st, c), read.widths(st, c)
+            pieces = generators.apply_polyline(pts, ops, (widths,)) if ops else [(pts, (widths,))]
             for k, (p, (w,)) in enumerate(pieces):
                 if len(p) < 2:
                     continue
@@ -383,13 +382,14 @@ class _Writer:
                       f"{pad}        point3f[] points = {_f3(p)}",
                       f'{pad}        float[] widths = {_fl(w)} (interpolation = "vertex")']
                 if not ops:  # point attributes only on the original (copies: rotated/mirrored, orient would be wrong)
-                    o += ["    " + line for line in _point_attrs(c, self.refs)]
-                if c.style == "brush" and c.color is not None:
-                    o += [f'{pad}        color3f[] primvars:displayColor = {_f3([c.color])} (interpolation = "constant")',
+                    o += ["    " + line for line in _point_attrs(st, c)]
+                color = read.color(c)
+                if read.style(c) == "brush" and color is not None:
+                    o += [f'{pad}        color3f[] primvars:displayColor = {_f3([color])} (interpolation = "constant")',
                           f'{pad}        string primvars:sketch_style = "brush" (interpolation = "constant")']
-                if c.paint:
+                if read.is_paint(c):
                     o += [f'{pad}        bool primvars:sketch_paint = 1 (interpolation = "constant")',
-                          f'{pad}        int primvars:sketch_paint_order = {int(c.seq)} (interpolation = "constant")']
+                          f'{pad}        int primvars:sketch_paint_order = {read.order(c)} (interpolation = "constant")']
                 o += [f'{pad}        string primvars:sketch_id = {_str(self.lid[c.id])} (interpolation = "constant")',
                       f"{pad}    }}"]
                 if self.tubes:
@@ -402,7 +402,7 @@ class _Writer:
         if mesh is None:
             return
         v, quads, normals = mesh
-        color = tuple(c.color) if c.style == "brush" and c.color is not None else (0.23, 0.22, 0.21)
+        color = read.color(c) if read.style(c) == "brush" and read.color(c) is not None else (0.23, 0.22, 0.21)
         self.out += [f'{pad}def Mesh "{cname}_tube"', f"{pad}{{",
                      f"{pad}    int[] faceVertexCounts = {_ints(np.full(len(quads), 4))}",
                      f"{pad}    int[] faceVertexIndices = {_ints(quads)}",
@@ -414,17 +414,20 @@ class _Writer:
                      f"{pad}}}"]
 
     def _mesh(self, m, name, ops, depth):
+        """m: the imported mesh, a core object of the kind "mesh" (its triangles: m.geo.netz, loaded from its file)."""
         pad = "    " * depth
-        world = generators.matrix_of(ops) @ m.xform if ops else m.xform
+        xform, path, prim = read.mesh_matrix(m), read.mesh_path(self.scene, m), m.settings.get("prim")
+        world = generators.matrix_of(ops) @ xform if ops else xform
         o = self.out
-        is_usd = os.path.splitext(m.path)[1].lower() in (".usd", ".usda", ".usdc", ".usdz")
-        source = _source_frame(m) if is_usd else None
+        is_usd = os.path.splitext(path)[1].lower() in (".usd", ".usda", ".usdc", ".usdz")
+        source = _source_frame(path, prim) if is_usd else None
         if source is not None:  # referenced: the file stays where it is; our matrix replaces the prim's position
             world = world @ source
-            target = f"@{_asset(m.path, self.out_dir)}@" + (f"<{m.prim}>" if m.prim else "")
+            target = f"@{_asset(path, self.out_dir)}@" + (f"<{prim}>" if prim else "")
             o += [f'{pad}def "{name}" (', f"{pad}    prepend references = {target}", f"{pad})", f"{pad}{{"]
         else:  # OBJ & co. (or the USD file is missing): embedded, points as imported, position as matrix
-            v, t = m.geo.vertices, np.asarray(m.geo.faces).reshape(-1, 3)
+            geo = read.mesh_net(m)
+            v, t = geo.vertices, np.asarray(geo.faces).reshape(-1, 3)
             o += [f'{pad}def Mesh "{name}"', f"{pad}{{",
                   f"{pad}    int[] faceVertexCounts = {_ints(np.full(len(t), 3))}",
                   f"{pad}    int[] faceVertexIndices = {_ints(t)}",
@@ -434,9 +437,9 @@ class _Writer:
               f'{pad}    uniform token[] xformOpOrder = ["xformOp:transform"]',
               f"{pad}    custom string sketch:id = {_str(self.mid[m.id])}",
               *([f"{pad}    custom bool sketch:focus = 1"] if m.id in self.focus else []),
-              f"{pad}    custom string sketch:source = {_str(m.path)}"]
-        if m.prim:
-            o.append(f"{pad}    custom string sketch:prim = {_str(m.prim)}")
+              f"{pad}    custom string sketch:source = {_str(path)}"]
+        if prim:
+            o.append(f"{pad}    custom string sketch:prim = {_str(prim)}")
         o.append(f"{pad}}}")
 
     def _cameras(self, depth):
@@ -473,7 +476,7 @@ class _Writer:
     def _notes(self, depth):
         pad = "    " * depth
         o = self.out
-        notes = [(n, e) for n, e in zip(self.scene.notes, self.data["notes"])]
+        notes = [(n, e) for n, e in zip(read.notes(self.scene), self.data["notes"])]
         if not notes:
             return
         o += [f'{pad}def Scope "notes"', f"{pad}{{"]
@@ -501,7 +504,7 @@ class _Writer:
 
 def write(scene, path, data=None, mult=DEFAULT_MULT, image_root=False, tubes=False):
     """Scene as USD to path (.usda: text; .usd/.usdc: binary, rewritten via usd-core). data: finished
-    brief analysis (same identifiers), otherwise new; mult: resolution of the grid surfaces (1 = as in the viewport);
+    brief analysis (same identifiers), otherwise new; mult: resolution of the grid surfaces (factor on their own resolution);
     image_root: note images lie next to it (brief folder) – then their paths are on the notes; tubes: lines
     additionally as tube meshes (L#_tube)."""
     out_dir = os.path.dirname(os.path.abspath(path))

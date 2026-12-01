@@ -26,7 +26,7 @@ def _reset(v):
 
 
 def _compare(h: H, scene):
-    h.load(os.path.join(SCENES, f"{scene}.sketch.json"))
+    h.load(os.path.join(SCENES, f"{scene}.mule"))
     os.makedirs(BASELINE, exist_ok=True)
     notes, bad = [], []
     for mode, setup in MODES.items():

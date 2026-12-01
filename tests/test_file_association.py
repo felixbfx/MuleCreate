@@ -5,7 +5,8 @@ import sys
 import tempfile
 
 from sketch_machine import assoc, backup
-from sketch_machine.scene import Scene
+from sketch_machine.core import file, read
+from tests import core_build as ka
 from tests.harness import H, line
 
 
@@ -21,16 +22,18 @@ def test_extension_on_save_and_old_files(h: H):
     assert assoc.with_ext("C:/x/szene") == "C:/x/szene.mule" and assoc.with_ext("C:/x/a.sketch.json") == "C:/x/a.sketch.json"
     assert assoc.strip_ext("a.mule") == assoc.strip_ext("a.sketch.json") == assoc.strip_ext("a.json") == "a"
     h.new_scene()
-    h.sc.new_stroke()
-    h.sc.add_curve(line([0, 0, 0], [1, 0, 0], 5), None)
+    oid = ka.object(h)
+    ka.line(h, oid, line([0, 0, 0], [1, 0, 0], 5))
+    ka.done(h)
     folder = tempfile.mkdtemp()
     for name in ("neu.mule", "alt.sketch.json"):  # same content, both extensions open
         path = os.path.join(folder, name)
-        h.sc.save(path)
-        assert len(Scene.load(path)[0].curves) == 1
+        h.save(path)
+        core = file.open_scene(path)[0].core
+        assert sum(len(o.geo.lines) for o in read.line_objects(core)) == 1
     h.sc.dirty = True
     target, _ = backup.write(h.sc, os.path.join(folder, "neu.mule"))
     assert os.path.basename(target).startswith("neu_") and target.endswith(".mule")
     old = os.path.join(folder, "backups", "neu_2020-01-01_00-00-00.sketch.json")  # backup of an older version
-    h.sc.save(old)
+    h.save(old)
     assert backup.backups(os.path.join(folder, "neu.mule")) == [target, old], "newest first, old extension counts too"

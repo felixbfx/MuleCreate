@@ -1,0 +1,338 @@
+"""Menu bar of the main window: File · Edit · Object · View · Brief · Window · Help (MENUES_EINSTELLUNGEN_VORSCHLAG §2).
+
+Rule: File = the scene as a file · Edit = undo, clipboard, selection, preferences · Object = everything that creates
+or rebuilds something in the scene · View = what you see, without changing the scene · Brief = what goes to the AI ·
+Window = panels · Help = learning and diagnosis.
+
+Keys come from the keymap (keymap.py). Menu commands of the main window get a real shortcut (Ctrl/F keys only);
+viewport commands only show their key after a tab - a real shortcut would build a surface while typing a note.
+"""
+import os
+import re
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QCursor, QKeySequence
+from PySide6.QtWidgets import QApplication, QDockWidget, QMessageBox
+
+from . import keymap, paths, recorder, review
+from .i18n import tr
+
+
+# --- keys from the keymap ------------------------------------------------------------------------------------------
+def bind(w, action, aid):
+    """Real shortcut of a main-window command (app context), kept up to date when the keymap changes."""
+    action.setShortcuts([QKeySequence(k) for k in keymap.keys(aid)])
+    action.setAutoRepeat(False)  # held key: once (harbour test: Ctrl+B fired ~20x per second)
+    w._key_bound.append((action, aid))
+    return action
+
+
+def hint(w, action, text, aid):
+    """Viewport command in a menu: the key only as a hint after a tab (from the keymap, follows changes)."""
+    action.setText(f"{text}\t{keymap.label(aid)}")
+    w._key_hints.append((action, text, aid))
+    return action
+
+
+def refresh(w):
+    """Keymap changed: shortcuts and hints of all menus anew."""
+    for action, aid in w._key_bound:
+        action.setShortcuts([QKeySequence(k) for k in keymap.keys(aid)])
+    for action, text, aid in w._key_hints:
+        action.setText(f"{text}\t{keymap.label(aid)}")
+
+
+def _vp(w, fn):
+    """Menu entry acting on the current viewport (like its key): run, then redraw."""
+    def run():
+        vp = w.viewport
+        fn(vp)
+        vp._changed()
+        vp.setFocus()
+    return run
+
+
+# --- the menus -------------------------------------------------------------------------------------------------------
+def build(w):
+    w._key_bound, w._key_hints = [], []
+    bar = w.menuBar()
+    _file_menu(w, bar.addMenu(tr("&File")))
+    _edit_menu(w, bar.addMenu(tr("&Edit")))
+    _object_menu(w, bar.addMenu(tr("&Object")))
+    _view_menu(w, bar.addMenu(tr("&View")))
+    _brief_menu(w, bar.addMenu(tr("B&rief")))
+    _window_menu(w, bar.addMenu(tr("&Window")))
+    _help_menu(w, bar.addMenu(tr("&Help")))
+
+
+def _command(w, menu, text, aid, slot):
+    action = QAction(text, w)
+    action.triggered.connect(slot)
+    bind(w, action, aid)
+    menu.addAction(action)
+    return action
+
+
+def _file_menu(w, menu):
+    _command(w, menu, tr("&New"), "file.new", w.new_scene)
+    _command(w, menu, tr("&Open…"), "file.open", w.open_scene)
+    w.recent_menu = menu.addMenu(tr("Open &Recent"))
+    w.recent_menu.aboutToShow.connect(w._fill_recent_menu)
+    menu.addSeparator()
+    _command(w, menu, tr("&Save"), "file.save", w.save_scene)
+    _command(w, menu, tr("Save &as…"), "file.save_as", w.save_scene_as)
+    menu.addSeparator()
+    _command(w, menu, tr("&Import geometry…"), "file.import", w.import_geometry)
+    export = menu.addMenu(tr("E&xport"))
+    _command(w, export, tr("Scene as &USD…"), "file.export_usd", w.export_usd)
+    export.addAction(tr("&Curves…"), w.export_curves)
+    menu.addSeparator()
+    menu.addAction(tr("Open backup folder"), w.open_backup_folder)
+    menu.addSeparator()
+    _command(w, menu, tr("&Quit"), "file.quit", w.close)
+
+
+def _edit_menu(w, menu):
+    # one history for the whole window (MainWindow.history): the viewport and the boards take the keys themselves
+    # (a running tool decides), the menu and every other place arrive at MainWindow.history
+    _command(w, menu, tr("&Undo"), "edit.undo", lambda: w.history(redo=False))
+    _command(w, menu, tr("&Redo"), "edit.redo", lambda: w.history(redo=True))
+    menu.addSeparator()
+    # copy & paste: whole objects above the outliner, otherwise the selection in the viewport
+    _command(w, menu, tr("&Copy"), "edit.copy", lambda: w.viewport.copy_selection(objects_only=w._over_outliner()))
+    _command(w, menu, tr("&Paste"), "edit.paste", lambda: w.viewport.paste(w._paste_mode()))
+    _command(w, menu, tr("&Duplicate"), "edit.duplicate", lambda: w.viewport.duplicate(w._paste_mode()))
+    _command(w, menu, tr("Repeat duplicate (same &offset)"), "edit.duplicate_repeat",
+             lambda: w.viewport.duplicate_repeat(w._paste_mode()))
+    menu.addSeparator()
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.delete_selection())), tr("&Delete (dissolve, shape stays)"),
+         "edit.delete")
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.delete_selection(hard=True))),
+         tr("Delete Points (straight bridge)"), "edit.delete_points")
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.delete_selection(remove=True))), tr("Remove (smooth again)"),
+         "edit.remove")
+    select = menu.addMenu(tr("&Select"))
+    for text, aid, how in ((tr("Linked (in the object)"), "select.linked", "object"),
+                           (tr("Linked across Objects"), "select.linked_all", "all"),
+                           (tr("Loop by Net Flow"), "select.loop", "loop")):
+        hint(w, select.addAction("", _vp(w, lambda vp, m=how: vp.select_linked(m))), text, aid)
+    if getattr(w, "cleanup_menu", None) is not None:
+        cleanup = menu.addMenu(w.cleanup_menu)  # the same menu as the Cleanup button at the top (that stays)
+        cleanup.setText(tr("Cleanup"))
+    menu.addSeparator()
+    w.prefs_action = _command(w, menu, tr("&Preferences…"), "app.preferences", w.open_settings)
+
+
+def _object_menu(w, menu):
+    add = menu.addMenu(tr("&Add"))
+    hint(w, add.addAction("", _vp(w, lambda vp: vp.new_plane())), tr("New Plane"), "view.new_plane")
+    hint(w, add.addAction("", _vp(w, lambda vp: vp.new_stroke())), tr("New Stroke"), "view.new_stroke")
+    ref = add.addMenu(tr("&Reference Object"))  # sizes to compare: person, car, house
+    for name, label in paths.REFERENCES:
+        ref.addAction(tr(label), lambda _=False, n=name: w.import_reference(n))
+    menu.addSeparator()
+    # the three ways of grouping side by side (Felix 30.11., question 4): keys unchanged
+    _command(w, menu, tr("Selection to new &object"), "object.to_new_object", lambda: w.viewport.group_selection())
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.create_null("null"))), tr("Group with &Null"), "object.null")
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.dissolve_null())), tr("&Ungroup"), "object.ungroup")
+    menu.addSeparator()
+    _command(w, menu, tr("Create &instance"), "object.instance", lambda: w.viewport.create_instance())
+    _command(w, menu, tr("&Real copy (objects)"), "object.real_copy",
+             lambda: w.viewport.duplicate("objects", real=True))
+    menu.addSeparator()
+    menu.addAction(tr("&Symmetry (mirror selection)"), _vp(w, lambda vp: vp.create_null("symmetry")))
+    menu.addAction(tr("&Array (multiply selection)"), _vp(w, lambda vp: vp.create_null("array")))
+    hint(w, menu.addAction("", _vp(w, lambda vp: vp.convert_generators())), tr("&Convert to Geometry"),
+         "object.convert")
+    menu.addSeparator()
+    surf = menu.addMenu(tr("&Surfaces"))
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_surface())), tr("Fill"), "surface.fill")
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_loft())), tr("Loft"), "surface.loft")
+    _command(w, surf, tr("Loft Ring (last cross-section back to the first)"), "surface.loft_ring",
+             lambda: w.viewport.do_loft(wrap=True))
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_patch())), tr("Curve surface"), "surface.patch")
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.divide_loft())), tr("Split Loft"), "surface.split_loft")
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.start_extrude())), tr("Extrude"), "surface.extrude")
+    _command(w, surf, tr("&Round corners (points or corners of edges)"), "surface.bevel",
+             lambda: w.viewport.start_bevel())
+    pts = menu.addMenu(tr("&Points and Lines"))
+    hint(w, pts.addAction("", _vp(w, lambda vp: vp.set_value_tool("hardness"))), tr("Hardness"), "value.hardness")
+    hint(w, pts.addAction("", _vp(w, lambda vp: vp.set_hardness(1.0))), tr("Hard"), "value.hard")
+    hint(w, pts.addAction("", _vp(w, lambda vp: vp.set_hardness(0.0))), tr("Soft"), "value.soft")
+    hint(w, pts.addAction("", _vp(w, lambda vp: vp.set_value_tool("smooth"))), tr("Smooth"), "value.smooth")
+    axis = menu.addMenu(tr("A&xis"))
+    hint(w, axis.addAction("", _vp(w, _toggle_axis_mode)), tr("Axis Mode"), "edit.axis_mode")
+    axis.addAction(tr("Axis to the center"), _vp(w, lambda vp: vp.place_axis("center")))
+    axis.addAction(tr("Axis to the bottom center"), _vp(w, lambda vp: vp.place_axis("bottom")))
+    axis.addAction(tr("Axis to the selection"), _vp(w, lambda vp: vp.place_axis("selection")))
+    axis.addAction(tr("Reset axis"), _vp(w, lambda vp: vp.reset_pivot()))
+    show = menu.addMenu(tr("Show/&Hide"))
+    hint(w, show.addAction("", _vp(w, lambda vp: vp.hide_selection())), tr("Hide"), "hide.hide")
+    hint(w, show.addAction("", _vp(w, lambda vp: vp.isolate_selection())), tr("Isolate"), "hide.isolate")
+    hint(w, show.addAction("", _vp(w, lambda vp: vp.unhide_all())), tr("Unhide All"), "hide.unhide")
+
+
+def _toggle_axis_mode(vp):
+    if not vp.select_mode:
+        vp.set_select_mode(True)
+    vp.set_axis_mode(not vp.ws.axis_mode)
+
+
+def _view_menu(w, menu):
+    cam = menu.addMenu(tr("&Camera"))
+    for text, aid, fn in (
+            (tr("Perspective"), "view.perspective", lambda vp: vp.perspective_view()),
+            (tr("Top"), "view.top", lambda vp: vp.axis_view(_axis(1))),
+            (tr("Front"), "view.front", lambda vp: vp.axis_view(_axis(2))),
+            (tr("Right"), "view.right", lambda vp: vp.axis_view(_axis(0))),
+            (tr("Frame Selection"), "view.focus", _focus),
+            (tr("Home"), "view.home", lambda vp: vp.home())):
+        hint(w, cam.addAction("", _vp(w, fn)), text, aid)
+    views = menu.addMenu(tr("&Viewport"))
+    hint(w, views.addAction("", lambda: w.viewport.area and w.viewport.area.toggle_maximize(w.viewport)),
+         tr("Maximize"), "view.maximize")
+    views.addAction(tr("Split left/right"), lambda: w.viewport.area and w.viewport.area.split(w.viewport, Qt.Horizontal))
+    views.addAction(tr("Split top/bottom"), lambda: w.viewport.area and w.viewport.area.split(w.viewport, Qt.Vertical))
+    close = views.addAction(tr("Close viewport"), lambda: w.viewport.area and w.viewport.area.close_viewport(w.viewport))
+    views.aboutToShow.connect(lambda: close.setEnabled(bool(w.viewport.area and w.viewport.area.count() > 1)))
+    menu.addSeparator()
+    for action in (w.dark_action, w.color_view_action, w.notes_visible_action, w.planes_action, w.xray_action,
+                   w.wire_action):
+        menu.addAction(action)
+    layers = menu.addMenu(tr("Show"))  # mirror of the show/hide button next to X-Ray
+    w.layer_menu_actions = {}
+    for name, check in w.layer_checks.items():
+        a = layers.addAction(check.text())
+        a.setCheckable(True)
+        a.toggled.connect(lambda on, c=check: c.setChecked(on))
+        w.layer_menu_actions[name] = a
+    layers.aboutToShow.connect(lambda: [a.setChecked(w.layer_checks[n].isChecked())
+                                        for n, a in w.layer_menu_actions.items()])
+    menu.addSeparator()
+    w.light_action = menu.addAction(tr("Light"))
+    w.light_action.setCheckable(True)
+    w.light_action.triggered.connect(lambda on: (w.viewport.set_light(on), w.viewport.setFocus()))
+    bands = menu.addAction(tr("Light steps …"))  # slider; also via right-click on the light icon
+    bands.triggered.connect(lambda: w.viewport.show_light_bands(QCursor.pos()))
+    menu.aboutToShow.connect(lambda: w.light_action.setChecked(bool(w.viewport.ws.light_on)))
+    # (language, start animation, line colors, point size, Color Compress: Preferences → Interface / Viewport)
+
+
+def _axis(i):
+    import numpy as np
+    v = np.zeros(3)
+    v[i] = 1.0
+    return v
+
+
+def _focus(vp):
+    vp.focus(vp.selection[0] if len(vp.selection) == 1 else vp._draw_target())
+
+
+def _brief_menu(w, menu):
+    _command(w, menu, tr("Export Sketch &Brief…"), "brief.export", w.export_brief)
+    menu.addSeparator()
+    w.review_action = QAction(tr("Start Review"), w)  # deliberately without a key (F9 held: crash 14.11.)
+    w.review_action.setToolTip(tr("Walk through the scene and talk your feedback: Mule records your voice and "
+                                  "remembers camera and cursor – your AI assistant turns it into draft notes"))
+    w.review_action.triggered.connect(w.toggle_review)
+    menu.addAction(w.review_action)
+    w.addAction(w.review_action)
+    menu.addAction(w._review_mark_action())  # the button next to "Review" uses it too (built beforehand)
+    w.review_unmark_action = QAction(tr("Undo last mark\tCtrl+Z while marking"), w)
+    w.review_unmark_action.triggered.connect(lambda: w.review.undo_mark())
+    w.review_unmark_action.setEnabled(False)
+    menu.addAction(w.review_unmark_action)
+    w._mic_menu = menu.addMenu(tr("Microphone"))
+    w._mic_menu.aboutToShow.connect(lambda: w._fill_mic_menu(w._mic_menu))
+    menu.addAction(tr("Open Reviews Folder"), lambda: _open_folder(review.reviews_dir()))
+    menu.addSeparator()
+    menu.addAction(tr("AI Assistant Connection …"), lambda: show_connection(w))
+
+
+def _window_menu(w, menu):
+    outliner = w.findChild(QDockWidget, "outliner_dock")
+    for dock, text in ((outliner, tr("Outliner")), (w.note_dock, tr("Note")), (w.timing_dock, tr("Shots")),
+                       (w.timeline_dock, tr("Timeline"))):
+        action = dock.toggleViewAction()  # a check mark each: opens a closed panel again
+        action.setText(text)
+        menu.addAction(action)
+    menu.addSeparator()
+    w.pin_note_action = menu.addAction(tr("Note Board in Every Mode"))
+    w.pin_note_action.setToolTip(tr("The Note panel also stays visible while drawing, painting and in Edit (like 📌 "
+    "in the panel)"))
+    w.pin_note_action.setCheckable(True)
+    w.pin_note_action.setChecked(w._note_pinned)
+    w.pin_note_action.toggled.connect(w.set_note_pinned)
+    reset = menu.addAction(tr("Reset workspace"))
+    reset.setToolTip(tr("Outliner, note, shots, timeline and the toolbars back in their place – even if a panel was "
+                        "undocked or closed"))
+    reset.triggered.connect(w.reset_workspace)
+
+
+def _help_menu(w, menu):
+    _command(w, menu, tr("&Manual"), "help.manual", w.show_manual)
+    from . import intro
+    menu.addAction(tr("&Introduction in Pictures"), lambda: intro.show_intro(w))
+    menu.addAction(tr("Ask Your Own &AI (AI_HANDBOOK.md) …"), lambda: intro.show_ai_handbook(w))
+    menu.addAction(tr("&Keyboard Shortcuts …"), w.show_keymap)
+    menu.addSeparator()
+    rec = menu.addMenu(tr("Record Session"))  # a tool for testers and videos, not a display switch
+    w.rec_action = rec.addAction(tr("Start Recording"))
+    w.rec_action.setToolTip(tr("Logs every input with timestamp and processing time (to review your own work)"))
+    w.rec_action.triggered.connect(w.toggle_recording)
+    w.rec_obs_action = rec.addAction(tr("Also Start OBS"))
+    w.rec_obs_action.setToolTip(tr("Starts and stops the OBS recording too – log and video then run in sync"))
+    w.rec_obs_action.setCheckable(True)
+    w.rec_obs_action.setChecked(recorder.saved_obs_choice())
+    w.rec_obs_action.toggled.connect(recorder.save_obs_choice)
+    rec.addAction(tr("Open Recordings Folder"), lambda: _open_folder(recorder.recordings_dir()))
+    menu.addSeparator()
+    from . import data_info
+    menu.addAction(tr("Where Mule keeps its &files …"), lambda: data_info.show(w))
+    menu.addAction(tr("About &Mule"), lambda: show_about(w))
+
+
+# --- small windows ---------------------------------------------------------------------------------------------------
+def version():
+    """Mule's version: the newest entry of CHANGELOG.md ("v0.99.305"), "–" if there is none."""
+    try:
+        with open(os.path.join(paths.ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
+            m = re.search(r"v\d+\.\d+\.\d+", f.read(4000))
+        return m.group(0) if m else "–"
+    except OSError:
+        return "–"
+
+
+def show_about(w):
+    QMessageBox.about(w, tr("About Mule"), tr(
+        "<b>Mule Create</b> {0}<br><br>3D sketches an AI builds from.<br>License: see LICENSE in the program "
+        "folder.<br><a href='https://github.com/felixbfx/MuleCreate'>github.com/felixbfx/MuleCreate</a>").format(version()))
+
+
+def connection_url():
+    from . import mcp_server
+    return f"http://127.0.0.1:{mcp_server.PORT}/mcp"
+
+
+def show_connection(w):
+    """Brief → AI assistant connection: the MCP address with a copy button, whether the connection is on."""
+    box = QMessageBox(w)
+    box.setWindowTitle(tr("AI Assistant Connection"))
+    on = getattr(w, "mcp", None) is not None
+    box.setText(tr("MCP address: {0}\nStatus: {1}").format(connection_url(), tr("on") if on else tr("off")))
+    box.setInformativeText(tr("Enter this address as an MCP server in your AI assistant – it then sees the open "
+                              "scene, can take pictures, read notes and write clarifications back."))
+    copy = box.addButton(tr("Copy Address"), QMessageBox.ActionRole)
+    box.addButton(QMessageBox.Close)
+    w._connection_box = box  # (tests)
+    box.exec()
+    if box.clickedButton() is copy:
+        QApplication.clipboard().setText(connection_url())
+
+
+def _open_folder(path):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    os.makedirs(path, exist_ok=True)
+    QDesktopServices.openUrl(QUrl.fromLocalFile(path))

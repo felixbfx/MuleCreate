@@ -1,0 +1,165 @@
+{
+ "verts": 1212,
+ "faces": 1164,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 4,
+  "4": 1108,
+  "5": 4,
+  "b3": 96
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "5": 4,
+  "3": 4
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 297,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.9474,
+    -1.1116,
+    0.4604
+   ]
+  },
+  {
+   "v": 303,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.9474,
+    -1.1116,
+    -0.4604
+   ]
+  },
+  {
+   "v": 646,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.2105,
+    -1.1116,
+    0.4604
+   ]
+  },
+  {
+   "v": 652,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.3,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.2105,
+    -1.1116,
+    -0.4604
+   ]
+  },
+  {
+   "v": 1149,
+   "valence": 3,
+   "boundary": false,
+   "bend": 1.9,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3124,
+    -1.1893,
+    0.1617
+   ]
+  },
+  {
+   "v": 1155,
+   "valence": 3,
+   "boundary": false,
+   "bend": 1.9,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3124,
+    -1.1893,
+    -0.1617
+   ]
+  },
+  {
+   "v": 1163,
+   "valence": 3,
+   "boundary": false,
+   "bend": 1.9,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.8455,
+    -1.1893,
+    -0.1617
+   ]
+  },
+  {
+   "v": 1169,
+   "valence": 3,
+   "boundary": false,
+   "bend": 1.9,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.8455,
+    -1.1893,
+    0.1617
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "door cut into a curved panel, groove held by support loops"
+}

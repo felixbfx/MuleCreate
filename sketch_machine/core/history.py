@@ -1,0 +1,141 @@
+"""Undo history of the scene: a step collects the old references of every object written since the last step;
+undo/redo swap them back. Mixed into model.Scene (HistoryMixin)."""
+import numpy as np
+
+from . import model
+
+
+class HistoryMixin:
+    def _remember(self, oid, parts):
+        if not self._open:
+            self._order = tuple(self.objects)  # order before the step: once per step (audit A7)
+        if oid not in self._open:
+            self._open[oid] = parts
+
+    def step(self):
+        """Close the running step (one action of the user). There are no empty steps: if every object of the step
+        stands exactly as before (a drag that ends at its starting point), nothing remains – redo stays as well. Only a
+        step that changed something discards what was undone (not already the first write: a gesture that is cancelled –
+        discard – leaves redo standing; audit G2, K1/K2)."""
+        if not self._open:
+            return
+        if tuple(self.objects) == self._order and all(
+                old is not None and oid in self.objects and _same_parts(old, self.objects[oid].parts())
+                for oid, old in self._open.items()):
+            self._open = {}
+            return self._free_become()
+        self._undo.append((self._open, self._order))
+        self._open = {}
+        self._redo.clear()
+        if model.CHECK:
+            self.check(strict=True)
+        self._free_become()
+
+    def discard(self):
+        """Take back the running step as if it had never happened: per object the references from before, without an
+        undo or redo entry (resetting references costs nothing). Two callers:
+          - a cancelled action;
+          - EVERY mouse move of a drag: a drag writes from its beginning – first discard (the scene stands again as before
+            the drag), then write with the whole motion since the beginning. For following the surfaces, "before" is
+            therefore always the beginning of the drag, never the previous frame: the result does not depend on how many
+            mouse moves the hand needed to get there. Only step() (release) turns it into an undo step."""
+        if self._open:
+            self._swap((self._open, self._order))
+            self._open = {}
+            self._free_become()
+
+    @property
+    def open(self):
+        """Is a step open? Then it belongs to the gesture that opened it (a drag of the gizmo, a tool that writes from
+        the beginning, a stroke) – until that gesture closes it (step) or takes it back (discard)."""
+        return bool(self._open)
+
+    def when_idle(self, writer):
+        """A writer that is not the hand (an MCP tool, the timer of the note board) only writes when no step is open:
+        otherwise it waits until the gesture has ended (free). It then writes in its own undo step (writer() writes, then
+        step()). So nobody closes the open step of someone else – a drag that writes from its beginning would otherwise
+        stay half in a foreign step and move twice (audit G3, K1)."""
+        self._waiting.append(writer)
+        self.free()
+
+    def _free_become(self):
+        """The open step is closed (step, discard) – no matter who closed it (the viewport, a panel, a menu command):
+        if someone is waiting, the event handling runs free() after the current input (TRIGGER), never in the middle of
+        it – a handler that closes the step is not done yet. Without event handling (tests without a window) the waiting
+        caller runs free() itself."""
+        if self._waiting and model.TRIGGER is not None:
+            model.TRIGGER(self.free)
+
+    def free(self):
+        """Run waiting writers if no step is open – one after the other, each in its own step. Triggered when a step
+        closes (_free_become); when_idle calls it itself. If a writer fails, what it started is taken back and the error
+        propagates."""
+        while self._waiting and not self._open:
+            writer = self._waiting.pop(0)
+            try:
+                writer()
+            except BaseException:
+                self.discard()
+                raise
+            self.step()
+
+    def _swap(self, step):
+        """Play a step back -> counter step. Per object only references are reset."""
+        parts, order = step
+        against = ({}, tuple(self.objects))
+        for oid, old in parts.items():
+            o = self.objects.get(oid)
+            against[0][oid] = o.parts() if o is not None else None
+            if old is None:
+                if o is not None:
+                    del self.objects[oid]
+                    self._after_rev.pop(oid, None)
+                    self.rev += 1
+                    self._gone[oid] = self.rev
+                    self._gone.move_to_end(oid)
+            else:
+                if o is None:
+                    o = self.objects[oid] = model.Object(oid)
+                self._set(o, dict(zip(model.PARTS, old)))
+        if tuple(self.objects) != order and set(order) == set(self.objects):
+            self.objects = {oid: self.objects[oid] for oid in order}
+        return against
+
+    def undo(self):
+        self.step()
+        if self._undo:
+            self._redo.append(self._swap(self._undo.pop()))
+            if model.CHECK:
+                self.check(strict=True)
+            return True
+        return False
+
+    def redo(self):
+        self.step()  # (an open step that changed something discards redo)
+        if self._redo:
+            self._undo.append(self._swap(self._redo.pop()))
+            if model.CHECK:
+                self.check(strict=True)
+            return True
+        return False
+
+
+def _same_parts(old, new):
+    """Does an object (parts in the order PARTS) stand as before? The same records – or a transform or a geometry
+    with the same values (a drag back to the starting point rebuilds them, but equal)."""
+    for k, a, b in zip(model.PARTS, old, new):
+        if a is b:
+            continue
+        if k == "transform":
+            if not (np.array_equal(a.a, b.a) and np.array_equal(a.t, b.t)):
+                return False
+        elif k == "geo":
+            if a.lines is not b.lines or not np.array_equal(a.P, b.P) or \
+                    not ((a.A is None and b.A is None) or (a.A is not None and b.A is not None and np.array_equal(a.A, b.A))):
+                return False
+        elif k in ("kind", "name", "parent", "visible"):
+            if a != b:
+                return False
+        else:
+            return False
+    return True

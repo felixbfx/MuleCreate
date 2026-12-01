@@ -5,10 +5,11 @@ import tempfile
 
 import numpy as np
 
+from tests import core_build as ka
 from tests.harness import H, line
 from sketch_machine import brief
 from sketch_machine.geometry import Geometry
-from sketch_machine.scene import MeshObject, Note, NoteAnchor
+from sketch_machine.core import read, notes
 
 
 def _box(lo, hi):
@@ -20,23 +21,35 @@ def _box(lo, hi):
     return Geometry(v, f)
 
 
+def _obj_file(geo, name):
+    """A net as an OBJ file (a mesh in the core refers to its file, core/nets.py) -> path."""
+    folder = tempfile.mkdtemp(prefix="mule_brief_")
+    path = os.path.join(folder, name + ".obj")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(f"v {x} {y} {z}\n" for x, y, z in geo.vertices)
+        f.writelines(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in geo.faces)
+    return path
+
+
 def _scene(h: H):
-    sc = h.new_scene()
-    sc.new_stroke(parent=None)
-    sc.add_curve(line([0, 0, 0], [1, 0, 0], 5), None)
-    hidden = sc.new_stroke(parent=None)
-    sc.add_curve(line([0, 0, 50], [1, 0, 50], 5), None)
-    hidden.hidden = True
-    group = sc.new_null()
-    group.name = "Wing"
-    wing = MeshObject("Wing_L", "wing.usd", _box([2, 0, 0], [20, 0.5, 2]), parent=group.id)
-    gone = MeshObject("Old", "alt.usd", _box([0, 0, -80], [1, 1, -79]))
-    gone.hidden = True
-    sc.meshes += [wing, gone]
-    note = Note("Wing", np.array([10.0, 5.0, 1.0]), anchors=[NoteAnchor(np.array([11.0, 0.5, 1.0]))])
-    sc.notes.append(note)
-    h.v._changed()
-    return sc
+    """A line, a hidden line object, a mesh in a null, a hidden mesh, a note pointing at the mesh -> session."""
+    h.new_scene()
+    a = ka.object(h, parent=None)
+    ka.line(h, a, line([0, 0, 0], [1, 0, 0], 5))
+    hidden = ka.object(h, parent=None)
+    ka.line(h, hidden, line([0, 0, 50], [1, 0, 50], 5))
+    ka.done(h)
+    core = h.sc.core
+    core.write(hidden, visible=False)
+    group = ka.null(h, "Wing")
+    ka.done(h)
+    wing = h.v.import_mesh(_obj_file(_box([2, 0, 0], [20, 0.5, 2]), "Wing_L"))
+    gone = h.v.import_mesh(_obj_file(_box([0, 0, -80], [1, 1, -79]), "Old"))
+    core.write(wing, parent=group)
+    core.write(gone, visible=False)
+    notes.created(core, "Wing", np.array([10.0, 5.0, 1.0]), anchors=[notes.anchor([11.0, 0.5, 1.0])])
+    ka.done(h)
+    return h.sc
 
 
 def test_brief_only_visible_and_dimensions_with_meshes(h: H):
@@ -64,16 +77,18 @@ def test_brief_only_visible_and_dimensions_with_meshes(h: H):
 
 def test_brief_anchor_without_object_and_paint_on_surface(h: H):
     sc = _scene(h)
-    sc.notes[0].anchors.append(NoteAnchor(np.array([0.0, 30.0, 0.0])))
+    core = sc.core
+    ka.anchor_added(sc, read.notes(sc)[0].id, [0.0, 30.0, 0.0])
     data = brief.analyse(sc)
     assert "target" not in data["notes"][0]["anchors"][1], "point in empty space hits nothing"
-    st = sc.new_stroke(parent=None)
-    sc.add_curve(line([3, 0.6, 0.5], [5, 0.6, 0.5], 5), sc.meshes[0].id)
-    st.curves[-1].paint = True
+    mesh = ka.kinds(h, "mesh")[0]
+    ka.paint_stroke(h, ka.object(h), line([3, 0.6, 0.5], [5, 0.6, 0.5], 5), plane=mesh)
+    ka.done(h)
     data = brief.analyse(sc)
     painted = [l for l in data["lines"] if l.get("paint")]
     assert painted and painted[0]["on"] == "M1", "paint names the mesh it lies on"
-    sc.meshes[0].hidden = True
+    core.write(mesh, visible=False)
+    ka.done(h)
     assert not any(l.get("paint") for l in brief.analyse(sc)["lines"]), "paint on a hidden mesh is missing"
 
 
@@ -81,9 +96,11 @@ def test_brief_names_open_points(h: H):
     """What the tool itself recognizes as open is at the top of the brief: missing picture, section without text, note without
     leader line, leader line into empty space – instead of silently leaving it out."""
     sc = _scene(h)
-    sc.notes[0].anchors.append(NoteAnchor(np.array([0.0, 30.0, 0.0])))
-    sc.notes[0].board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "lost.jpg"}]}
-    sc.notes.append(Note("General", np.array([0.0, 5.0, 0.0])))
+    nid = read.notes(sc)[0].id
+    ka.anchor_added(sc, nid, [0.0, 30.0, 0.0])
+    notes.set_values(sc.core, nid, board={"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "lost.jpg"}]})
+    notes.created(sc.core, "General", np.array([0.0, 5.0, 0.0]))
+    ka.done(h)
     folder = tempfile.mkdtemp()
     brief.export(sc, h.v, folder, "open")
     md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
@@ -96,18 +113,20 @@ def test_brief_names_open_points(h: H):
     # reading aid and workflow (findings from the glider project) are in every brief
     assert "**How to read the sketch:**" in md and "is the starting point" in md
     # build brief: the way of working (checker, report) is in the package, no longer in the brief
-    assert "## How to work with the artist" not in md and "`conductor.md`" in md
-    assert "fresh agent" in open(os.path.join(folder, "conductor.md"), encoding="utf-8").read().lower() or         "Every agent is fresh" in open(os.path.join(folder, "conductor.md"), encoding="utf-8").read()
+    # build brief: what binds is in the recipe's files (Mule Default: CONTRACT.md), no longer in the brief
+    assert "## How to work with the artist" not in md and "`CONTRACT.md`" in md
+    assert "The seven commitments" in open(os.path.join(folder, "CONTRACT.md"), encoding="utf-8").read()
 
 
 def test_line_connections_tiny_and_axes(h: H):
     """Line table: connections via shared points ("joins"), tiny lines only counted, ∥ only up to a good 1°."""
-    h.load("tests/scenes/topology.sketch.json")
+    h.load("tests/scenes/topology.mule")
     sc = h.sc
-    sc.new_stroke(parent=None)
-    sc.add_curve(line([50, 0, 0], [50.0004, 0, 0], 3), None)  # tiny
-    sc.add_curve(line([60, 0, 0], [61, np.tan(np.radians(3)), 0], 5), None)  # 3° slanted: not ∥X
-    sc.add_curve(line([70, 0, 0], [71, np.tan(np.radians(0.5)), 0], 5), None)  # 0.5°: ∥X
+    oid = ka.object(h)
+    ka.line(h, oid, line([50, 0, 0], [50.0004, 0, 0], 3), connect=False)  # tiny
+    ka.line(h, oid, line([60, 0, 0], [61, np.tan(np.radians(3)), 0], 5), connect=False)  # 3° slanted: not ∥X
+    ka.line(h, oid, line([70, 0, 0], [71, np.tan(np.radians(0.5)), 0], 5), connect=False)  # 0.5°: ∥X
+    ka.done(h)
     data = brief.analyse(sc)
     joined = [l for l in data["lines"] if l.get("joins")]
     assert joined, "topology scene: lines share points"
@@ -123,3 +142,31 @@ def test_line_connections_tiny_and_axes(h: H):
     assert f"joins {', '.join(a['joins'])}" in md, "connections in the table"
     assert tail[0]["id"] not in rows and tail[1]["id"] in rows, "tiny line not in the table"
     assert "tiny lines left out" in md and tail[0]["id"] in md.split("tiny lines left out")[1]
+
+
+def test_frame_includes_the_copies_of_generators(h: H):
+    """Felix 30.11.: the frame of an object includes its generator copies (read.with_copies) – ONE rule for
+    brief (dimensions, views, focus) and aim camera. One half under a symmetry: the brief's front view
+    covers both halves, not only the built one."""
+    from tests import core_build as ka
+    from tests.harness import line
+    from sketch_machine import brief
+    from sketch_machine.core import hierarchy
+    h.new_scene()
+    oid = ka.object(h, "Half")
+    ka.line(h, oid, line([0.5, 0, 0], [2.0, 1.0, 0], 6))
+    ka.line(h, oid, line([2.0, 1.0, 0], [1.0, 2.0, 0.5], 6))
+    sym = ka.null(h, "Symmetry", kind="symmetry")
+    hierarchy.reparented(h.sc.core, [oid], sym)
+    ka.done(h)
+    data = brief.analyse(h.sc)
+    lo, hi = np.array(data["bounds"]["min"]), np.array(data["bounds"]["max"])
+    copies = [ops for _k, ops in read.copies(h.sc.core)[oid]]
+    assert len(copies) == 2, "original and mirror image"
+    assert lo[0] < -1.9 and hi[0] > 1.9, f"both halves in the frame: {lo} {hi}"
+    obj = next(o for o in data["objects"] if o["name"] == "Half")
+    assert obj["bounds"]["min"][0] < -1.9, "also the object's frame"
+    data = brief.analyse(h.sc, focus=[oid])
+    assert data["focus"]["bounds"]["min"][0] < -1.9, "also the focus"
+    lo, hi = h.v._extent(h.sc.core.objects[oid])
+    assert lo[0] < -1.9 and hi[0] > 1.9, "aim camera takes the copy along"

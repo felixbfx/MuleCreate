@@ -231,7 +231,7 @@ INFINITE_REACH = 25.0  # fade out up to this many plane spacings or core sizes
 
 # --- Surface display (materials are only forms of display) ---
 # (key, name in the menu) - the order is the index in the shader (renderer.MATERIAL_FS)
-MATERIALS = [("papier", "Papier"), ("stoff", "Stoff"), ("pappe", "Finnpappe"), ("holz", "Holz"), ("spruehfarbe", "Sprühfarbe")]
+MATERIALS = [("paper", "Paper"), ("fabric", "Fabric"), ("cardboard", "Cardboard"), ("wood", "Wood"), ("spray_paint", "Spray paint")]
 MATERIAL_INDEX = {key: i for i, (key, _) in enumerate(MATERIALS)}
 MATERIAL_SCALE = 1.0  # global material scale (world units per texture unit), right-click menu
 MATERIAL_SIZE_WEIGHT = 0.1  # fraction of the surface size in the grain (9 : 1): large surfaces somewhat coarser

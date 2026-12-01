@@ -1,4 +1,5 @@
-"""Timing mode in the viewport (prototype, data in timing.py, control panels in timing_ui.py).
+"""Timing mode in the viewport (prototype; records in timing.py, read at the core with core/read.py, written with
+core/shots.py; control panels in timing_ui.py). The current frame is handling of the session (Session.image).
 
 - Flipbook drawings of all frames live in their own renderer buffer (_flip_draw_data, rebuilt only after update());
   a frame change only selects which ranges are drawn (_flip_frame) – nothing is re-uploaded.
@@ -6,27 +7,22 @@
   Orbit/pan/zoom only move the view; only ⟲ (change pose) or ➜ (new pose from here) adopt it.
 - Camera symbols (pyramids) and viewfinder as QPainter overlay – never in clean images (clean_image).
 """
-import hashlib
-
 from .common import *  # noqa: F401,F403
+from .. import keymap
 from ..i18n import tr
+from ..core import model, painting, read, shots
+from ..core import notes as core_notes
+from ..core.gizmo_target import CoreTarget
 
 timing = timing_mod
 
 
-class FlipbookSet(TransformSet):
-    """Gizmo in timing: the flipbook plane with the drawings of all frames – one fixed object. Pivot and axes are
-    those of the plane; scaling acts in its axes on size and drawings alike."""
+class FlipbookTarget(CoreTarget):
+    """Gizmo in timing: the flipbook plane together with the line object of its drawings (all frames) - one fixed
+    object. Pivot and axes are those of the plane; it is scaled in its own two axes. The drawings are shown in world
+    points (their own buffer), so every move of the drag rebuilds the draw lists (only_transform is False)."""
     scale_axes = (0, 1)
-
-    def __init__(self, plane, curves):
-        super().__init__([plane] + list(curves), override=lambda: (plane.origin.copy(), plane.local_axes(), True))
-        self.plane, self.curves = plane, list(curves)
-
-    def scale(self, factors, axes, pivot):
-        self.plane.scale(factors, axes, pivot)
-        for c in self.curves:
-            c.scale(factors, axes, pivot)
+    only_transform = False
 
 
 def _seg_dist(p, a, b):
@@ -45,15 +41,15 @@ def _shot_scale(width_px):
     return round(min(1.0, SHOT_WIDTH / max(width_px, 1)), 4)
 
 
-def _shot_entry(cam, pose, file, x, y, scale):
+def _shot_entry(cam_id, pose, file, x, y, scale):
     return {"kind": "image", "x": round(x, 1), "y": round(y, 1), "scale": scale, "file": file,
-            "view": timing.pose_view(pose), "shot": {"cam": cam.id, "pose": pose.id}}
+            "view": timing.pose_view(pose), "shot": {"cam": cam_id, "pose": pose.id}}
 
 
 def _entry_size(scene, e):
     """(Width, height) of a board entry in board units (rough, for choosing placement)."""
     if e.get("kind") == "image":
-        data = scene.asset_bytes(e.get("file", ""))
+        data = read.board_image(scene, e.get("file", ""))
         img = QImage.fromData(data) if data else None
         w, h = (img.width(), img.height()) if img is not None and not img.isNull() else (160, 110)
         s = float(e.get("scale", 1.0))
@@ -94,8 +90,6 @@ class TimingViewMixin:
         on, ws = bool(on), self.ws
         if on == ws.timing_mode:
             return
-        if self._mode == "extrude":
-            self.cancel_extrude()
         if on:
             if self.notes_mode:
                 self._leave_notes()
@@ -103,15 +97,16 @@ class TimingViewMixin:
             ws.free_draw = False  # free mode draws real lines – in timing there is only painting
             ws.multi_mode = False
             sc = self.scene
-            ws.timing_saved = (sc.active_plane.id, sc.active_mesh.id if sc.active_mesh else None,
-                               sc.active_stroke.id if sc.active_stroke else None)
+            ws.timing_saved = (sc.active_plane, sc.active_surface, sc.active_object)
             ws.timing_mode = True
             for vp in ws.viewports:  # gizmo only with T/R/E (the tool from edit stays remembered there)
                 vp._edit_tool, vp.gizmo.tool = vp.gizmo.tool, None
             if ws.draw_tool not in ("pen", "brush", "eraser"):
                 ws.draw_tool = "brush"
             self._timing_pick_layer()
-            self.notify(tr("Shots: Space+N legt eine Flipbook-Ebene an · Doppelklick: Shot-Notiz · ←/→ Frame · ↑/↓ Zeichnung · Alt+A abspielen"))
+            self.notify(keymap.fmt(tr('Shots: {key:view.new_plane} creates a flipbook layer · double-click: shot '
+            'note · {key:shots.prev_frame}/{key:shots.next_frame} frame · '
+            '{key:shots.next_key}/{key:shots.prev_key} drawing · {key:shots.play} play')))
         else:
             self._leave_timing()
         self.toggles_changed.emit()
@@ -119,9 +114,13 @@ class TimingViewMixin:
         self._changed()
 
         # --- Shot notes (like in the Notes tab, own list) ----------------
+    def _shots(self):
+        """The shots of the scene (timing.Timing, derived at the core - read only)."""
+        return read.shots(self.scene)
+
     def note_list(self):
-        """Notes that the viewport shows and edits: in shots the shot notes, otherwise the normal ones."""
-        return self.scene.timing.notes if self.ws.timing_mode else self.scene.notes
+        """Notes that the viewport shows and edits [read.Note]: in shots the shot notes, otherwise the normal ones."""
+        return self._shots().notes if self.ws.timing_mode else read.notes(self.scene)
 
     @property
     def notes_active(self):
@@ -135,41 +134,32 @@ class TimingViewMixin:
                 or tool.hit(pos) is not None)
 
     def _shot_anchor_target(self, pos):
-        """Target of a hint line in shots: a stroke of the currently shown drawing of a flipbook plane (ends do not
-        snap – the drawing changes, after all), otherwise a point on a flipbook plane, otherwise None."""
+        """Target of a hint line in shots (notes.anchor): a stroke of the currently shown drawing of a flipbook plane
+        (ends do not snap – the drawing changes, after all), otherwise a point on a flipbook plane, otherwise None."""
         from .. import notes
-        from ..scene import NoteAnchor
-        sc = self.scene
-        planes = {p.id: p for p in timing.flipbook_planes(sc) if not p.hidden}
-        items = [(c, c.points) for s in sc.strokes if s.flipbook in planes for c in s.curves
-                 if c.frame is not None and len(c.points) >= 2 and self._flip_shown_curve(c)]
-        found = self._near_segments(pos, items, PICK_PX) if items else []
+        core = self.scene.core
+        planes = {e.id: e for e in read.flipbook_planes(core) if not e.hidden}
+        shown = self._flip_state()[3]
+        items = {s.id: read.points(o, s) for o in read.line_objects(core) if o.settings.get("flipbook") in planes
+                 for s in read.parts(o) if read.image(s) is not None and shown.get(read.plane(s)) == read.image(s)}
+        found = self._near_segments(pos, list(items.items()), PICK_PX) if items else []
         if found:
-            _d, curve, i, t = min(found, key=lambda f: f[0])
-            point = self._segment_point(pos, curve.points[i], curve.points[i + 1], t)
-            return NoteAnchor(np.asarray(point, float), curve.id, notes.curve_param(curve.points, point)[1])
+            _d, sid, i, t = min(found, key=lambda f: f[0])
+            pts = items[sid]
+            point = self._segment_point(pos, pts[i], pts[i + 1], t)
+            return core_notes.anchor(point, sid, notes.curve_param(pts, point)[1])
         origin, d = self.ray(pos)
         best = None
-        for p in planes.values():
-            denom = float(d @ p.normal)
+        for e in planes.values():
+            denom = float(d @ e.normal)
             if abs(denom) < 1e-9:
                 continue
-            s = float((p.origin - origin) @ p.normal) / denom
-            hit = origin + d * s
-            rel = hit - p.origin
-            if s > 0 and abs(rel @ p.axis_u) <= p.size_u / 2 and abs(rel @ p.axis_v) <= p.size_v / 2:
-                if best is None or s < best[0]:
-                    best = (s, hit)
-        return NoteAnchor(np.asarray(best[1], float)) if best is not None else None
+            dist = float((e.origin - origin) @ e.normal) / denom
+            hit = origin + d * dist
+            if dist > 0 and e.contains(hit) and (best is None or dist < best[0]):
+                best = (dist, hit)
+        return core_notes.anchor(best[1]) if best is not None else None
 
-    def _shot_note_key(self, e):
-        """Keys for shot notes: Del, F2, R (only over a note – otherwise R rotates the gizmo), running rotation."""
-        tool, k = self.notes_tool, e.key()
-        rotating = tool.drag is not None and tool.drag["kind"] == "rotate"
-        over = tool.hover is not None
-        if rotating or k in (Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_F2) or (k == Qt.Key_R and over):
-            return tool.key(e)
-        return False
 
     def _leave_timing(self):
         ws, sc = self.ws, self.scene
@@ -178,150 +168,147 @@ class TimingViewMixin:
             vp.gizmo.tool = getattr(vp, "_edit_tool", vp.gizmo.tool)
         ws.timing_mode = False
         ws.playing = False
-        saved = getattr(ws, "timing_saved", None) or (None, None, None)
-        if sc.active_plane.flipbook:  # the previous drawing surface again (never a flipbook plane)
-            plane = sc.plane_by_id(saved[0])
-            sc.activate(plane if plane is not None and not plane.flipbook else sc.presets[0])
-            mesh = next((m for m in sc.meshes + sc.surfaces if m.id == saved[1]), None)
-            if mesh is not None:
-                sc.activate_mesh(mesh)
-        if sc.active_stroke is not None and sc.active_stroke.flipbook is not None:
-            sc.active_stroke = next((s for s in sc.strokes if s.id == saved[2] and s.flipbook is None), None)
+        plane, surface, object = getattr(ws, "timing_saved", None) or (None, None, None)
+        if self._is_flip(sc.active_plane):  # the previous drawing surface again (never a flipbook plane)
+            sc.active_plane = None if self._is_flip(plane) else plane  # (None: the first fixed plane)
+            sc.active_surface = surface
+        if self._is_flip(sc.active_object):
+            sc.active_object = None if self._is_flip(object) else object
 
     def _timing_pick_layer(self):
         """On entering: if no flipbook plane is active, the first one."""
         sc = self.scene
-        if not sc.active_plane.flipbook or sc.active_mesh is not None:
-            planes = timing.flipbook_planes(sc)
+        if not self._is_flip(sc.active_plane) or sc.active_surface is not None:
+            planes = read.flipbook_planes(sc.core)
             if planes:
-                self.activate_flipbook(planes[0])
+                self.activate_flipbook(planes[0].id)
 
-    def activate_flipbook(self, plane):
+    def activate_flipbook(self, ident):
+        """Paint on this flipbook plane, into the line object of its drawings (the first stroke creates it)."""
         sc = self.scene
-        sc.activate(plane)
-        sc.active_stroke = sc.flip_stroke(plane)
+        sc.active_plane, sc.active_surface = ident, None
+        fb = painting.flipbook_object(sc.core, ident)
+        sc.active_object = fb.id if fb is not None else None
         self.ws.timing_changed.emit()
         self.update_view(all_views=True)
 
     def _timing_gizmo_target(self):
         """Gizmo target in timing: with T/R/E (tool on) the active flipbook plane together with all drawings – not when
-        looking through a camera. Cached until the scene changes (during a drag the target stays)."""
-        plane = self._timing_flip_target()
-        if self.gizmo.tool is None or self._look is not None or plane is None or plane.hidden:
+        looking through a camera. The same target as long as plane and line object are the same (a drag keeps it)."""
+        sc, ident = self.scene, self._timing_flip_target()
+        o = sc.core.objects.get(ident) if ident is not None else None
+        if self.gizmo.tool is None or self._look is not None or o is None or not o.visible:
             return None
-        sc = self.scene
-        stroke = sc.flip_stroke(plane)
-        key = (id(sc), sc.revision, plane.id, id(stroke), len(stroke.curves))
+        fb = painting.flipbook_object(sc.core, ident)
+        key = (id(sc), ident, fb.id if fb is not None else None)
         cached = getattr(self, "_flip_gizmo", None)
         if cached is None or cached[0] != key:
-            cached = self._flip_gizmo = (key, FlipbookSet(plane, [c for c in stroke.curves if c.plane_id == plane.id]))
+            def location():
+                e = read.drawing_plane(sc.core.objects.get(ident))
+                return (np.array(e.origin), np.column_stack([e.axis_u, e.axis_v, e.normal]), True) if e is not None else None
+            cached = self._flip_gizmo = (key, FlipbookTarget(sc, [i for i in key[1:] if i is not None], override=location))
         return cached[1]
 
     def set_timing_tool(self, tool):
         """T/R/E in timing: gizmo on the active flipbook plane (same key again: off)."""
         if self._timing_flip_target() is None:
-            return self.notify(tr("Erst eine Flipbook-Ebene wählen (Name in der Timeline) oder anlegen (Space+N)"))
+            return self.notify(keymap.fmt(tr('First pick a flipbook layer (name in the timeline) or create one '
+            '({key:view.new_plane})')))
         self.gizmo.tool = None if self.gizmo.tool == tool else tool
         self.toggles_changed.emit()
         self.update_view(all_views=True)
 
-    def _flip_locked(self, obj):
-        """Flipbook plane or its stroke object outside timing: locked (select, delete, rename, gizmo)."""
-        flip = (isinstance(obj, Plane) and obj.flipbook) or (isinstance(obj, StrokeObject) and obj.flipbook is not None)
-        return flip and not self.ws.timing_mode
+    def _is_flip(self, ident):
+        """A flipbook plane or the line object with its drawings?"""
+        o = self.scene.core.objects.get(ident)
+        return o is not None and (o.kind == "plane" and bool(o.settings.get("flipbook"))
+                                  or o.kind == "lines" and o.settings.get("flipbook") is not None)
 
-    def _timing_allows(self, obj):
+    def _flip_locked(self, ident):
+        """Flipbook plane or its stroke object outside timing: locked (select, delete, rename, gizmo)."""
+        return self._is_flip(ident) and not self.ws.timing_mode
+
+    def _timing_allows(self, ident):
         """Flipbook planes (and their stroke object) only in timing – in timing only they."""
-        if obj is None:
+        if ident is None:
             return True
-        flip = (isinstance(obj, Plane) and obj.flipbook) or (isinstance(obj, StrokeObject) and obj.flipbook is not None)
+        flip = self._is_flip(ident)
         return flip if self.ws.timing_mode else not flip
 
     def _timing_can_draw(self):
         """Left click in timing: drawing only on a flipbook plane (otherwise a hint)."""
         if self.ws.draw_tool == "eraser":
             return True
-        surf = self.scene.active_surface
-        if not (isinstance(surf, Plane) and surf.flipbook) or surf.hidden:
-            self.notify(tr("Shots: gemalt wird nur auf Flipbook-Ebenen – Space+N legt eine an, die Timeline wählt sie"))
+        sc = self.scene
+        ident = sc.canvas
+        if not self._is_flip(ident) or not sc.core.objects[ident].visible:
+            self.notify(keymap.fmt(tr('Shots: you only paint on flipbook layers – {key:view.new_plane} creates one, '
+            'the timeline picks it')))
             return False
-        self.scene.active_stroke = self.scene.flip_stroke(surf)
+        fb = painting.flipbook_object(sc.core, ident)  # (if it is missing, the first painting stroke creates it)
+        if fb is not None:
+            sc.active_object = fb.id
         return True
 
         # --- Continue painting -------------------------------------------------
     def _timing_flip_target(self):
-        surf = self.scene.active_surface
-        return surf if self.ws.timing_mode and isinstance(surf, Plane) and surf.flipbook else None
+        """id of the flipbook plane painted on in the shots - or None (not in timing, no flipbook plane active)."""
+        if not self.ws.timing_mode or self._draw_surface() is not None:
+            return None
+        plane = self._draw_plane()
+        return plane.id if plane.flipbook else None
 
-    def _timing_needs_copy(self, plane):
+    def _timing_needs_copy(self, ident):
         """Painting/erasing at a frame without its own drawing: first copy the applicable one here."""
-        return self.scene.timing.frame not in timing.flip_keys(self.scene).get(plane.id, [])
+        return self.scene.image not in read.drawing_images(self.scene.core).get(ident, [])
 
-    def _timing_copy_key(self, plane):
-        """New drawing at the current frame as a copy of the applicable one (before the first: empty) – the caller
-        sets the undo step. -> {id(old stroke): copy}"""
-        sc, t = self.scene, self.scene.timing.frame
-        held = timing.held_key(timing.flip_keys(sc).get(plane.id, []), t)
-        mapping = timing.copy_key(sc, plane, held, t) if held is not None else {}
-        self.ws.flip_cache = None
-        return mapping
+    def _timing_copy_key(self, ident):
+        """New drawing at the current frame as a copy of the applicable one (before the first: empty) – written into
+        the core (core/painting.drawing_copied), in the undo step of the caller.
+        -> {id of the old painting stroke: that of its copy}"""
+        sc, t = self.scene, self.scene.image
+        held = timing.held_key(read.drawing_images(sc.core).get(ident, []), t)
+        return painting.drawing_copied(sc.core, ident, held, t) if held is not None else {}
 
-    def _timing_erase_targets(self, changed):
-        """Eraser in timing: hit strokes of a held drawing belong to an earlier frame – first copy the
-        drawing here and erase in the copy (the earlier one stays as it was)."""
-        t, out, copies = self.scene.timing.frame, [], {}
-        for stroke, curve, runs in changed:
-            if curve.frame is not None and curve.frame != t:
-                plane = self.scene.plane_by_id(curve.plane_id)
-                if plane is None:
-                    continue
-                if plane.id not in copies:
-                    copies[plane.id] = self._timing_copy_key(plane)
-                curve = copies[plane.id].get(id(curve))
-                if curve is None:
-                    continue
-            out.append((stroke, curve, runs))
-        return out
-
-        # --- Frame filter -----------------------------------------------------
     def _flip_state(self):
-        """(Scene, frame, {plane: frames of the drawings}, {plane: applicable drawing}) – determined once per frame."""
+        """(Session, frame, {plane: frames of the drawings}, {plane: applicable drawing}) – determined once per frame
+        and state of the core."""
         ws, sc = self.ws, self.scene
-        t = sc.timing.frame
+        t, keys = sc.image, read.drawing_images(sc.core)
         c = ws.flip_cache
-        if c is None or c[0] is not sc or c[1] != t:
-            keys = c[2] if c is not None and c[0] is sc else timing.flip_keys(sc)
+        if c is None or c[0] is not sc or c[1] != t or c[2] is not keys:
             c = ws.flip_cache = (sc, t, keys, {pid: timing.held_key(fr, t) for pid, fr in keys.items()})
         return c
 
-    def _flip_shown_curve(self, curve):
-        return self._flip_state()[3].get(curve.plane_id) == curve.frame
-
     def _flip_draw_data(self):
         """(Entries, {(plane, frame): (first entry, count)}, fingerprint) of all flipbook drawings – sorted by
-        plane and frame, so that a frame only draws contiguous ranges of the buffer."""
-        sc = self.scene
-        planes = {p.id for p in timing.flipbook_planes(sc)}
+        plane and frame, so that a frame only draws contiguous ranges of the buffer. Points and widths in the world."""
+        core = self.scene.core
+        planes = {e.id for e in read.flipbook_planes(core)}
         if not planes or not self.ws.layers_visible["paint"]:
             return None
         hidden = self._hidden_ids()
-        items = [c for s in sc.strokes if not sc.is_hidden(s) for c in s.curves
-                 if c.frame is not None and c.plane_id in planes and c.plane_id not in hidden and not c.hidden
-                 and len(c.points) >= 2]
+        planes -= hidden
+        items = [(o, s) for o in read.line_objects(core) if o.paint and o.id not in hidden for s in read.parts(o)
+                 if read.image(s) is not None and read.plane(s) in planes and not read.part_hidden(s)]
         if not items:
             return None
         # depth of the painting by paint order over all flipbook strokes: per plane only one drawing applies
-        order = {id(c): (k + 1) / (len(items) + 1) for k, c in enumerate(sorted(items, key=lambda c: (c.seq, c.id)))}
-        items.sort(key=lambda c: (c.plane_id, c.frame, c.seq, c.id))
+        rank = lambda os: (read.order(os[1]), os[1].id)
+        order = {s.id: (k + 1) / (len(items) + 1) for k, (_o, s) in enumerate(sorted(items, key=rank))}
+        items.sort(key=lambda os: (read.plane(os[1]), int(read.image(os[1])), *rank(os)))
         entries, groups, key = [], {}, []
-        for c in items:
-            brush = c.style == "brush" and c.color is not None
-            color = (*theme.display_rgb(c.color), 1.0) if brush else tuple(QColor(STROKE_COLOR).getRgbF())
-            normals = self._paint_normals(c)
-            g = groups.setdefault((c.plane_id, int(c.frame)), [len(entries), 0])
+        for o, s in items:
+            plane, frame = read.plane(s), int(read.image(s))
+            brush = read.style(s) == "brush" and read.color(s) is not None
+            color = (*theme.display_rgb(read.color(s)), 1.0) if brush else tuple(QColor(STROKE_COLOR).getRgbF())
+            points = read.points(o, s)
+            widths = model.derived(s, "flip.breite", (s.width, o.transform), lambda: read.widths(o, s))
+            normals = self._paint_normals(o, s)
+            g = groups.setdefault((plane, frame), [len(entries), 0])
             g[1] += 1
-            entries.append((c.points, c.widths, color, 2.0 if brush else 1.0, [c.plane_id], (normals, order[id(c)])))
-            key.append((c.id, id(c.points), id(c.widths), id(normals), color, int(c.frame), order[id(c)]))
+            entries.append((points, widths, color, 2.0 if brush else 1.0, [plane], (normals, order[s.id])))
+            key.append((s.id, id(points), id(widths), id(normals), color, frame, order[s.id]))
         return entries, {g: tuple(v) for g, v in groups.items()}, tuple(key)
 
     def _flip_frame(self):
@@ -332,7 +319,7 @@ class TimingViewMixin:
             return None
         entries, groups, key = data
         _, t, keys, shown = self._flip_state()
-        onion = (self.ws.timing_mode and self.scene.timing.onion and not self.ws.playing
+        onion = (self.ws.timing_mode and self._shots().onion and not self.ws.playing
                  and not getattr(self, "_clean_frame", False))
         jobs = []
         for pid, frames in keys.items():
@@ -349,14 +336,14 @@ class TimingViewMixin:
     def set_frame(self, frame):
         """Current frame (all viewports). Only the selection in the flipbook buffer and the timing cameras change –
         no rebuild of the draw lists. False: aborted (keep unsaved camera view)."""
-        tm = self.scene.timing
-        frame = tm.clamp(frame)
-        if frame == tm.frame:
+        sc = self.scene
+        frame = self._shots().clamp(frame)
+        if frame == sc.image:
             return True
         for vp in self.ws.viewports:
             if vp._look is not None and vp.look_modified() and not vp._confirm_discard():
                 return False
-        tm.frame = frame
+        sc.image = frame
         for vp in self.ws.viewports:
             if vp._look is not None:
                 vp._apply_look()
@@ -366,14 +353,14 @@ class TimingViewMixin:
         return True
 
     def step_frame(self, delta):
-        return self.set_frame(self.scene.timing.frame + int(delta))
+        return self.set_frame(self.scene.image + int(delta))
 
     def jump_key(self, direction):
         """↑/↓: to the next/previous drawing of the active flipbook plane (without an active one: of all planes)."""
-        sc, t = self.scene, self.scene.timing.frame
+        sc, t = self.scene, self.scene.image
         keys = self._flip_state()[2]
-        plane = sc.active_plane if sc.active_plane.flipbook else None
-        frames = sorted(set(keys.get(plane.id, [])) if plane is not None else {f for fr in keys.values() for f in fr})
+        plane = sc.active_plane if self._is_flip(sc.active_plane) else None
+        frames = sorted(set(keys.get(plane, [])) if plane is not None else {f for fr in keys.values() for f in fr})
         target = (next((f for f in frames if f > t), None) if direction > 0
                   else next((f for f in reversed(frames) if f < t), None))
         if target is not None:
@@ -381,11 +368,11 @@ class TimingViewMixin:
 
         # --- Looking through a timing camera --------------------------------
     def _look_cam(self):
-        return self.scene.timing.camera_by_id(self._look) if getattr(self, "_look", None) is not None else None
+        return self._shots().camera_by_id(self._look) if getattr(self, "_look", None) is not None else None
 
     def look_through(self, cam_id):
         """Double click on a camera: the viewport takes on its pose at the current frame including focal length."""
-        cam = self.scene.timing.camera_by_id(cam_id)
+        cam = self._shots().camera_by_id(cam_id)
         if cam is None:
             return
         if self._look is not None and self._look != cam_id and self.look_modified() and not self._confirm_discard():
@@ -404,7 +391,7 @@ class TimingViewMixin:
         if cam is None:
             self._look, self._cam_tan = None, None
             return
-        pose = timing.pose_at(cam, self.scene.timing.frame)
+        pose = timing.pose_at(cam, self.scene.image)
         self.cam.ortho = False
         self._flight_ortho = None
         self.cam.set_state(*pose.state())
@@ -415,7 +402,7 @@ class TimingViewMixin:
         cam = self._look_cam()
         if cam is None:
             return False
-        return not timing.pose_at(cam, self.scene.timing.frame).matches(self.cam.state())
+        return not timing.pose_at(cam, self.scene.image).matches(self.cam.state())
 
     def _confirm_discard(self):
         """Discard unsaved camera view? (without asking when playing)"""
@@ -424,8 +411,8 @@ class TimingViewMixin:
         from PySide6.QtWidgets import QMessageBox
         cam = self._look_cam()
         answer = QMessageBox.question(
-            self, tr("Ansicht geändert"),
-            tr("Die Ansicht in {0} wurde bewegt, aber nicht übernommen. Verwerfen?").format(cam.name if cam else ""),
+            self, tr("View changed"),
+            tr("The view in {0} was moved but not taken over. Discard?").format(cam.name if cam else ""),
             QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
         return answer == QMessageBox.Discard
 
@@ -444,6 +431,22 @@ class TimingViewMixin:
             self._apply_look()
             self.update_view()
 
+    def _shot_boards(self, cam):
+        """The open boards of the note of this camera - they adopt their state before the cameras are written."""
+        from ..note_board import open_boards
+        note = self._shots().note_of(cam)
+        boards = open_boards(self, note.id) if note is not None else []
+        for b in boards:
+            b.commit()
+        return boards
+
+    def _shot_written(self):
+        """A camera action is written (cameras and the board with their images): one undo step."""
+        core = self.scene.core
+        shots.matched(core)
+        core.step()
+        self._timing_changed()
+
     def commit_pose(self, new, cam=None, pose=None):
         """⟲ (new=False): the pose (at a camera image; otherwise the applicable one) gets the view through which you
         look – no animation. ➜ (new=True): new pose from the current frame (move), with its own image on the board.
@@ -452,16 +455,17 @@ class TimingViewMixin:
         cam = cam or self._look_cam()
         view = next((v for v in self.ws.viewports if cam is not None and v._look == cam.id), None)
         if view is None:
-            return self.notify(tr("Erst durch die Kamera schauen (Doppelklick aufs Bild), dann die Stellung setzen"))
-        tm = self.scene.timing
-        frame, state = tm.frame, view.cam.state()
-        note = tm.note_of(cam)
+            return self.notify(tr("Look through the camera first (double-click its picture), then set the position"))
+        sc, core = self.scene, self.scene.core
+        frame, state = sc.image, view.cam.state()
+        note = self._shots().note_of(cam)
 
         def edit(items):
             if new:
-                p = timing.add_pose(cam, frame, state)
+                d = shots.pose_created(core, cam.id, frame, state)
             else:
-                p = timing.change_pose(cam, frame, state, pose)
+                d = shots.pose_set(core, cam.id, (pose or timing.pose_at(cam, frame)).id, state=state)
+            p = timing.pose_from(d)
             name, w, h = shot_image(self, cam, p)
             refs = [k for k, e in enumerate(items) if timing.shot_ref(e) == (cam.id, p.id)]
             if refs:  # image of this pose anew
@@ -471,67 +475,67 @@ class TimingViewMixin:
                 own = [e for e in items if (timing.shot_ref(e) or (None,))[0] == cam.id]
                 last = max(own, key=lambda e: float(e.get("x", 0))) if own else None
                 scale = _shot_scale(w)
-                x = float(last["x"]) + _entry_width(self.scene, last) + SHOT_GAP if last else 0.0
-                y = float(last["y"]) if last else _content_bottom(self.scene, items)
-                items.append(_shot_entry(cam, p, name, x, y, scale))
+                x = float(last["x"]) + _entry_width(sc, last) + SHOT_GAP if last else 0.0
+                y = float(last["y"]) if last else _content_bottom(sc, items)
+                items.append(_shot_entry(cam.id, p, name, x, y, scale))
             return p
 
-        p = shot_edit(self, note.id, edit)
+        p = shot_edit(self, note.id, edit, checkpoint=False)
         view._apply_look()
-        self.notify(tr("{0}: neue Stellung ab {1}").format(cam.name, timing.frame_label(p.frame)) if new
-                    else tr("{0}: Stellung ab {1} geändert").format(cam.name, timing.frame_label(p.frame)))
-        self._timing_changed()
+        self.notify(tr("{0}: new position from {1}").format(cam.name, timing.frame_label(p.frame)) if new
+                    else tr("{0}: position from {1} changed").format(cam.name, timing.frame_label(p.frame)))
+        self._shot_written()
 
     def begin_focal(self, cam):
-        """Focal length slider touched: one undo step (open boards adopt their state beforehand)."""
-        from ..note_board import open_boards
-        note = self.scene.timing.note_of(cam)
-        for b in open_boards(self, note.id) if note is not None else []:
-            b.commit()
-        self.scene.checkpoint()
+        """Focal length slider touched: open boards adopt their state; the drag then writes into one undo step, which
+        end_focal closes."""
+        self._shot_boards(cam)
 
     def set_cam_focal(self, cam, mm, keep_framing=True, pose=None):
-        """Focal length slider: changes the pose (otherwise the one applicable at this frame), live in the viewport when looking through
-        this camera at this pose. Undo step: begin_focal; the image on the board is renewed by end_focal."""
-        pose = pose or timing.pose_at(cam, self.scene.timing.frame)
-        old_tan = timing.mm_to_tan(pose.mm)
-        timing.set_focal(pose, mm, keep_framing)
+        """Focal length slider: changes the pose (otherwise the one applicable at this frame), live in the viewport when
+        looking through this camera at this pose. keep_framing: the target point stays, the distance is recalculated so
+        that the subject there stays the same size (only the perspective changes); otherwise a pure zoom. Written into
+        the open undo step; the image on the board is renewed by end_focal, which closes the step. -> focal length"""
+        t = self.scene.image
+        pose = pose or timing.pose_at(cam, t)
+        mm = timing.clamp_mm(mm)
+        dist = timing.focal_dist(pose.dist, pose.mm, mm) if keep_framing else pose.dist
+        shots.pose_set(self.scene.core, cam.id, pose.id, mm=mm, distance=dist)
         for vp in self.ws.viewports:
-            if vp._look == cam.id and timing.pose_at(cam, self.scene.timing.frame) is pose:
+            if vp._look == cam.id and timing.pose_at(cam, t).id == pose.id:
                 if keep_framing:
-                    vp.cam.dist = vp.cam.dist * old_tan / timing.mm_to_tan(pose.mm)
-                vp._cam_tan = timing.mm_to_tan(pose.mm)
+                    vp.cam.dist = timing.focal_dist(vp.cam.dist, pose.mm, mm)
+                vp._cam_tan = timing.mm_to_tan(mm)
                 vp.update_view()
         self._timing_changed(full=False)
+        return mm
 
     def end_focal(self, cam, pose):
         """Slider released: the image of this pose on the board shows the new focal length (belongs to the same step)."""
-        self._refresh_pose_image(cam, pose)
+        self._refresh_pose_image(cam.id, pose.id)
 
-    def _refresh_pose_image(self, cam, pose, checkpoint=False):
+    def _refresh_pose_image(self, cam_id, pose_id):
+        """A fresh image of this pose on the board of its camera's note - and the open undo step is closed."""
         from ..note_board import shot_edit, shot_image
-        note = self.scene.timing.note_of(cam)
-        if note is None or pose not in cam.poses:
-            return
-
-        def edit(items):
-            name, _w, _h = shot_image(self, cam, pose)
-            for k, e in enumerate(items):
-                if timing.shot_ref(e) == (cam.id, pose.id):
-                    items[k] = {**e, "file": name, "view": timing.pose_view(pose)}
-        shot_edit(self, note.id, edit, checkpoint=checkpoint)
-        self._timing_changed()
+        tm = self._shots()
+        cam = tm.camera_by_id(cam_id)
+        pose = timing.pose_by_id(cam, pose_id) if cam is not None else None
+        note = tm.note_of(cam)
+        if note is not None and pose is not None:
+            def edit(items):
+                name, _w, _h = shot_image(self, cam, pose)
+                for k, e in enumerate(items):
+                    if timing.shot_ref(e) == (cam.id, pose.id):
+                        items[k] = {**e, "file": name, "view": timing.pose_view(pose)}
+            shot_edit(self, note.id, edit, checkpoint=False)
+        self._shot_written()
 
     def set_cam_props(self, cam, **props):
         """Name, color or symbol size of a camera (one undo step)."""
-        from ..note_board import open_boards
-        note = self.scene.timing.note_of(cam)
-        boards = open_boards(self, note.id) if note is not None else []
-        for b in boards:
-            b.commit()
-        self.scene.checkpoint()
-        for key, value in props.items():
-            setattr(cam, key, value)
+        boards = self._shot_boards(cam)
+        core = self.scene.core
+        shots.camera_set(core, cam.id, **props)
+        core.step()
         for b in boards:
             b.refresh_shot_rows()
         self._timing_changed()
@@ -539,79 +543,71 @@ class TimingViewMixin:
     def move_pose(self, cam, pose, frame):
         """Change the frame of a pose (right click on "from F…" or drag in the timeline). If a
         pose of this camera already lies there: not moved. The image then shows the drawings of the new frame."""
-        frame = self.scene.timing.clamp(frame)
-        if any(p.frame == frame and p is not pose for p in cam.poses):
-            return self.notify(tr("{0} hat bei {1} schon eine Stellung – nicht verschoben").format(
+        frame = self._shots().clamp(frame)
+        if any(p.frame == frame and p.id != pose.id for p in cam.poses):
+            return self.notify(tr("{0} already has a position at {1} – not moved").format(
                 cam.name, timing.frame_label(frame)))
-        from ..note_board import open_boards
-        note = self.scene.timing.note_of(cam)
-        for b in open_boards(self, note.id) if note is not None else []:
-            b.commit()
-        self.scene.checkpoint()
-        pose.frame = int(frame)
-        cam.poses.sort(key=lambda q: q.frame)
+        self._shot_boards(cam)
+        shots.pose_set(self.scene.core, cam.id, pose.id, image=frame)
         for v in self.ws.viewports:
             if v._look == cam.id:
                 v._apply_look()
-        self._refresh_pose_image(cam, pose)
+        self._refresh_pose_image(cam.id, pose.id)
 
         # --- Create cameras, images -----------------------------------------
     def new_timing_camera(self, note):
         """Camera button on the board of a shot note (or on the note in the viewport): always a new camera in this
         note, from what you currently see (free: with the viewport focal length; in a camera: as a variant of it),
-        its first pose as an image on the board (below the previous content)."""
+        its first pose as an image on the board (below the previous content). -> the camera (timing.TimingCam)"""
         from ..note_board import shot_edit, shot_image
         if note is None:
             return None
-        tm = self.scene.timing
+        sc, core = self.scene, self.scene.core
+        tm, t = self._shots(), sc.image
         inside = self._look_cam()
-        mm = timing.pose_at(inside, tm.frame).mm if inside is not None else timing.tan_to_mm(math.tan(FOV / 2))
+        mm = timing.pose_at(inside, t).mm if inside is not None else timing.tan_to_mm(math.tan(self.fov / 2))
         if self.cam.ortho:
             self.cam.ortho = False
         state = self.cam.state()
 
         def edit(items):
-            cam = timing.new_camera(timing.unique_cam_name(tm), tm.frame, state, mm, note=note.id)
-            if inside is not None:
-                cam.color, cam.size = inside.color, inside.size
-            tm.cams.append(cam)
+            cam = timing.cam_from(shots.camera_created(
+                core, timing.unique_cam_name(tm), t, state, mm, note.id,
+                color=inside.color if inside is not None else None, size=inside.size if inside is not None else 1.0))
             name, w, _h = shot_image(self, cam, cam.poses[0])
             left = min((float(e.get("x", 0)) for e in items), default=0.0)
-            items.append(_shot_entry(cam, cam.poses[0], name, left, _content_bottom(self.scene, items), _shot_scale(w)))
+            items.append(_shot_entry(cam.id, cam.poses[0], name, left, _content_bottom(sc, items), _shot_scale(w)))
             return cam
 
-        cam = shot_edit(self, note.id, edit)
+        cam = shot_edit(self, note.id, edit, checkpoint=False)
         self.ws.timing_cam = cam.id
         self.ws.active_note = note.id
-        self.notify(tr("{0} angelegt in „{1}“ – Bild im Brett, darunter ihre Einstellungen").format(cam.name, note.title or "Global"))
-        self._timing_changed()
+        self.notify(tr("{0} created in “{1}” – picture on the board, its settings below it").format(cam.name, note.title or "Global"))
+        self._shot_written()
         return cam
 
     def camera_jpeg(self, cam, frame=None, pose=None):
         """JPEG bytes through the camera at frame (image format GATE, without controls); pose: this pose instead of the
         one applicable at frame."""
         from ..note_board import snapshot
-        tm = self.scene.timing
-        frame = tm.frame if frame is None else frame
+        sc = self.scene
+        frame = sc.image if frame is None else frame
         pose = pose or timing.pose_at(cam, frame)
-        saved = (self.cam.state(), self.cam.ortho, self._cam_tan, tm.frame)
+        saved = (self.cam.state(), self.cam.ortho, self._cam_tan, sc.image)
         try:
-            tm.frame = frame
-            self.ws.flip_cache = None
+            sc.image = frame
             self.cam.set_state(*pose.state())
             self.cam.ortho = False
             self._cam_tan, self._cam_exact = timing.mm_to_tan(pose.mm), True
             return snapshot(self, aspect=timing.GATE)[0]
         finally:
             self._cam_exact = False
-            state, self.cam.ortho, self._cam_tan, tm.frame = saved
+            state, self.cam.ortho, self._cam_tan, sc.image = saved
             self.cam.set_state(*state)
-            self.ws.flip_cache = None
             self.update_view()
 
     def _timing_changed(self, full=True):
         """Timing data changed: update panel/timeline, redraw viewports."""
-        self.scene.dirty = True
         self.ws.timing_changed.emit()
         if full:
             self._changed()
@@ -620,8 +616,12 @@ class TimingViewMixin:
 
         # --- Keys -----------------------------------------------------------
     def _timing_key(self, e):
-        """Keys in timing. True: handled."""
-        k, mods = e.key(), e.modifiers()
+        """Fixed keys in Shots (Esc; Enter/Esc while a shot note rotates). True: handled. The changeable keys
+        (tools, frames, play, onion) come from the keymap: vp/key_actions.py."""
+        k = e.key()
+        tool = self.notes_tool
+        if tool.drag is not None and tool.drag["kind"] == "rotate":
+            return tool.key(e)
         if k == Qt.Key_Escape:
             if self.gizmo.tool is not None:  # first remove the gizmo, then out of the camera, then deselect the note
                 self.gizmo.tool = None
@@ -632,41 +632,22 @@ class TimingViewMixin:
             else:
                 self.notes_tool.key(e)
             return True
-        if k in (Qt.Key_T, Qt.Key_R, Qt.Key_E) and not mods:
-            self.set_timing_tool({Qt.Key_T: "translate", Qt.Key_R: "rotate", Qt.Key_E: "scale"}[k])
-            return True
-        if k in (Qt.Key_Tab, Qt.Key_Backtab):  # as from the notes: back to drawing
-            self.set_select_mode(False)
-            return True
-        if k in (Qt.Key_Left, Qt.Key_Right):
-            step = -1 if k == Qt.Key_Left else 1
-            if mods & Qt.ShiftModifier:
-                tm = self.scene.timing
-                self.set_frame(tm.start if step < 0 else tm.end)
-            else:
-                self.step_frame(step)
-            return True
-        if k in (Qt.Key_Up, Qt.Key_Down):
-            self.jump_key(1 if k == Qt.Key_Up else -1)
-            return True
-        if k == Qt.Key_A and mods & Qt.AltModifier:
-            self.ws.play_requested = not self.ws.playing  # the timeline (timing_ui) plays
-            self.ws.timing_changed.emit()
-            return True
-        if k == Qt.Key_O and not mods:
-            tm = self.scene.timing
-            tm.onion = not tm.onion
-            self.notify(tr("Onion-Skin an") if tm.onion else tr("Onion-Skin aus"))
-            self.ws.timing_changed.emit()
-            self.update_view(all_views=True)
-            return True
         return False
+
+    def toggle_onion(self):
+        """Onion skin on/off (a step of its own)."""
+        on, core = not self._shots().onion, self.scene.core
+        shots.set_values(core, onion=on)
+        core.step()
+        self.notify(tr("Onion skin on") if on else tr("Onion skin off"))
+        self.ws.timing_changed.emit()
+        self.update_view(all_views=True)
 
         # --- Clicking cameras in the viewport -----------------------------------
     def _cam_under(self, pos, tol=7.0):
         """(Camera, pose) of the camera symbol under the cursor (edges of the pyramid, also pale poses) or
         None – the nearest wins."""
-        tm = self.scene.timing
+        tm = self._shots()
         p = np.array([pos.x(), pos.y()], float)
         best, best_d = None, tol
         view_eye = self.cam.eye
@@ -691,20 +672,18 @@ class TimingViewMixin:
 
     def _pick_cam(self, cam, pose):
         """Click on the camera symbol: select camera (and its note); a pale pose jumps to its frame."""
-        tm = self.scene.timing
         self.ws.timing_cam = cam.id
-        note = tm.note_of(cam)
+        note = self._shots().note_of(cam)
         if note is not None:
             self.ws.active_note = note.id  # the Shots panel shows its note
-        if pose is not timing.pose_at(cam, tm.frame):
+        if pose is not timing.pose_at(cam, self.scene.image):
             self.set_frame(pose.frame)
         self.ws.timing_changed.emit()
         self.update_view(all_views=True)
 
         # --- Overlay: camera symbols and viewfinder --------------------------------
     def _draw_timing(self, p):
-        tm = self.scene.timing
-        t = tm.frame
+        tm, t = self._shots(), self.scene.image
         for note, cam in tm.cameras():
             if cam.id == self._look:
                 continue  # the one you look through does not show itself
@@ -765,8 +744,8 @@ class TimingViewMixin:
         cam = self._look_cam()
         if cam is None:
             return
-        tm = self.scene.timing
-        pose = timing.pose_at(cam, tm.frame)
+        t = self.scene.image
+        pose = timing.pose_at(cam, t)
         _, (x, y, gw, gh) = timing.gate_fit(self._cam_tan, self.width(), self.height())
         w, h = self.width(), self.height()
         p.setPen(Qt.NoPen)
@@ -778,11 +757,11 @@ class TimingViewMixin:
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(col, 3))
         p.drawRect(QRectF(x + 1.5, y + 1.5, gw - 3, gh - 3))
-        text = f"{cam.name} · {pose.mm:.0f} mm · {timing.frame_label(tm.frame)}"
+        text = f"{cam.name} · {pose.mm:.0f} mm · {timing.frame_label(t)}"
         if timing.is_move(cam):
-            text += "  " + tr("(Stellung ab {0})").format(timing.frame_label(pose.frame))
+            text += "  " + tr("(position from {0})").format(timing.frame_label(pose.frame))
         modified = self.look_modified()
-        hint = tr("Ansicht geändert: ⟲ Stellung ändern · ➜ neue Stellung ab hier · Esc verlässt die Kamera") if modified else ""
+        hint = tr("View changed: ⟲ change position · ➜ new position from here · Esc leaves the camera") if modified else ""
         font = QFont(self.font())
         font.setPointSize(9)
         font.setBold(True)

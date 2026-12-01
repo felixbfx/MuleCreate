@@ -1,14 +1,18 @@
 """Brief recipes (2026-11-16): the whole working method of a build brief – rules, roles, hooks, agent types, tools, the
-process part of project.md and the sentence for the chat – is a recipe that can be swapped. Mule's own method is the
-built-in recipe "default" (sketch_machine/brief_package/); recipes of the user or the community live in the recipe
-folder (paths.user_dir()/recipes, or MULE_RECIPES) and are chosen per export in the brief dialog.
+process part of project.md and the sentence for the chat – is a recipe that can be swapped. Mule's standard since
+v0.99.305 is the light brief "Mule Default" (id DEFAULT_ID = "mule_light", sketch_machine/brief_recipes/mule_light/):
+what is built, not how – a contract, lessons, tools, no hooks. The earlier package with hooks, roles and levels stays
+choosable as "Mule Legacy" under its old id LEGACY_ID = "default" (sketch_machine/brief_package/), so that the lock
+files of older briefs still name exactly it and their review rounds go on with it. Recipes of the user or the
+community live in the recipe folder (paths.user_dir()/recipes, or MULE_RECIPES) and are chosen per export in the
+brief dialog.
 
 The seam: Mule writes the content (brief.md, brief.json, scene.usd, views/, notes/) and offers its facts to the
 recipe's templates; everything about how the AI works comes from the recipe. Format: docs/recipes.md.
 
 A recipe is a folder with recipe.toml:
 - [files]: recipe path → "brief/…" (brief folder) or "work/…" (work folder next to it); a trailing "/" copies a folder.
-  In copied text files the tokens {{project_name}}, {{brief_dir}}, {{work_dir}}, {{bash}}, {{powershell}},
+  "@<id>/<path>" borrows a file or folder of a recipe that comes with Mule (one copy of a shared kit). In copied text files the tokens {{project_name}}, {{brief_dir}}, {{work_dir}}, {{bash}}, {{powershell}},
   {{recipe_id}}, {{recipe_version}} are filled in; nothing else is touched.
 - [templates]: Mustache templates Mule fills with its facts (project, brief_head, start, review_start, review_intro,
   package_update); "start.md" may have language variants "start.de.md".
@@ -27,13 +31,19 @@ import zipfile
 from . import paths
 
 BRIEF_INTERFACE = 1  # version of what Mule offers recipes (facts, tokens, folders) – docs/recipes.md
-DEFAULT_ID = "default"
-BUILTIN_DIR = os.path.join(paths.ROOT, "sketch_machine", "brief_package")
+DEFAULT_ID = "mule_light"  # Mule Default: what a new build brief gets unless the artist chooses another recipe
+LEGACY_ID = "default"  # Mule Legacy (package v5.5): the id older lock files name – never give it to another recipe
+BUILTIN_DIR = os.path.join(paths.ROOT, "sketch_machine", "brief_package")  # Mule Legacy (builtin=True)
 SHIPPED_DIR = os.path.join(paths.ROOT, "sketch_machine", "brief_recipes")  # further recipes that come with Mule
+DEFAULT_DIR = os.path.join(SHIPPED_DIR, DEFAULT_ID)
+OWN_IDS = (DEFAULT_ID, LEGACY_ID)  # ids an imported or new recipe cannot take
 RECIPE_FILE = "recipe.toml"
 LOCK_FILE = ".mule_recipe.json"
-TEMPLATES = ("project", "brief_head", "start", "review_start", "review_intro", "package_update", "reading", "look",
+TEMPLATES = ("project", "brief_head", "start", "review_start", "review_intro", "package_update", "reading",
              "open_points", "context_head")
+# templates Mule no longer fills – a recipe that still names one stays usable, the entry is ignored ("look": the look
+# pre-stage switch of the brief dialog, removed 2026-11-30; look pictures first = the recipe Mule Image)
+RETIRED_TEMPLATES = ("look",)
 TOKENS = ("project_name", "brief_dir", "work_dir", "bash", "powershell", "recipe_id", "recipe_version")
 HARNESSES = ("claude-code", "any")
 # what Mule writes into the brief folder itself – a recipe may not put files there (compared without case: Windows)
@@ -51,6 +61,13 @@ class RecipeError(Exception):
     pass
 
 
+def first_sentence(text):
+    """The first sentence of a text, on one line (up to the first '.', '!' or '?' followed by a space or the end)."""
+    text = " ".join((text or "").split())
+    m = re.search(r"[.!?](\s|$)", text)
+    return text[:m.start() + 1] if m else text
+
+
 class Recipe:
     """A loaded recipe; problems lists what makes it unusable (then it is shown, but cannot be chosen). Loading never
     raises: a recipe being edited (by hand or by an AI) may be half done, and must not block the brief dialog."""
@@ -62,6 +79,7 @@ class Recipe:
         self.problems = []
         self.meta = {}
         self.files = {}
+        self.sources = {}  # [files] key -> absolute source path (borrowed "@id/…" sources lie in another own recipe)
         self.templates = {}
         self.config_file = None
         self.config_values = {}
@@ -80,6 +98,8 @@ class Recipe:
         self.version = text("version", "v0")
         self.author = text("author")
         self.description = text("description")
+        # one line in the brief dialog: what this brief is (without one, the description's first sentence)
+        self.summary = " ".join(text("summary").split()) or first_sentence(self.description)
         mf = m.get("made_for")
         self.made_for = [str(x) for x in mf] if isinstance(mf, list) else ([str(mf)] if mf else [])
         self.size = text("size")
@@ -112,18 +132,22 @@ class Recipe:
                 return
         for src, dst in m.get("files", {}).items():
             target = clean_target(dst)
-            if not (self._inside(src) and target):
+            full = self._source(src)
+            if not (full and target):
                 self.problems.append(f"files: „{src}“ → „{dst}“ leaves its folder (targets start with brief/ or work/, "
-                                     "forward slashes, no '.', '..', ':' or names ending in a dot or space)")
+                                     "forward slashes, no '.', '..', ':' or names ending in a dot or space; "
+                                     "„@<id>/…“ only from a recipe that comes with Mule)")
                 continue
-            full = os.path.join(self.path, src)
             if src.endswith("/") != target.endswith("/"):
                 self.problems.append(f"files: „{src}“ → „{dst}“: folder to folder, file to file")
             elif not (os.path.isdir(full) if src.endswith("/") else os.path.isfile(full)):
                 self.problems.append(f"files: „{src}“ is missing")
             else:
                 self.files[src] = target
+                self.sources[src] = full
         for key, rel in m.get("templates", {}).items():
+            if key in RETIRED_TEMPLATES:
+                continue
             if key not in TEMPLATES:
                 self.problems.append(f"templates: „{key}“ unknown (known: {', '.join(TEMPLATES)})")
             elif not (self._inside(rel) and os.path.isfile(os.path.join(self.path, rel))):
@@ -165,14 +189,27 @@ class Recipe:
         check_templates(self)
 
     def _inside(self, rel):
-        if not isinstance(rel, str) or not rel or "\\" in rel or ":" in rel or rel.startswith("/"):
-            return False
-        full = os.path.normpath(os.path.join(self.path, rel))
-        return full == self.path or full.startswith(self.path + os.sep)
+        return _inside_of(self.path, rel)
+
+    def _source(self, src):
+        """Absolute source of a [files] key, or None when it leaves its folder. "@<id>/<path>" borrows from a recipe
+        that comes with Mule (Mule Default takes the measuring tools of Mule Legacy – one copy of each kit)."""
+        if isinstance(src, str) and src.startswith("@"):
+            rid, _sep, rest = src[1:].partition("/")
+            base = own_dir(rid)
+            if not base or not rest or os.path.normcase(base) == os.path.normcase(self.path):
+                return None
+            return os.path.join(base, rest) if _inside_of(base, rest) else None
+        return os.path.join(self.path, src) if self._inside(src) else None
 
     @property
     def ok(self):
         return not self.problems
+
+    @property
+    def own(self):
+        """Comes with Mule (Mule Default, Mule Legacy, brief_recipes/) – checked by Mule, not by the user."""
+        return self.builtin or self.shipped
 
     def label(self):
         return f"{self.name} ({self.version})"
@@ -235,6 +272,23 @@ _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f
 _PART = re.compile(r"^[^<>:\"|?*\\/\x00-\x1f]+$")
 
 
+def _inside_of(base, rel):
+    if not isinstance(rel, str) or not rel or "\\" in rel or ":" in rel or rel.startswith("/"):
+        return False
+    full = os.path.normpath(os.path.join(base, rel))
+    return full == base or full.startswith(base + os.sep)
+
+
+def own_dir(rid):
+    """Folder of a recipe that comes with Mule, by id (Mule Legacy, or brief_recipes/<id>), or None."""
+    if rid == LEGACY_ID:
+        return os.path.abspath(BUILTIN_DIR)
+    if not (isinstance(rid, str) and valid_id(rid)):
+        return None
+    p = os.path.abspath(os.path.join(SHIPPED_DIR, rid))
+    return p if os.path.isfile(os.path.join(p, RECIPE_FILE)) else None
+
+
 def _part_ok(part):
     """One path component that means the same on every system: no '.', '..', no trailing dot or space (Windows drops
     them), no device names, no characters Windows forbids."""
@@ -282,18 +336,29 @@ def user_dir(create=True):
 
 
 def default():
+    """Mule Default – the light brief every new build brief gets unless another recipe is chosen."""
+    r = Recipe(DEFAULT_DIR)
+    r.shipped = True
+    return r
+
+
+def legacy():
+    """Mule Legacy – the earlier package (hooks, roles, levels) under the id older lock files name."""
     return Recipe(BUILTIN_DIR, builtin=True)
 
 
 def available():
-    """Built-in recipe first, then the user's (by name); recipes whose id is taken by an earlier one are marked."""
-    out = [default()]
+    """Mule Default first, Mule Legacy second, then the other recipes that come with Mule and the user's (by name);
+    recipes whose id is taken by an earlier one are marked."""
+    out = [default(), legacy()]
     try:  # recipes that come with Mule (not the default): chosen like the user's, an own recipe cannot take their id
         shipped = sorted(os.listdir(SHIPPED_DIR))
     except OSError:
         shipped = []
     for n in shipped:
         p = os.path.join(SHIPPED_DIR, n)
+        if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(DEFAULT_DIR)):
+            continue
         if os.path.isfile(os.path.join(p, RECIPE_FILE)):
             r = Recipe(p)
             r.shipped = True
@@ -310,20 +375,32 @@ def available():
             if any(o.id == r.id for o in out):
                 r.problems.append(f"id „{r.id}“ is already taken by another recipe")
             out.append(r)
-    return [out[0]] + sorted(out[1:], key=lambda r: r.name.lower())
+    return out[:2] + sorted(out[2:], key=lambda r: r.name.lower())
 
 
 def find(rid):
-    """Usable recipe with this id or None."""
+    """Usable recipe with this id or None (no id: Mule Default)."""
     rid = rid or DEFAULT_ID
+    if rid == LEGACY_ID:
+        return legacy()
     if rid == DEFAULT_ID:
-        return default()
+        r = default()
+        return r if r.ok else None
     return next((r for r in available() if r.id == rid and r.ok), None)
 
 
 def get(rid):
-    """Recipe with this id, the default if it is missing or broken."""
-    return find(rid) or default()
+    """Recipe with this id, Mule Default if it is missing or broken (Mule Legacy if even that cannot be read)."""
+    return find(rid) or find(DEFAULT_ID) or legacy()
+
+
+def kits_root(recipe):
+    """Folder whose sub-folders the recipe installs as work/tools/<kit> – where what runs teach a kit goes back
+    (kit_harvest). Mule Default borrows Mule Legacy's tools, so both share one copy of every kit."""
+    for src, target in recipe.files.items():
+        if target == "work/tools/":
+            return recipe.sources.get(src) or os.path.join(recipe.path, src)
+    return os.path.join(recipe.path, "tools")
 
 
 # ---- templates (Mustache subset)
@@ -463,11 +540,12 @@ def plan(recipe):
     """[(source file, target)] the recipe installs – folders expanded."""
     out = []
     for src, dst in recipe.files.items():
+        full = recipe.sources.get(src) or os.path.join(recipe.path, src)
         if src.endswith("/"):
-            for rel in _walk(os.path.join(recipe.path, src)):
-                out.append((os.path.join(recipe.path, src, rel), dst + rel.replace(os.sep, "/")))
+            for rel in _walk(full):
+                out.append((os.path.join(full, rel), dst + rel.replace(os.sep, "/")))
         else:
-            out.append((os.path.join(recipe.path, src), dst))
+            out.append((full, dst))
     return out
 
 
@@ -534,13 +612,34 @@ def _remove_previous(brief, work, recipe, keep_targets):
     return removed
 
 
-def install(recipe, brief, work, tokens, fresh_conf=True):
+def file_hash(path):
+    """sha256 of a file's bytes, None if it is missing."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+KEPT_DIR = "_kept"  # work/_kept/<date>/<target>: a run's own version of a file a newer package replaced
+
+
+def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
     """Copy the recipe into brief folder and work folder, write the config file and the lock file. In a running run
     (fresh_conf False) the config keeps its values and only gets new keys; files under keep are never overwritten.
     What an earlier recipe of this brief installed and this one does not is removed first. Every target is checked
     against the real path before it is written. Returns the written files relative to the brief folder (work-folder
-    files are not listed)."""
+    files are not listed).
+    Three-way update in a running run (2026-11-26): the lock keeps the hash of every file as installed. A work-folder
+    file the run changed itself (a tool it fixed) stays as it is when the package did not change it either; when both
+    changed, the package wins and the run's version is kept in work/_kept/<date>/. Brief files (rules, roles, hooks)
+    are the law: the package's always go in, a version the run changed is kept aside first. Locks from before hashes:
+    every file that differs is kept aside before it is replaced. merge (a list) gets one dict per such file:
+    {"target", "action": "kept_run" | "replaced", "backup"}."""
     targets = _targets(recipe)
+    old_lock = read_lock(brief) if not fresh_conf else None
+    base = (old_lock or {}).get("hashes") if (old_lock or {}).get("id") == recipe.id else None
+    hashes, stamp = {}, None
     resolved = {t: _resolve(t, brief, work) for t in targets}  # every target checked before anything is removed or written
     _remove_previous(brief, work, recipe, set(targets) | set(recipe.keep))
     written = []
@@ -556,6 +655,26 @@ def install(recipe, brief, work, tokens, fresh_conf=True):
             raw = fh.read()
         if os.path.splitext(src)[1].lower() in _TEXT:
             raw = _fill_bytes(raw, tokens)
+        new = hashlib.sha256(raw).hexdigest()
+        have = file_hash(dst) if old_lock else None
+        if have and have != new:
+            what = base.get(target) if base is not None else None
+            if what == have:  # the run did not touch it: the package's newer version goes in
+                pass
+            elif what == new and target.startswith("work/"):  # a tool the run fixed, the package did not: it stays
+                hashes[target] = new
+                if merge is not None:
+                    merge.append({"target": target, "action": "kept_run", "backup": ""})
+                continue
+            else:  # both changed (or no hash to tell): keep the run's version aside, then the package's
+                import datetime
+                stamp = stamp or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup = os.path.join(work, KEPT_DIR, stamp, *target.split("/"))
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(dst, backup)
+                if merge is not None:
+                    merge.append({"target": target, "action": "replaced", "backup": backup})
+        hashes[target] = new
         with open(dst, "wb") as fh:
             fh.write(raw)
         if target.startswith("brief/"):
@@ -581,7 +700,7 @@ def install(recipe, brief, work, tokens, fresh_conf=True):
                              + "".join(f"{k}={values[k]}\n" for k in missing))
                 if recipe.config_file.startswith("brief/"):
                     written.append(recipe.config_file[6:])
-    write_lock(brief, recipe, targets)
+    write_lock(brief, recipe, targets, hashes)
     written.append(LOCK_FILE)
     return written
 
@@ -617,19 +736,21 @@ def digest(recipe):
     return h.hexdigest()
 
 
-def write_lock(brief, recipe, targets=None):
+def write_lock(brief, recipe, targets=None, hashes=None):
     """Lock of a brief: which recipe, which version, its digest – and the files it installed, so that another recipe
-    or a newer version can take exactly these away again."""
+    or a newer version can take exactly these away again; hashes: each file as installed (three-way update)."""
+    data = {"id": recipe.id, "name": recipe.name, "version": recipe.version, "author": recipe.author,
+            "builtin": recipe.builtin, "digest": digest(recipe),
+            "files": sorted(targets if targets is not None else _targets(recipe))}
+    if hashes:
+        data["hashes"] = dict(sorted(hashes.items()))
     with open(os.path.join(brief, LOCK_FILE), "w", encoding="utf-8") as fh:
-        json.dump({"id": recipe.id, "name": recipe.name, "version": recipe.version, "author": recipe.author,
-                   "builtin": recipe.builtin, "digest": digest(recipe),
-                   "files": sorted(targets if targets is not None else _targets(recipe))},
-                  fh, indent=1, ensure_ascii=False)
+        json.dump(data, fh, indent=1, ensure_ascii=False)
         fh.write("\n")
 
 
 def read_lock(brief):
-    """Lock of a brief folder; briefs from before recipes (only .claude/package_version) count as the default."""
+    """Lock of a brief folder; briefs from before recipes (only .claude/package_version) count as Mule Legacy."""
     try:
         with open(os.path.join(brief, LOCK_FILE), encoding="utf-8") as fh:
             lock = json.load(fh)
@@ -639,7 +760,7 @@ def read_lock(brief):
     pv = os.path.join(brief, ".claude", "package_version")
     if os.path.isfile(pv):
         with open(pv, encoding="utf-8") as fh:
-            return {"id": DEFAULT_ID, "version": fh.read().strip() or "unknown", "builtin": True}
+            return {"id": LEGACY_ID, "version": fh.read().strip() or "unknown", "builtin": True}
     return None
 
 
@@ -656,6 +777,7 @@ id = "{id}"
 name = "{name}"
 version = "v0.1"
 author = ""
+summary = ""
 description = ""
 made_for = []
 size = ""
@@ -680,13 +802,11 @@ the artist's notes and the scene, `brief.json` the same as data, `views/` and `n
 ''',
     "templates/start.md": "Check and discuss the Sketch Brief „{{{{project_name}}}}“ ({{{{brief_dir}}}}): read CLAUDE.md, "
                           "project.md and brief.md and open the pictures they name, then tell me what you understood "
-                          "and ask what is open. Build nothing until I confirm.{{{{#look}}}} Before building: agree an "
-                          "image prompt per hero camera with me, have images generated, I pick.{{{{/look}}}}\n",
+                          "and ask what is open. Build nothing until I confirm.\n",
     "templates/start.de.md": "Prüfe und besprich den Sketch Brief „{{{{project_name}}}}“ ({{{{brief_dir}}}}): Lies "
                              "CLAUDE.md, project.md und brief.md und öffne die Bilder, die sie nennen; sag mir dann, "
                              "was du verstanden hast, und frag, was offen ist. Gebaut wird erst nach meiner "
-                             "Bestätigung.{{{{#look}}}} Vor dem Bauen: je Hero-Kamera einen Bild-Prompt mit mir "
-                             "abstimmen, Bilder erzeugen lassen, ich wähle aus.{{{{/look}}}}\n",
+                             "Bestätigung.\n",
     "templates/project.md": '''# Project – {{{{project_name}}}}
 
 ## Task
@@ -739,8 +859,8 @@ roles, agent types (`.claude/agents/`), hooks (`.claude/settings.json` + scripts
 here and listing them under `[files]`. Try it by exporting a brief into a test folder and starting a session there.
 
 **brief.md is content only with this recipe:** the scene, the notes, the pictures. Mule's own reading aid (how to
-read notes and marks), its look-image procedure and its "raise with the artist" line come only with recipes that have
-the templates `reading`, `look`, `open_points` and `context_head` (see FORMAT.md) – Mule Default has all four, a
+read notes and marks) and its "raise with the artist" line come only with recipes that have the templates
+`reading`, `open_points` and `context_head` (see FORMAT.md) – Mule Default has all three, a
 good example (Brief recipe → … → Copy as my own recipe).
 
 This file and `FORMAT.md` stay here – they are not copied into briefs.
@@ -749,11 +869,12 @@ This file and `FORMAT.md` stay here – they are not copied into briefs.
 
 
 def slug(name):
-    """Id from a name: lower case, letters/digits/_ only, never "default"; unique in the recipe folder."""
+    """Id from a name: lower case, letters/digits/_ only, never the id of one of Mule's own recipes; unique in the
+    recipe folder."""
     base = re.sub(r"[^a-z0-9]+", "_", name.strip().lower().replace("ä", "ae").replace("ö", "oe")
                   .replace("ü", "ue").replace("ß", "ss")).strip("_")[:48] or "recipe"
-    if base == DEFAULT_ID:
-        base = "my_default"
+    if base in OWN_IDS:
+        base = "my_" + base
     rid, k = base, 2
     while os.path.exists(os.path.join(user_dir(), rid)):
         rid, k = f"{base}_{k}", k + 1
@@ -858,7 +979,7 @@ def copy_recipe(recipe, name):
     if recipe.changes:  # the original's history has versions above v1.0 – review rounds would quote it as new
         with open(os.path.join(path, recipe.changes), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(f"# Changes\n## v1.0\n- Copy of {recipe.name} {recipe.version}.\n")
-    if recipe.builtin:  # how Mule Default works and why – the starting point of the copy, explained
+    if recipe.builtin:  # how Mule Legacy works and why – the starting point of the copy, explained
         for src, dst in ABOUT_DEFAULT:
             doc = _doc(src)
             if doc:
@@ -1005,8 +1126,8 @@ def install_unpacked(recipe, replace=False):
     """Copy an unpacked recipe into the recipe folder. Replacing goes through a fresh copy first and swaps the folders
     only when it is complete – an open window or session in the old folder can stop it, but never leave half a recipe.
     -> the installed Recipe."""
-    if recipe.id == DEFAULT_ID:
-        raise RecipeError("the id „default“ belongs to Mule's own recipe – give the recipe its own id")
+    if recipe.id in OWN_IDS:
+        raise RecipeError(f"the id „{recipe.id}“ belongs to Mule's own recipe – give the recipe its own id")
     if not valid_id(recipe.id):
         raise RecipeError(f"id „{recipe.id}“ is not usable as a folder name")
     dst = target_of(recipe)

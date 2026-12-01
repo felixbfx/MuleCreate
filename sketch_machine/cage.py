@@ -77,8 +77,15 @@ def bind(points, cage_now, rest):
 
 
 def evaluate(uv, rest, cage_now):
-    """Rest pose (N, 2) -> points (N, 3) in the current cage."""
-    return weights(uv, rest) @ cage_now
+    """Rest pose (N, 2) -> points (N, 3) in the current cage. Every point on its own: the sum over the cage points in
+    order, not a matrix product - its way of summing depends on how many rows it gets, so a point would land a few
+    1e-12 elsewhere depending on which other points are evaluated with it (painting strokes of a surface are evaluated
+    together, core/read.local)."""
+    w, c = weights(uv, rest), np.asarray(cage_now, float)
+    out = np.zeros((len(w), c.shape[1]))
+    for k in range(len(c)):
+        out += w[:, k, None] * c[k]
+    return out
 
 
 def normal(cage_now, previous=None):

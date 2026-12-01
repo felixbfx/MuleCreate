@@ -8,8 +8,9 @@ import os
 
 import numpy as np
 
-from . import brief, generators, network, usd_export
+from . import brief, generators, usd_export
 from .camera import Camera
+from .core import read
 from .vp.common import FOV
 
 FORMAT = "mule-curves"
@@ -17,32 +18,34 @@ VERSION = 1
 ROUND = 5  # Decimal places: 0.01 mm at 1 unit = 1 m – enough and keeps the file readable
 
 
-def _key(c):
+def _key(st, c):
     """Position of a stroke at ROUND decimal places: same key = exactly the same stroke (-0.0 and 0.0 are equal)."""
-    return (np.round(c.points, ROUND) + 0.0).tobytes()
+    return (np.round(read.points(st, c), ROUND) + 0.0).tobytes()
 
 
 def collect(scene, hidden=False):
     """-> (vis, maps, dropped): what is exported, like brief.index (without surfaces and meshes), and the number of
     dropped duplicate strokes. Visible items keep their brief identifier, hidden ones are counted on afterwards."""
     vis, maps = brief.index(scene)
+    core = vis["core"]
     strokes, curves, nulls = list(vis["strokes"]), list(vis["curves"]), list(vis["nulls"])
     if hidden:
         known = {st.id for st in strokes}
-        strokes += [st for st in scene.strokes if st.id not in known and st.flipbook is None]  # Flipbook: not yet
+        strokes += [st for st in core.objects.values() if st.kind == "lines" and st.id not in known
+                    and st.settings.get("flipbook") is None]  # Flipbook: not yet
         known = {c.id for _, c in curves}
-        curves += [(st, c) for st in strokes for c in st.curves if c.id not in known and len(c.points) > 1]
+        curves += [(st, c) for st in strokes for c in read.parts(st) if c.id not in known and len(read.points(st, c)) > 1]
         known = {n.id for n in nulls}
-        nulls += [n for n in scene.nulls if n.id not in known]
+        nulls += [n for n in core.objects.values() if n.kind == "null" and n.id not in known]
     seen, kept = set(), []
     for st, c in curves:
-        key = _key(c)
+        key = _key(st, c)
         if key not in seen:
             seen.add(key)
             kept.append((st, c))
     used = {st.id for st, _ in kept}
     strokes = [st for st in strokes if st.id in used]
-    wanted = {o.id for st in strokes for o in scene.ancestors(st)}
+    wanted = {o.id for st in strokes for o in read.ancestors(core, st.id)}
     nulls = [n for n in nulls if n.id in wanted]
     lid, sid, hid = dict(maps["lid"]), dict(maps["sid"]), dict(maps["hid"])
     for table, prefix, ids in ((lid, "L", [c.id for _, c in kept]), (sid, "S", [st.id for st in strokes]),
@@ -53,7 +56,7 @@ def collect(scene, hidden=False):
     keep = {c.id for _, c in kept}
     maps = {**maps, "fid": {}, "mid": {}, "lid": {i: name for i, name in lid.items() if i in keep},
             "sid": {i: sid[i] for i in used}, "hid": {n.id: hid[n.id] for n in nulls}}
-    vis = {"strokes": strokes, "surfaces": [], "meshes": [], "nulls": nulls, "curves": kept}
+    vis = {**vis, "strokes": strokes, "surfaces": [], "meshes": [], "nulls": nulls, "curves": kept}
     return vis, maps, len(curves) - len(kept)
 
 
@@ -82,32 +85,34 @@ def _r(values, digits=ROUND):
 
 
 def _corners(c):
-    """Inner corners/knots of a line as point indices (empty: none)."""
-    return [int(k) for k in (c.knots[1] if c.knots else ())]
+    """Inner corners/knots of a line as point indices (empty: none; a paint stroke has none)."""
+    return [int(k) for k in read.corners(c)]
 
 
 def as_dict(scene, hidden=False, fov=FOV):
     """The curves as data (what write_json writes). Symmetry/array are factored out as in the USD."""
     vis, maps, dropped = collect(scene, hidden)
     lid, sid = maps["lid"], maps["sid"]
-    copies = generators.copies_by_object(scene)
+    copies = read.copies(scene.core)
     shown = {c.id for _, c in brief.index(scene)[0]["curves"]}
     objects, points = [], []
     for st in vis["strokes"]:
         curves = []
         for _, ops in copies.get(st.id, [((), ())]):
-            for c in st.curves:
+            for c in read.parts(st):
                 if c.id not in lid:
                     continue
-                pieces = generators.apply_polyline(c.points, ops, (c.widths,)) if ops else [(c.points, (c.widths,))]
+                pts, widths = read.points(st, c), read.widths(st, c)
+                pieces = generators.apply_polyline(pts, ops, (widths,)) if ops else [(pts, (widths,))]
                 for k, (p, (w,)) in enumerate(pieces):
                     if len(p) < 2:
                         continue
                     points.append(p)
+                    paint, color = read.is_paint(c), read.color(c)
                     curves.append({"id": lid[c.id] + (f"_{k + 1}" if len(pieces) > 1 else ""),
-                                   "style": c.style, "paint": bool(c.paint), "order": int(c.seq) if c.paint else None,
+                                   "style": read.style(c), "paint": paint, "order": read.order(c) if paint else None,
                                    "hidden": c.id not in shown,
-                                   "color": brief._hex(c.color) if c.color is not None else None,
+                                   "color": brief._hex(color) if color is not None else None,
                                    "corners": _corners(c) if not ops else [],
                                    "points": [_r(x) for x in p], "widths": _r(w)})
         objects.append({"id": sid[st.id], "name": st.name, "curves": curves})

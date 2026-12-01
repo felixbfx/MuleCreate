@@ -4,7 +4,7 @@ import numpy as np
 from tests.harness import H
 from sketch_machine import geometry
 from sketch_machine.geometry import Geometry
-from sketch_machine.scene import MeshObject
+from sketch_machine.core import model
 
 
 def test_polygon_edges_without_diagonals(h: H):
@@ -26,7 +26,10 @@ def _plates(h: H):
         quads.append(np.array([[x0, 0, z], [x0 + 2, 0, z], [x0 + 2, 2, z], [x0, 2, z]], float))
     v = np.vstack(quads)
     f = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]])
-    h.sc.meshes.append(MeshObject("Platten", "", Geometry(v, f)))
+    core = h.sc.core
+    core.write(core.new_id(), kind="mesh", name="Platten", geo=model.Geo(net=Geometry(v, f)), settings={"path": ""})
+    core.step()
+    h.v._changed()
     h.camera([1.5, 1.0, -0.5], 7, [0.0, 0.0, 1.0])
     return h.scr(np.array([0.5, 1.0, 0.0])), h.scr(np.array([1.5, 1.0, 0.0])), h.scr(np.array([2.5, 1.0, -1.0]))
 

@@ -6,6 +6,15 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from tests.harness import H, Qt
 from tests.test_material import _square
+from tests import core_build as ka
+
+
+def _line(h, pts, width=0.03):
+    """A line in a new line object -> core_build.Ref."""
+    oid = ka.object(h)
+    r = ka.Ref(h, oid, ka.line(h, oid, pts, width=width))
+    ka.done(h)
+    return r
 
 
 def _orbit(h: H, steps=6):
@@ -29,15 +38,13 @@ def test_orbiting_does_not_rebuild_strokes_and_surfaces(h: H):
     multiple with many lines/surfaces), and the image is still exactly the freshly built one."""
     h.new_scene()
     _square(h, y=0.0, x0=-1.0, size=2.0)
-    h.sc.add_curve(np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12), None, np.full(12, 0.03))
-    h.v._changed()
+    _line(h, np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12))
     h.camera([0.0, 0.0, 0.5], 6, [0.3, 0.8, 0.5])
     v, sc = h.v, h.sc
     calls = []
-    orig = (v._surface_draw_list, v._stroke_draw_list, sc.sync_lofts)
+    orig = (v._surface_draw_list, v._stroke_draw_list)
     v._surface_draw_list = lambda: calls.append("surfaces") or orig[0]()
     v._stroke_draw_list = lambda: calls.append("strokes") or orig[1]()
-    sc.sync_lofts = lambda *a, **k: calls.append("sync") or orig[2](*a, **k)
     try:
         QOpenGLWidget.grabFramebuffer(v)  # last frame before orbiting
         calls.clear()
@@ -50,7 +57,7 @@ def test_orbiting_does_not_rebuild_strokes_and_surfaces(h: H):
         assert n == 0, f"image while orbiting differs from the freshly built one ({n} pixels)"
         release()
     finally:
-        v._surface_draw_list, v._stroke_draw_list, sc.sync_lofts = orig
+        v._surface_draw_list, v._stroke_draw_list = orig
 
 
 def test_engaging_and_releasing_the_camera_rebuilds_nothing(h: H):
@@ -58,15 +65,13 @@ def test_engaging_and_releasing_the_camera_rebuilds_nothing(h: H):
     (otherwise the first frame visibly stutters in large scenes) and not in the other viewports."""
     h.new_scene()
     _square(h, y=0.0, x0=-1.0, size=2.0)
-    h.sc.add_curve(np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12), None, np.full(12, 0.03))
-    h.v._changed()
+    _line(h, np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12))
     h.camera([0.0, 0.0, 0.5], 6, [0.3, 0.8, 0.5])
     v, sc = h.v, h.sc
     calls = []
-    orig = (v._surface_draw_list, v._scene_stroke_list, sc.sync_lofts)
+    orig = (v._surface_draw_list, v._scene_stroke_list)
     v._surface_draw_list = lambda: calls.append("surfaces") or orig[0]()
     v._scene_stroke_list = lambda: calls.append("strokes") or orig[1]()
-    sc.sync_lofts = lambda *a, **k: calls.append("sync") or orig[2](*a, **k)
     try:
         QOpenGLWidget.grabFramebuffer(v)
         calls.clear()
@@ -76,17 +81,14 @@ def test_engaging_and_releasing_the_camera_rebuilds_nothing(h: H):
         assert not calls, f"engaging/releasing the camera rebuilt: {calls}"
         assert v._mode is None, f"no mode any more after release ({v._mode})"
     finally:
-        v._surface_draw_list, v._scene_stroke_list, sc.sync_lofts = orig
+        v._surface_draw_list, v._scene_stroke_list = orig
 
 
 def test_hover_rebuilds_only_on_change(h: H):
     """Edit mode: moving the mouse without a button rebuilds strokes/surfaces only when the highlighted edge changes -
     the colouring on hover still appears (and goes away again)."""
     h.new_scene()
-    h.sc.new_stroke()
-    h.sc.add_curve(np.linspace([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20), None, np.full(20, 0.03))
-    line = h.sc.curves[-1]
-    h.v._changed()
+    line = _line(h, np.linspace([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20))
     h.camera([0.0, 0.0, 0.0], 4, [0.0, 1.0, 0.02])
     h.edit_mode("edge")
     v = h.v
@@ -117,20 +119,19 @@ def test_drawing_rebuilds_only_the_stroke(h: H):
     from PySide6.QtTest import QTest
     h.new_scene()
     _square(h, y=0.0, x0=-1.0, size=2.0)
-    h.sc.add_curve(np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12), None, np.full(12, 0.03))
-    h.v._changed()
+    _line(h, np.linspace([-1.0, 0.5, 0.0], [1.0, 0.5, 1.0], 12))
     h.camera([0.0, 0.0, 0.5], 6, [0.3, 0.8, 0.5])
     v, sc = h.v, h.sc
-    sc.activate(sc.presets[1] if len(sc.presets) > 1 else sc.presets[0])
-    sc.new_stroke()
-    v._changed()
+    from sketch_machine.core import read
+    v._activate(read.planes(sc.core)[1].id)
+    sc.active_object = ka.object(h)
+    ka.done(h)
     QOpenGLWidget.grabFramebuffer(v)
     n_lines = len(h.curves())
     calls = []
-    orig = (v._surface_draw_list, v._scene_stroke_list, sc.sync_lofts)
+    orig = (v._surface_draw_list, v._scene_stroke_list)
     v._surface_draw_list = lambda: calls.append("surfaces") or orig[0]()
     v._scene_stroke_list = lambda: calls.append("strokes") or orig[1]()
-    sc.sync_lofts = lambda *a, **k: calls.append("sync") or orig[2](*a, **k)
     try:
         c = QPointF(v.width() / 2, v.height() / 2)
         pts = [c + QPointF(-120 + 8 * k, 30 * np.sin(k / 4)) for k in range(30)]
@@ -151,4 +152,4 @@ def test_drawing_rebuilds_only_the_stroke(h: H):
         assert len(h.curves()) == n_lines + 1, "the stroke is a line of the scene"
         assert h.diff(after, v.grabFramebuffer(), threshold=2) == 0, "after release: image = freshly built"
     finally:
-        v._surface_draw_list, v._scene_stroke_list, sc.sync_lofts = orig
+        v._surface_draw_list, v._scene_stroke_list = orig

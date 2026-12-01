@@ -9,7 +9,7 @@ Per review a folder under <user folder>/Reviews/<scene>_<date_time>/:
   of the view, from top left), ziel (what lies under the resting cursor: curve, obj, point, x, y), auswahl (ids),
   notiz (open or active board), marke (n, bild, x, y, curve, obj, point - click with the "Mark" tool,
   which is on during the review; a preview ring shows beforehand what will be hit), brettmarke (n, bild, brett = note id, x, y - the same click on an open
-  board; on an image additionally datei = image in scene.assets, uv = spot in the image 0..1 from top left, unterschrift),
+  board; on an image additionally datei = image stored in the scene, uv = spot in the image 0..1 from top left, unterschrift),
   marke_weg (n - Ctrl+Z while marking took it back; read_log omits both), ende.
   What the artist changes during it (compared every CHANGE_TICKS ticks): notiz_neu (id,
   titel), brett (id, growth bilder/texte/striche, new titel), notiz_weg (ids), linien (anzahl, neu = line ids,
@@ -30,12 +30,13 @@ import time
 import wave
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QProcess, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication
 
 from . import paths
 from .i18n import tr
+from .core import read
 
 SAMPLE_MS = 100  # look at camera, mouse, selection this often
 REST_MS = 350  # the cursor rests this long, then a check is made of what lies under it
@@ -57,11 +58,13 @@ MODEL = "large-v3-turbo"
 
 def saved_microphone():
     """Selected microphone (device id) or "" = system default."""
-    return str(QSettings("SketchMachine", "SketchMachine").value("review_mic", "") or "")
+    from . import prefs
+    return prefs.get("review_mic")
 
 
 def save_microphone(device_id):
-    QSettings("SketchMachine", "SketchMachine").setValue("review_mic", device_id or "")
+    from . import prefs
+    prefs.put("review_mic", device_id or "")
 
 
 def microphones():
@@ -113,7 +116,7 @@ class AudioWriter(QObject):
             if chosen and bytes(d.id()).decode("utf-8", "replace") == chosen:
                 device = d
         if device.isNull():
-            self.error = tr("kein Mikrofon gefunden")
+            self.error = tr("no microphone found")
             return
         fmt = QAudioFormat()
         fmt.setSampleRate(16000)
@@ -133,7 +136,7 @@ class AudioWriter(QObject):
         self.source = QAudioSource(device, fmt, self)
         self.io = self.source.start()
         if self.io is None:
-            self.error = tr("Mikrofon lässt sich nicht öffnen")
+            self.error = tr("the microphone cannot be opened")
             self.wav.close()
             return
         self.io.readyRead.connect(self._read)
@@ -169,13 +172,12 @@ def pick_at(vp, pos):
     """What lies under a screen spot of the view: {"curve", "obj", "point"} (line before surface, like when attaching
     a note) or None."""
     try:
-        curve, point, _ = vp._front_curve(pos, exact_over_surface=True)
-        if curve is not None:
-            owner = vp.scene.owner_of(curve)
-            return {"curve": curve.id, "obj": getattr(owner, "id", None), "point": _r3(point)}
-        obj, hit, _ = vp._mesh_under(pos)
+        ref, point, _ = vp._front_curve(pos, exact_over_surface=True)  # (("line", object id, line id), point, …)
+        if ref is not None:
+            return {"curve": ref[2], "obj": ref[1], "point": _r3(point)}
+        obj, hit, _ = vp._mesh_under(pos)  # (id of the surface or mesh, point, …)
         if obj is not None and hit is not None:
-            return {"curve": None, "obj": obj.id, "point": _r3(hit)}
+            return {"curve": None, "obj": obj, "point": _r3(hit)}
     except Exception:  # picking must never disturb the recording
         return None
     return None
@@ -185,14 +187,15 @@ def _r3(p):
     return [round(float(x), 5) for x in p]
 
 
-def scene_state(scene):
-    """State for the comparison: {note id: (title, images, texts, strokes)} including project note, {line id: object id}."""
+def scene_state(session):
+    """State for the comparison: {note id: (title, images, texts, strokes)} including project note, {line id: object id}
+    (lines and painting strokes of the line objects)."""
     notes = {}
-    for n in list(scene.notes) + [scene.global_note]:
+    for n in read.notes(session) + [read.project_note(session)]:
         items = (n.board or {}).get("items", [])
         count = lambda kind: sum(1 for i in items if i.get("kind") == kind)
         notes[n.id] = (n.title or "", count("image"), count("text"), count("stroke"))
-    curves = {c.id: st.id for st in scene.strokes for c in st.curves}
+    curves = {t.id: o.id for o in read.line_objects(session.core) for t in read.parts(o)}
     return notes, curves
 
 
@@ -236,7 +239,7 @@ class ReviewSession(QObject):
     def start(self):
         if self.active:
             return self.folder
-        path = getattr(self.window, "path", None)
+        path = getattr(self.window, "location", None)  # (Session.location: a converted scene under its new name)
         stem = re.sub(r"[^\w\-]+", "_", os.path.basename(path).split(".")[0]) if path else "ohne_szene"
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         self.folder = os.path.join(reviews_dir(), f"{stem}_{stamp}")
@@ -275,7 +278,7 @@ class ReviewSession(QObject):
         self.audio.stop()
         self._file.close()
         self._file = None
-        meta = {"szene": getattr(self.window, "path", None), "dauer": round(dur, 2), "marken": self._marks,
+        meta = {"szene": getattr(self.window, "location", None), "dauer": round(dur, 2), "marken": self._marks,
                 "ton": os.path.isfile(os.path.join(self.folder, AUDIO)) and self.audio.frames > 0,
                 "beginn": os.path.basename(self.folder)}
         with open(os.path.join(self.folder, META), "w", encoding="utf-8") as f:
@@ -357,7 +360,7 @@ class ReviewSession(QObject):
                 hit = pick_at(vp, QPointF(*xy))
                 if hit is not None:
                     self.write("ziel", vp=k, x=round(xy[0] / w, 4), y=round(xy[1] / h, 4), **hit)
-        sel = sorted(getattr(o, "id", 0) for o in vp.selected_objects)
+        sel = sorted(vp.ws.selection)
         if sel != self._last.get("auswahl"):
             self._last["auswahl"] = sel
             self.write("auswahl", ids=sel)
@@ -464,8 +467,7 @@ class ReviewSession(QObject):
             return
         self._aim["pos"] = key
         hit = pick_at(vp, QPointF(local))
-        obj = vp.scene.object_by_id(hit["obj"]) if hit and hit.get("obj") is not None else None
-        name = (getattr(obj, "name", "") or "?") if hit else ""
+        name = (read.name(vp.scene.core, hit.get("obj")) or "?") if hit else ""
         ws.review_aim = {"vp": vp, "screen": QPointF(local), "hit": hit is not None, "name": name}
         self.aiming.emit(name)
         self._repaint()
@@ -552,8 +554,8 @@ class ReviewSession(QObject):
             extra.update(pick_at(vp, QPointF(local)) or {})
         self.write("marke", n=n, vp=k, bild=name, **extra)
         # make visible: pin at the hit spot (stays), without a hit briefly a gray ring
-        obj = vp.scene.object_by_id(extra["obj"]) if extra.get("obj") is not None else None
-        self.last_mark = {"n": n, "hit": extra.get("point") is not None, "name": getattr(obj, "name", "") or ""}
+        self.last_mark = {"n": n, "hit": extra.get("point") is not None,
+                          "name": read.name(vp.scene.core, extra.get("obj"))}
         vp.ws.review_pins.append({"n": n, "point": extra.get("point"), "at": time.monotonic(), "vp": vp,
                                   "screen": QPointF(local) if local is not None else None})
         self._flash_until = time.monotonic() + FLASH_S
@@ -606,7 +608,7 @@ IDLE_RESET_S = 120  # this long without a call: Claude is no longer on it (readi
 RECHECK_S = 300  # this long after "finished", mere reading (review_read ...) does not turn the display back on
 DRAFT_SETTLE_S = 45  # after individually created drafts this long without a call: finished (as after review_notes)
 CHECK_MS = 2000
-CHAT_PROMPT = "Review ist da: „{0}“ – mach bitte Entwürfe daraus."
+CHAT_PROMPT = "Review is ready: „{0}“ – please make drafts from it."
 
 
 class ReviewSender(QObject):
@@ -721,9 +723,8 @@ def whisper_python():
     """Python with faster-whisper: environment SM_WHISPER_PYTHON, setting whisper_python, the one created by "Set up
     transcription" (whisper_setup), ~/mcp/whisper_venv or Mule's own Python (if faster_whisper is
     installed there). None: none found."""
-    from . import whisper_setup
-    tries = [os.environ.get("SM_WHISPER_PYTHON"), QSettings("SketchMachine", "SketchMachine").value("whisper_python"),
-             whisper_setup.venv_python()]
+    from . import prefs, whisper_setup
+    tries = [os.environ.get("SM_WHISPER_PYTHON"), prefs.get("whisper_python") or None, whisper_setup.venv_python()]
     venv = os.path.expanduser(os.path.join("~", "mcp", "whisper_venv"))
     tries.append(os.path.join(venv, "Scripts", "python.exe") if sys.platform == "win32"
                  else os.path.join(venv, "bin", "python"))
@@ -777,8 +778,8 @@ def read_log(folder):
 
 def word_pointings(events, transcript):
     """Spoken pointing words ("hier", "dort", "here" ...) as pointing spots: time of the word (Whisper
-    word times), where the cursor was then - only if the camera was still (not while navigating) and the cursor was in
-    the same view. -> [{"t", "typ": "wort", "wort", "vp", "x", "y"}]"""
+        word times), where the cursor was then - only if the camera was still (not while navigating) and the cursor was in
+        the same view. -> [{"t", "typ": "wort", "wort", "vp", "x", "y"}]"""
     import bisect
     cams = [e["t"] for e in events if e["typ"] == "kamera"]
     out = []
@@ -869,8 +870,8 @@ def segments_with_context(events, transcript):
 def board_label(img):
     """Short name of an image on the board for the status line (None: spot on the board without an image)."""
     if img is None:
-        return tr("Brett")
-    return tr("Bild „{0}“").format(img.caption[:30]) if img.caption else tr("Bild auf dem Brett")
+        return tr("board")
+    return tr("picture „{0}“").format(img.caption[:30]) if img.caption else tr("picture on the board")
 
 
 def pointing_near(events, t, words=()):

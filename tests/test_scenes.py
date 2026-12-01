@@ -1,21 +1,22 @@
 """Test scenes watering_can, teacup and horse_head: can clean mesh models be built from them?
 
-Each scene is built with today's tools (lofts from cross-section lines, side lines, fill surfaces), saved under
-tests/scenes/ (to look at in the app) and checked:
-  - Build: every surface has a valid net and longitudinal lines, saving/loading loses nothing.
-  - Joints: the attachment ring of spout, handle, ears is drawn onto the body; where it crosses lines of the body,
-    they share a point (connection rule), the loft of the part follows the ring.
+Each scene is built with today's tools on the core (lofts from cross-section lines, side lines, fill surfaces; every
+part its own line object), saved under tests/scenes/ (to look at in the app) and checked: every surface has a valid
+net and longitudinal lines, saving/loading loses nothing. (Joints between the parts – their rings sharing points with
+the body – no longer exist: there are no connections between objects, decision 11.11., object islands.)
 
 Built scenes end up in tests/_out; the fixed scenes in tests/scenes (basis of the pixel comparison) are rewritten by the
 test only with SKETCH_UPDATE_SCENES=1 (afterwards: tests/run.py render --update-baseline).
 """
 import os
+from dataclasses import replace
 
 import numpy as np
 
+from sketch_machine.core import file, surfaces, read
+from sketch_machine.core import loft_surface as lf
+from tests import core_build as ka
 from tests.harness import H, OUT, SCENES
-from sketch_machine import components
-from sketch_machine.scene import LoftSurface, Scene
 
 
 # --- building blocks ---
@@ -46,21 +47,27 @@ def smooth_path(points, n=40, rounds=4):
 
 
 class Builder:
-    def __init__(self, sc):
-        self.sc, self.parts = sc, {}
+    """Builds the parts of a scene on the core: every part its own line object (named like the part)."""
+
+    def __init__(self, h):
+        self.h, self.parts = h, {}
 
     def loft(self, name, sections, rails=True, view=(0.3, 0.4, 1.0)):
-        st = self.sc.new_stroke()
-        st.name = name
-        lines = []
-        for s in sections:
-            self.sc.add_curve(np.asarray(s, float), None)
-            lines.append(self.sc.curves[-1])
-        lo = self.sc.create_loft([("lines", [c.id]) for c in lines], [c.points for c in lines], prefix=name)
-        if rails:
-            self.sc.add_loft_rails(lo, np.asarray(view, float), owner=st)
-        self.parts[name] = (lo, lines)
-        return lo, lines
+        """Loft through the cross sections (core/loft_surface.py, longitudinal lines towards the view direction; rails=False:
+        none) -> (surface id, [Ref] of the cross sections)."""
+        h = self.h
+        oid = ka.object(h, name=name)
+        lids = [ka.line(h, oid, np.asarray(sec, float)) for sec in sections]
+        core = h.sc.core
+        o = core.objects[oid]
+        geo, fl, text = surfaces.loft(o.geo, core.new_id(), name, [[i] for i in lids], core.new_id,
+                                      projection=np.asarray(view, float), lengthwise=None if rails else ())
+        assert fl is not None, f"{name}: {text}"
+        core.write(oid, geo=geo, surfaces=o.surfaces + (fl,))
+        ka.done(h)
+        lines = [ka.Ref(h, oid, i) for i in lids]
+        self.parts[name] = (fl.id, lines)
+        return fl.id, lines
 
     def along(self, name, path, radii, count=7, side=(0.0, 0.0, 1.0)):
         """Loft from rings perpendicular to a path (spout, handle, ear); radii: (rx, ry) per ring or a number."""
@@ -74,11 +81,14 @@ class Builder:
         return self.loft(name, secs)
 
     def fill(self, curve):
-        return self.sc.create_fill([(curve, False)])
+        """Fill surface over a closed line (Ref) in its object."""
+        fid = ka.fill_surface(self.h, curve.oid, [curve.id])
+        ka.done(self.h)
+        return fid
 
 
-def build_watering_can(sc):
-    b = Builder(sc)
+def build_watering_can(h):
+    b = Builder(h)
     y_up = (0, 1.0, 0)
     body = [(0.0, 1.0), (0.12, 1.06), (0.9, 1.12), (1.55, 1.0), (1.8, 0.72)]
     _, lines = b.loft("Body", [ring((0, y, 0), y_up, r, r * 0.8) for y, r in body])
@@ -93,8 +103,8 @@ def build_watering_can(sc):
     return b, "Body", ["Spout", "Handle"]
 
 
-def build_teacup(sc):
-    b = Builder(sc)
+def build_teacup(h):
+    b = Builder(h)
     y_up = (0, 1.0, 0)
     cup = [(0.0, 0.45), (0.05, 0.5), (0.4, 0.62), (0.8, 0.75), (0.9, 0.78)]
     _, lines = b.loft("Cup", [ring((0, y, 0), y_up, r) for y, r in cup])
@@ -105,8 +115,8 @@ def build_teacup(sc):
     return b, "Cup", ["Handle"]
 
 
-def build_horse_head(sc):
-    b = Builder(sc)
+def build_horse_head(h):
+    b = Builder(h)
     axis = smooth_path([[0, 0, -0.7], [0, 0.9, -0.45], [0, 1.6, 0.0], [0, 1.5, 0.6], [0, 1.1, 1.2], [0, 0.8, 1.65]], n=60)
     sizes = [(0.5, 0.7), (0.42, 0.62), (0.4, 0.56), (0.37, 0.5), (0.3, 0.4), (0.27, 0.33), (0.25, 0.28)]
     idx = np.linspace(0, len(axis) - 1, len(sizes)).round().astype(int)
@@ -125,102 +135,65 @@ def build_horse_head(sc):
 BUILDERS = {"watering_can": build_watering_can, "teacup": build_teacup, "horse_head": build_horse_head}
 
 
-def _materials(sc):
+def _materials(h):
     """Every surface a different material (display), so that the images show them all."""
     from sketch_machine import theme
     keys = [k for k, _ in theme.MATERIALS]
-    for k, s in enumerate(sc.surfaces):
-        s.material = keys[k % len(keys)]
-        s.seed = 17.0 * (k + 1)  # fixed offset: the images stay the same
+    core, k = h.sc.core, 0
+    for o in read.line_objects(core):
+        new = []
+        for fl in o.surfaces:
+            # fixed offset: the images stay the same
+            new.append(replace(fl, settings=dict(fl.settings, material=keys[k % len(keys)], seed=17.0 * (k + 1))))
+            k += 1
+        core.write(o.id, surfaces=tuple(new))
+    ka.done(h)
+
+
+def _all(core):
+    """[(object, surface)] of all surfaces."""
+    return [(o, fl) for o in read.line_objects(core) for fl in o.surfaces]
 
 
 def _make(h: H, key):
-    sc = h.new_scene()
-    b, body, parts = BUILDERS[key](sc)
-    sc.sync_lofts()
-    _materials(sc)
-    h.v._changed()
-    verts = np.vstack([s.fill_mesh()[0] for s in sc.surfaces])
+    h.new_scene()
+    b, body, parts = BUILDERS[key](h)
+    _materials(h)
+    verts = np.vstack([np.asarray(read.net_world(o, fl)[0]) for o, fl in _all(h.sc.core)])
     h.frame(verts, back=[0.75, 0.35, 0.9], margin=1.25)
     return b, body, parts
 
 
 def _check_build(h: H, key):
     b, body, parts = _make(h, key)
-    sc = h.sc
-    for s in sc.surfaces:
-        verts = s.fill_mesh()[0]
-        assert len(verts) and np.isfinite(verts).all(), f"{s.name}: no valid net"
-    lofts = [lo for lo, _ in b.parts.values() if lo.rails]
-    assert lofts and all(len(lo.rails) >= 2 for lo in lofts), "longitudinal lines missing"
+    core = h.sc.core
+    for o, fl in _all(core):
+        net = read.net_world(o, fl)
+        assert net is not None and len(net[0]) and np.isfinite(np.asarray(net[0])).all(), f"{fl.name}: no valid net"
+    lofts = [fl for o, fl in _all(core) if fl.kind == lf.KIND and fl.data["rails"]]
+    assert lofts and all(len(fl.data["rails"]) >= 2 for fl in lofts), "longitudinal lines missing"
     # rewrite the fixed test scenes (tests/scenes, basis of the pixel comparison) only on request – otherwise the
     # pixel comparison would depend on which code the previous run built them with
     target = SCENES if os.environ.get("SKETCH_UPDATE_SCENES") else OUT
     os.makedirs(target, exist_ok=True)
-    path = os.path.join(target, f"{key}.sketch.json")
-    sc.save(path, extra={"views": h.w.views.state()})
-    s2, _ = Scene.load(path)
-    assert len(s2.surfaces) == len(sc.surfaces) and len(s2.curves) == len(sc.curves), "saving/loading loses nothing"
+    path = os.path.join(target, f"{key}.mule")
+    file.save(h.sc, path, extra={"views": h.w.views.state()})
+    new = file.open_scene(path)[0].core
+    number = lambda k: (len(_all(k)), sum(len(o.geo.lines) for o in read.line_objects(k)))
+    assert number(new) == number(core), "saving/loading loses nothing"
     h.save_image(f"szene_{key}.png")
-    n_loft = sum(isinstance(s, LoftSurface) for s in sc.surfaces)
-    return f"{len(sc.curves)} lines, {n_loft} lofts, {len(sc.surfaces) - n_loft} fill surfaces"
-
-
-def _check_joints(h: H, key):
-    """Attached parts (minimal variant, artist 18.10.): the attachment ring is drawn onto the body – laid onto its
-    surface, then the connection rule runs as after every stroke. The ring then belongs to the body surface, the
-    loft of the part follows it, and wherever it touches or crosses a line of the body, both share a point.
-    (If it crosses none – handle of the watering can – there is nothing to connect.)"""
-    from sketch_machine import loft, netsurf, network
-    b, body, parts = _make(h, key)
-    sc = h.sc
-    lo, lines = b.parts[body]
-    body_lines = lines + [sc.curve_by_id(cid) for cid, _ in lo.rails]
-    g = lo.grid()
-    size = float(np.linalg.norm(np.ptp(g.reshape(-1, 3), axis=0)))
-    loose, joined = [], 0
-    for name in parts:
-        plo, plines = b.parts[name]
-        ring = plines[0]
-        ring.points = loft.evaluate_grid(netsurf.locate(g, ring.points)[0], g, lo.closed)  # drawn onto the body
-        ring.plane_id = lo.id
-        h.v._changed()
-        h.v._resolve_stroke([ring], [("hit", "hit")])
-        sc.sync_lofts()
-        network.sync(sc)
-        assert np.allclose(plo.curves[0].points[0], ring.points[0], atol=1e-3 * size) or             np.linalg.norm(plo.grid()[0] - ring.points[:1], axis=1).min() < 1e-3 * size, f"{name}: loft follows the ring"
-        mine = set((ring.pids or {}).values())
-        for c in body_lines:
-            touch = min(min(sc._closest_on(c, p)[0] for p in ring.points),
-                        min(sc._closest_on(ring, p)[0] for p in c.points))
-            if touch < 2e-3 * size:
-                if not mine & set((c.pids or {}).values()):
-                    loose.append(name)
-                    break
-                joined += 1
-    assert not loose, "crosses the body without a shared point: " + ", ".join(loose)
-    return f"{joined} joint crossing(s), all connected"
+    n_loft = sum(fl.kind == lf.KIND for _o, fl in _all(core))
+    n_lines, n_surf = number(core)[1], number(core)[0]
+    return f"{n_lines} lines, {n_loft} lofts, {n_surf - n_loft} fill surfaces"
 
 
 def test_watering_can_build(h: H):
     return _check_build(h, "watering_can")
 
 
-def test_watering_can_joints(h: H):
-    return _check_joints(h, "watering_can")
-
-
 def test_teacup_build(h: H):
     return _check_build(h, "teacup")
 
 
-def test_teacup_joints(h: H):
-    return _check_joints(h, "teacup")
-
-
 def test_horse_head_build(h: H):
     return _check_build(h, "horse_head")
-
-
-def test_horse_head_joints(h: H):
-    return _check_joints(h, "horse_head")

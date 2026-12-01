@@ -15,8 +15,33 @@ from PySide6.QtWidgets import QGraphicsScene
 from tests.harness import H
 from tests.test_mcp_server import _call
 from tests.test_brief_content import _scene
+from tests import core_build as ka
 from sketch_machine import mcp_server, review
-from sketch_machine.scene import Scene
+from sketch_machine.core import file, read, notes
+
+
+def _notes(sc):
+    return read.notes(sc)
+
+
+def _project(sc):
+    return read.project_note(sc)
+
+
+def _first_line(sc):
+    """(line object, line) of the first line of the first line object that has lines."""
+    o = next(o for o in read.line_objects(sc.core) if o.geo.lines)
+    return o, o.geo.lines[0]
+
+
+def _undo(h):
+    h.sc.core.undo()
+    h.v._changed()
+
+
+def _project_board(h, board):
+    notes.set_values(h.sc.core, read.PROJECT_NOTE, board=board)
+    ka.done(h)
 
 
 class _SilentAudio:
@@ -50,10 +75,11 @@ def _restore(old):
 
 def _record(h, sc):
     """Record a review: cursor rests on the line, "Here!", then camera rotated and cursor into empty space."""
-    line = sc.strokes[0].curves[0]
-    h.frame(np.vstack([line.points, [[0, 1, 0]]]))
+    o, line = _first_line(sc)
+    pts = read.points(o, line)
+    h.frame(np.vstack([pts, [[0, 1, 0]]]))
     session = review.ReviewSession(h.w)
-    on_line = h.scr(line.points[2])
+    on_line = h.scr(pts[2])
     pos = {"p": h.v.mapToGlobal(on_line)}
     session.cursor = lambda: pos["p"]
     folder = session.start()
@@ -64,10 +90,10 @@ def _record(h, sc):
     assert len(pins) == 1 and pins[0]["point"] is not None and session.last_mark["hit"], "pin on the line"
     h.grab()  # draws the pin (must not interfere)
     h.pump(0.2)
-    from sketch_machine.scene import Note  # own changes during the review: create a note, draw a line
-    sc.notes.append(Note("My note", np.array([0.0, 1.0, 0.0]),
-                         board={"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "mine"}]}))
-    sc.add_curve(np.array([[0.0, 0.5, 0.0], [1.0, 0.5, 0.0]]), None)
+    from tests.test_notes import _new_note  # own changes during the review: create a note, draw a line
+    _new_note(h, "My note", [0.0, 1.0, 0.0], board={"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "mine"}]})
+    ka.line(h, o.id, np.array([[0.0, 0.5, 0.0], [1.0, 0.5, 0.0]]))
+    ka.done(h)
     h.pump(0.7)
     h.camera([0.5, 0, 0], 3.0, (0.0, 1.0, 0.2))  # different view
     pos["p"] = h.v.mapToGlobal(QPoint(5, 5))
@@ -93,7 +119,7 @@ def test_recording_log(h: H):
         assert kinds[0] == "start" and kinds[-1] == "ende", kinds
         assert kinds.count("kamera") >= 2, "camera changes recorded"
         target = next(e for e in events if e["typ"] == "ziel")
-        assert target["curve"] == line.id and target["obj"] == sc.strokes[0].id, target
+        assert target["curve"] == line.id and target["obj"] == _first_line(sc)[0].id, target
         mark = next(e for e in events if e["typ"] == "marke")
         assert mark["curve"] == line.id and os.path.isfile(os.path.join(folder, mark["bild"])), mark
         assert any(e["typ"] == "notiz_neu" for e in events) and any(e["typ"] == "linien" for e in events), kinds
@@ -134,11 +160,11 @@ def test_mcp_review_to_draft(h: H):
         r = _call(h, server, "review_note", t=t_mark, text="Kante zu weich\n- deutlich härter", title="Kante",
                   quote="Die Kante hier ist mir zu weich.")
         assert not r["isError"], r
-        note = sc.notes[-1]
+        note = _notes(sc)[-1]
         assert note.title == "Kante" and note.review["quote"].startswith("Die Kante") and note.review["t_end"] > t_mark
         assert note.anchors and note.anchors[0].curve_id == line.id, "anchor at the line shown"
         img = next(i for i in note.board["items"] if i["kind"] == "image")
-        assert img.get("view") and sc.asset_bytes(img["file"]), "image with camera (double click flies there)"
+        assert img.get("view") and read.board_image(sc, img["file"]), "image with camera (double click flies there)"
         g = QGraphicsScene()
         _populate(g, sc, note.board)
         links = [l for l in (board_links.stroke_link(g, s) for s in g.items() if isinstance(s, StrokeItem)) if l]
@@ -147,24 +173,24 @@ def test_mcp_review_to_draft(h: H):
         g.clear()
         # survives saving
         path = os.path.join(base, "s.sketch.json")
-        sc.save(path)
-        loaded, _ = Scene.load(path)
-        assert loaded.notes[-1].review == note.review
+        file.save(sc, path)
+        loaded, _ = file.open_scene(path)
+        assert read.notes(loaded)[-1].review == note.review
         # brief: draft as open
         data = brief.analyse(sc)
         assert any("Review-Entwurf" in str(p) for p in brief._open_points(data, "de"))
         # project note, without image
-        n0 = len(sc.global_note.board.get("items", []))
+        n0 = len(_project(sc).board.get("items", []))
         r = _call(h, server, "review_note", t=t_mark + 0.4, note="project", text="Richtung passt", images=[])
-        assert not r["isError"] and len(sc.global_note.board["items"]) == n0 + 1, r
-        assert "draft" in sc.global_note.board["items"][-1]["text"]
+        assert not r["isError"] and len(_project(sc).board["items"]) == n0 + 1, r
+        assert "draft" in _project(sc).board["items"][-1]["text"]
         # discard: only drafts
         assert _call(h, server, "review_note", note="N1", discard=True)["isError"], "N1 is not a draft"
         key = brief.index(sc)[1]["nid"][note.id]
         assert not _call(h, server, "review_note", note=key, discard=True)["isError"]
-        assert note not in sc.notes
-        h.sc.undo()
-        assert any(n.review for n in sc.notes), "Ctrl+Z brings it back"
+        assert note.id not in [n.id for n in _notes(sc)]
+        _undo(h)
+        assert any(n.review for n in _notes(sc)), "Ctrl+Z brings it back"
     finally:
         server.stop()
         _restore(old)
@@ -203,7 +229,7 @@ def _arrow_follows(g):
     g2 = QGraphicsScene()
     board = {"items": [{"kind": "image", "x": img.x(), "y": img.y(), "scale": img.scale(), "file": img.file},
                        {"kind": "text", "x": text.x(), "y": text.y(), "text": text.toPlainText()}, entry]}
-    _populate(g2, type("S", (), {"asset_bytes": lambda self, f: None})(), board)
+    _populate(g2, file.empty(), board)
     a2 = next(i for i in g2.items() if isinstance(i, ArrowItem))
     assert isinstance(a2.dst, ImageItem) and isinstance(a2.src, TextBlock)
     g2.clear()
@@ -212,17 +238,20 @@ def _arrow_follows(g):
 def test_board_accept(h: H):
     """In the board: bar with original sentence for drafts, ✓ Accept makes a normal note (one undo step)."""
     from tests.test_notes import _open_board, _close
+    from sketch_machine.core import notes
     note, board = _open_board(h)
     try:
-        note.review = {"review": "x", "t": 3.0, "t_end": 5.0, "quote": "Das Fenster ist zu klein."}
-        board._load(note)
+        notes.set_values(h.sc.core, note.id, review={"review": "x", "t": 3.0, "t_end": 5.0, "quote": "Das Fenster ist zu klein."})
+        h.sc.core.step()
+        h.v._changed()
+        board._load(read.note(h.sc, note.id))
         h.pump(0.05)
         assert board.review_bar.isVisible() and "Fenster" in board.review_label.text()
         assert not board.review_play.isEnabled(), "without an audio recording nothing to play"
         board._review_accept()
         assert note.review is None and not board.review_bar.isVisible()
-        h.sc.undo()
-        assert h.sc.note_by_id(note.id).review is not None
+        _undo(h)
+        assert read.note(h.sc, note.id).review is not None
     finally:
         _close(h, board)
 
@@ -271,7 +300,7 @@ def test_backup_and_live_in_the_scene(h: H):
         assert not r["isError"] and "review_backups" in r["content"][0]["text"], r
         assert h.w.path == original and open(original, "rb").read() == before, "live, not saved"
         found = backup.backups(original, backup.REVIEW_FOLDER)
-        assert len(found) == 1 and not any(n.review for n in Scene.load(found[0])[0].notes), "state before the review"
+        assert len(found) == 1 and not any(n.review for n in read.notes(file.open_scene(found[0])[0])), "state before the review"
         _call(h, server, "review_note", t=t_mark, text="Noch ein Punkt", quote="noch")
         assert len(backup.backups(original, backup.REVIEW_FOLDER)) == 1, "once per review"
         for k in range(4):  # limit per scene
@@ -291,17 +320,72 @@ def test_all_drafts_at_once(h: H):
     try:
         sc = _scene(h)
         folder, line, t_mark = _record(h, sc)
-        n0 = len(sc.notes)
+        n0 = len(_notes(sc))
         r = _call(h, server, "review_notes", notes=[
             {"mark": 1, "text": "Kante\n- härter", "quote": "zu weich"},
             {"t": t_mark, "text": "Linie\n- dicker", "quote": "dicker", "anchor": "L1"},
             {"mark": 9, "text": "gibt es nicht"}])
         text = r["content"][0]["text"]
         assert not r["isError"] and text.startswith("2 of 3") and "FAILED" in text, text
-        assert len(sc.notes) == n0 + 2 and all(n.review for n in sc.notes[n0:])
-        h.sc.undo()
-        assert len(sc.notes) == n0, "one Ctrl+Z takes all back"
+        assert len(_notes(sc)) == n0 + 2 and all(n.review for n in _notes(sc)[n0:])
+        _undo(h)
+        assert len(_notes(sc)) == n0, "one Ctrl+Z takes all back"
     finally:
+        server.stop()
+        _restore(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_drafts_with_an_open_board_saved_and_opened(h: H):
+    """review_notes while the artist has the board of N1 open and just typed on it: the artist's text is a step of its
+    own, all drafts (into N1, a new note, a discarded one) are ONE step; saved and opened again, drafts, their
+    pictures and the artist's text are in the file."""
+    from sketch_machine.note_board import TextBlock, board_for
+    base, old = _setup(h)
+    server = mcp_server.Server(h.w, port=0).start()
+    board = None
+    try:
+        sc = _scene(h)
+        folder, line, t_mark = _record(h, sc)
+        r = _call(h, server, "review_note", t=t_mark, text="Wird verworfen", quote="weich")
+        gone = next(n for n in _notes(sc) if n.title == "Wird verworfen")
+        from sketch_machine import brief
+        key = brief.index(sc)[1]["nid"]
+        n1 = _notes(sc)[0]
+        board = board_for(h.v)
+        board.open(h.v, n1.id)
+        h.pump(0.05)
+        mine = TextBlock("vom Künstler")
+        mine.setPos(-400, -400)
+        board.gscene.addItem(mine)  # typed, not yet taken over
+        n0 = len(_notes(sc))
+        r = _call(h, server, "review_notes", notes=[
+            {"mark": 1, "text": "Kante härter", "quote": "zu weich", "note": key[n1.id]},
+            {"t": t_mark, "text": "Linie\n- dicker", "quote": "dicker", "anchor": "L1"},
+            {"note": key[gone.id], "discard": True}])
+        assert not r["isError"] and r["content"][0]["text"].startswith("3 of 3"), r
+        texts = lambda: [i.get("text", "") for i in read.note(sc, n1.id).board.get("items", [])]
+        assert "vom Künstler" in texts() and any("Kante härter" in t for t in texts())
+        assert len(_notes(sc)) == n0 and read.note(sc, gone.id) is None
+        shown = [t.toPlainText() for t in board.gscene.items() if isinstance(t, TextBlock)]
+        assert any("Kante härter" in t for t in shown), "the open board shows the draft at once"
+        path = os.path.join(base, "nach_review.mule")
+        file.save(sc, path)
+        again = file.open_scene(path)[0]
+        n1_again = read.note(again, n1.id)
+        assert [i.get("text") for i in n1_again.board["items"]] == [i.get("text") for i in read.note(sc, n1.id).board["items"]]
+        pics = [i["file"] for n in read.notes(again) for i in n.board.get("items", []) if i["kind"] == "image"]
+        assert pics and all(read.board_image(again, f) for f in pics), "the view pictures are in the file"
+        assert any(n.review and n.title == "Linie" for n in read.notes(again)) and read.note(again, gone.id) is None
+        _undo(h)
+        assert "vom Künstler" in texts() and not any("Kante härter" in t for t in texts()), "one step for the drafts"
+        assert read.note(sc, gone.id) is not None and not any(n.title == "Linie" for n in _notes(sc))
+        _undo(h)
+        assert "vom Künstler" not in texts(), "the artist's text: a step of its own"
+    finally:
+        if board is not None and board.isVisible():
+            board.close_board()
+        h.v.set_notes_mode(False)
         server.stop()
         _restore(old)
         shutil.rmtree(base, ignore_errors=True)
@@ -309,7 +393,7 @@ def test_all_drafts_at_once(h: H):
 
 def test_send_review(h: H):
     """"Send Review": stop recording, backup, sentence to the clipboard, button "Ready"; when Claude reads the
-    review, "Claude is working" spins; after review_notes "Send Review" again and a message."""
+    review, "AI assistant is working" spins; after review_notes "Send Review" again and a message."""
     from PySide6.QtWidgets import QApplication
     from sketch_machine import backup
     base, old = _setup(h)
@@ -333,7 +417,7 @@ def test_send_review(h: H):
         _call(h, server, "review_read")
         assert sender.phase == "working"
         h.pump(0.2)
-        assert "Claude arbeitet" in h.w.review_send_button.text()
+        assert "KI-Assistent arbeitet" in h.w.review_send_button.text()
         _call(h, server, "review_notes", notes=[{"mark": 1, "text": "Kante", "quote": "zu weich"}])
         assert sender.phase == "idle" and got == [(name, 1)], got
         assert h.w.review_send_button.text() == "Review absenden"
@@ -356,7 +440,7 @@ def test_send_review(h: H):
         sender._last_call -= review.IDLE_RESET_S + 1
         sender._check_idle()
         assert sender.phase == "idle" and len(got) == 2
-        # click on "Claude is working": display off
+        # click on "AI assistant is working": display off
         sender._done_at -= review.RECHECK_S + 1
         _call(h, server, "review_read")
         h.w.send_review()
@@ -386,16 +470,16 @@ def test_without_pointing_no_arrow(h: H):
         assert review.pointing_near(events, t_mark + 3)["typ"] == "marke"
         r = _call(h, server, "review_note", t=30.5, text="Allgemein zu hell", quote="zu hell")
         assert not r["isError"] and "No pointing" in r["content"][0]["text"], r
-        note = sc.notes[-1]
+        note = _notes(sc)[-1]
         assert not note.anchors, "no anchor at the cursor"
         g = QGraphicsScene()
         _populate(g, sc, note.board)
         assert not any(board_links.stroke_link(g, s) for s in g.items() if isinstance(s, StrokeItem)), "no arrow"
         g.clear()
         r = _call(h, server, "review_note", t=30.5, text="Linie zu dünn", quote="dünn", anchor="L1")
-        assert sc.notes[-1].anchors[0].curve_id == line.id
+        assert _notes(sc)[-1].anchors[0].curve_id == line.id
         r = _call(h, server, "review_note", mark=1, text="An der Marke", quote="hier")
-        assert "mark 1" in r["content"][0]["text"] and sc.notes[-1].anchors[0].curve_id == line.id, r
+        assert "mark 1" in r["content"][0]["text"] and _notes(sc)[-1].anchors[0].curve_id == line.id, r
     finally:
         h.w.path = keep
         server.stop()
@@ -424,10 +508,11 @@ def test_mark_tool(h: H):
     base, old = _setup(h)
     try:
         sc = _scene(h)
-        line = sc.strokes[0].curves[0]
-        h.frame(np.vstack([line.points, [[0, 1, 0]]]))
+        o, line = _first_line(sc)
+        pts = read.points(o, line)
+        h.frame(np.vstack([pts, [[0, 1, 0]]]))
         session = review.ReviewSession(h.w)
-        on_line = h.scr(line.points[2])
+        on_line = h.scr(pts[2])
         session.cursor = lambda: h.v.mapToGlobal(on_line)
         folder = session.start()
         assert session.marking, "Mark is on at the start"
@@ -447,11 +532,11 @@ def test_mark_tool(h: H):
         assert session.active and len(h.v.ws.review_pins) == 1, "F8/F9 do nothing anymore"
         _click(h.v, on_line)
         assert len(h.v.ws.review_pins) == 2
-        undo_before = len(sc._undo)
+        undo_before = len(sc.core._undo)
         for kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
             QApplication.sendEvent(h.v, QKeyEvent(kind, Qt.Key_Z, Qt.ControlModifier))
         assert [p["n"] for p in h.v.ws.review_pins] == [1], "Ctrl+Z takes the last mark back"
-        assert len(sc._undo) == undo_before and len(h.curves()) == n_curves, "not the scene undo"
+        assert len(sc.core._undo) == undo_before and len(h.curves()) == n_curves, "not the scene undo"
         session.set_marking(False)
         assert h.v.ws.review_aim is None, "off: no ring"
         _click(h.v, on_line)
@@ -466,7 +551,7 @@ def test_mark_tool(h: H):
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_spoken_hier_points(h: H):
+def test_spoken_here_points(h: H):
     """The German word "hier" ("here") in the transcript (camera and cursor still) counts as pointing: review_note moves there,
     arrow and anchor at the spot under the cursor; spoken while navigating it does not count."""
     base, old = _setup(h)
@@ -491,7 +576,7 @@ def test_spoken_hier_points(h: H):
         h.camera([5, 5, 5], 9.0, (1.0, 0.2, 0.0))  # now a completely different view
         r = _call(h, server, "review_note", t=42.5, text="Kante", quote="Die Kante hier.")
         assert not r["isError"] and "spoken „hier“" in r["content"][0]["text"], r
-        assert sc.notes[-1].anchors and sc.notes[-1].anchors[0].curve_id == line.id, "anchor under the cursor at the word"
+        assert _notes(sc)[-1].anchors and _notes(sc)[-1].anchors[0].curve_id == line.id, "anchor under the cursor at the word"
         assert "said „hier“" in _call(h, server, "review_read")["content"][0]["text"]
     finally:
         server.stop()
@@ -521,18 +606,18 @@ def test_images_from_folders(h: H):
                          {"path": "gibtsnicht.jpg"}, {"path": os.path.join(base, "kaputt.png")}])
         text = r["content"][0]["text"]
         assert not r["isError"] and "1 picture(s)" in text and "gibtsnicht.jpg" in text and "kaputt.png" in text, text
-        items = sc.notes[0].board["items"]
+        items = _notes(sc)[0].board["items"]
         pic = next(i for i in items if i["kind"] == "image")
         assert pic["file"].endswith(".png") and pic["caption"] == "Abgesprengter Fels" and "view" not in pic
         g = QGraphicsScene()
-        _populate(g, sc, sc.notes[0].board)
+        _populate(g, sc, _notes(sc)[0].board)
         links = [l for l in (board_links.stroke_link(g, s) for s in g.items() if isinstance(s, StrokeItem)) if l]
         assert len(links) == 1 and abs(links[0]["uv"][0] - 0.3) < 0.03, links
         g.clear()
         r = _call(h, server, "insert_images", note="N1", files=[{"path": "referenz/fels.png"}])
         assert "Already on that board" in r["content"][0]["text"], r
-        h.sc.undo()
-        assert not any(i["kind"] == "image" for i in sc.notes[0].board.get("items", [])), "one undo step"
+        _undo(h)
+        assert not any(i["kind"] == "image" for i in _notes(sc)[0].board.get("items", [])), "one undo step"
     finally:
         h.w.path = keep
         server.stop()
@@ -543,26 +628,29 @@ def test_set_up_whisper(h: H):
     """Set up transcription: the steps run one after another as separate processes, at the end Mule knows the Python
     (setting whisper_python); a failing step stops; without Python the dialog explains python.org."""
     import sys
+    import time
     from PySide6.QtCore import QSettings
     from sketch_machine import whisper_setup
+
+    def done(d, deadline=60.0):
+        """Wait until the dialog has run all its steps (separate processes: under load a Python start can take
+        seconds – wait for the result, not for a fixed number of frames)."""
+        end = time.monotonic() + deadline
+        while d.setup is not None and time.monotonic() < end:
+            h.pump(0.02)
+        assert d.setup is None, f"setup still running after {deadline:.0f} s: {d.step.text()}"
     ok_plan = [("eins", [sys.executable, "-c", "print('a')"]), ("zwei", [sys.executable, "-c", "print('b')"])]
     dlg = whisper_setup.SetupDialog(h.w, python=sys.executable, plan=ok_plan)
     dlg.show()
     dlg._start()
-    for _ in range(300):
-        h.pump(0.02)
-        if dlg.setup is None:
-            break
+    done(dlg)
     assert dlg.ok and "b" in dlg.log.toPlainText(), dlg.step.text()
     assert QSettings("SketchMachine", "SketchMachine").value("whisper_python") == whisper_setup.venv_python()
     dlg.close()
     bad = whisper_setup.SetupDialog(h.w, python=sys.executable,
                                     plan=[("kaputt", [sys.executable, "-c", "import sys; sys.exit(3)"]), ok_plan[0]])
     bad._start()
-    for _ in range(300):
-        h.pump(0.02)
-        if bad.setup is None:
-            break
+    done(bad)
     assert not bad.ok and "kaputt" in bad.step.text() and bad.go.isEnabled(), bad.step.text()
     bad.close()
     none = whisper_setup.SetupDialog(h.w, python="")
@@ -594,20 +682,21 @@ def test_board_mark_image_into_the_note(h: H):
         pic.save(buf, "PNG")
         data = bytes(buf.data())
         name = hashlib.sha1(data).hexdigest()[:16] + ".png"
-        sc.assets[name] = data
-        sc.global_note.board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": name,
-                                           "caption": "Tank reference"}]}
-        line = sc.strokes[0].curves[0]
-        h.frame(np.vstack([line.points, [[0, 1, 0]]]))
+        notes.asset_stored(sc.core, name, data)
+        _project_board(h, {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": name,
+                                      "caption": "Tank reference"}]})
+        o, line = _first_line(sc)
+        pts = read.points(o, line)
+        h.frame(np.vstack([pts, [[0, 1, 0]]]))
         session = review.ReviewSession(h.w)
-        on_line = h.scr(line.points[2])
+        on_line = h.scr(pts[2])
         pos = {"p": h.v.mapToGlobal(on_line)}
         session.cursor = lambda: pos["p"]
         folder = session.start()
         h.pump(0.3)
         assert session.mark() == 1, "mark at the tank (line)"
         board = board_for(h.v)
-        board.open(h.v, sc.global_note.id)
+        board.open(h.v, _project(sc).id)
         h.pump(0.2)
         item = next(i for i in board.gscene.items() if isinstance(i, ImageItem))
         r = item.image_rect()
@@ -618,36 +707,79 @@ def test_board_mark_image_into_the_note(h: H):
         h.pump(0.1)
         _click(port, local)  # tool "Mark" is on
         h.pump(0.1)
-        assert len(sc.global_note.board["items"]) == 1, "the marking click moves and paints nothing on the board"
+        at2 = item.mapToScene(QPointF(r.left() + 0.7 * r.width(), r.top() + 0.3 * r.height()))
+        local2 = board.view.mapFromScene(at2)
+        pos["p"] = port.mapToGlobal(local2)
+        h.pump(0.1)
+        _click(port, local2)  # second click on the same picture
+        h.pump(0.1)
+        assert len(_project(sc).board["items"]) == 1, "the marking click moves and paints nothing on the board"
         t_end = session.elapsed()
         session.stop(transcribe=False)
         board.close_board()
         h.v.set_notes_mode(False)
         bm = [e for e in review.read_log(folder) if e["typ"] == "brettmarke"]
-        assert len(bm) == 1 and bm[0]["n"] == 2 and bm[0]["datei"] == name, bm
+        assert len(bm) == 2 and bm[0]["n"] == 2 and bm[1]["n"] == 3 and bm[0]["datei"] == name, bm
         u, v = bm[0]["uv"]
         assert abs(u - 0.25) < 0.03 and abs(v - 0.75) < 0.03, f"spot in the image {u}, {v}"
-        assert bm[0]["brett"] == sc.global_note.id and os.path.isfile(os.path.join(folder, bm[0]["bild"]))
+        assert bm[0]["brett"] == _project(sc).id and os.path.isfile(os.path.join(folder, bm[0]["bild"]))
         with open(os.path.join(folder, review.TRANSCRIPT), "w", encoding="utf-8") as f:
             json.dump({"language": "de", "model": "test", "segments": [
                 {"start": 0.0, "end": round(t_end, 2), "text": "Der Tank soll so aussehen wie hier."}]}, f)
         text = _call(h, server, "review_read")["content"][0]["text"]
         assert "BOARD MARK 2" in text and "Tank reference" in text and "project note" in text, text
+        assert "Board marks by picture" in text and "marks 2 @" in text and ", 3 @" in text, text
         assert _call(h, server, "review_note", mark=2, text="x")["isError"], "board mark is not a t"
-        n_assets = len(sc.assets)
-        r = _call(h, server, "review_note", mark=1, refs=[2], title="Tank",
+
+        def arrows(board_dict):
+            g = QGraphicsScene()
+            _populate(g, sc, board_dict)
+            out = [l for l in (board_links.stroke_link(g, s) for s in g.items() if isinstance(s, StrokeItem)) if l]
+            g.clear()
+            return out
+
+        n_assets = len(sc.core.objects[0].settings.get("assets") or {})
+        r = _call(h, server, "review_note", mark=1, refs=[2], images=[0.2], title="Tank",
                   text="Tank\n- Form wie auf dem Referenzfoto")
         assert not r["isError"], r
-        note = sc.notes[-1]
+        note = _notes(sc)[-1]
         imgs = [i for i in note.board["items"] if i["kind"] == "image"]
         assert len(imgs) == 2 and imgs[1]["file"] == name, imgs
-        assert len(sc.assets) == n_assets + 1, "only the 3D image is new, the reference image already exists"
-        assert len(sc.global_note.board["items"]) == 1, "stays on the project note"
-        g = QGraphicsScene()
-        _populate(g, sc, note.board)
-        links = [l for l in (board_links.stroke_link(g, s) for s in g.items() if isinstance(s, StrokeItem)) if l]
-        assert len(links) == 2, f"arrow to each image: {len(links)}"
-        g.clear()
+        assert len(sc.core.objects[0].settings.get("assets") or {}) == n_assets + 1, "only the 3D image is new, the reference image already exists"
+        assert len(_project(sc).board["items"]) == 1, "stays on the project note"
+        assert len(arrows(note.board)) == 2, "arrow to each image"
+        # two clicks on the same picture, each with its sentence: ONE copy, two texts, two arrows, no 3D view
+        r = _call(h, server, "review_note", refs=[{"mark": 2, "text": "Kante unten"},
+                                                  {"mark": 3, "text": "Luke oben"}],
+                  title="Tank 2", text="Tank\n- Details")
+        assert not r["isError"], r
+        assert "2 click(s) -> 2 arrow(s) on 1 picture(s)" in r["content"][0]["text"], r
+        note = _notes(sc)[-1]
+        imgs = [i for i in note.board["items"] if i["kind"] == "image"]
+        assert len(imgs) == 1 and imgs[0]["file"] == name, f"the picture once, no 3D view: {imgs}"
+        texts = [i["text"] for i in note.board["items"] if i["kind"] == "text"]
+        assert texts == ["Tank\n- Details", "Kante unten", "Luke oben"], texts
+        assert len(arrows(note.board)) == 2, "one arrow per click"
+        rects = [(i["x"], i["y"]) for i in note.board["items"] if i["kind"] == "text"]
+        assert len(set(rects)) == 3, f"texts do not lie on top of each other: {rects}"
+        # one statement clicked twice: ONE text with two arrows
+        r = _call(h, server, "review_note", refs=[{"marks": [2, 3], "text": "Fenster verzerrt"}],
+                  title="Fenster", text="Fenster\n- ungleich gross")
+        assert not r["isError"], r
+        note = _notes(sc)[-1]
+        texts = [i["text"] for i in note.board["items"] if i["kind"] == "text"]
+        assert texts == ["Fenster\n- ungleich gross", "Fenster verzerrt"], texts
+        assert len(arrows(note.board)) == 2, "one text, an arrow to each spot"
+        from sketch_machine.note_board import _distinct_spots
+        near = _distinct_spots([("a", (0.5, 0.5)), ("a", (0.52, 0.51)), ("b", (0.5, 0.5)), ("a", (0.9, 0.1))])
+        assert near == [("a", (0.5, 0.5)), ("b", (0.5, 0.5)), ("a", (0.9, 0.1))], near
+        # clicks on a picture of the board itself: annotated where it lies, nothing copied
+        r = _call(h, server, "review_note", note="project", refs=[{"mark": 2, "text": "Kante unten"}, 3],
+                  text="Referenz-Notizen")
+        assert not r["isError"], r
+        items = _project(sc).board["items"]
+        assert sum(1 for i in items if i["kind"] == "image") == 1, "no second copy on its own board"
+        assert len(arrows(_project(sc).board)) == 2, "two arrows onto the picture where it lies"
     finally:
         if board is not None and board.isVisible():
             board.close_board()
@@ -679,7 +811,8 @@ def test_arrow_follows_in_the_open_board(h: H):
     from sketch_machine.note_board import ArrowItem, ImageItem, StrokeItem, add_dictated_text
     note, board = _open_board(h)
     try:
-        h.v.scene.assets["ref.png"] = _png(200, 100)
+        notes.asset_stored(h.sc.core, "ref.png", _png(200, 100))
+        ka.done(h)
         board.gscene.clear()
         from sketch_machine.note_board import _populate
         _populate(board.gscene, h.v.scene, {"items": [
@@ -701,3 +834,100 @@ def test_arrow_follows_in_the_open_board(h: H):
         assert entry["pts"][-1] == [550.0, 625.0] and entry["arrow"] == {"to": "ref.png", "uv": [0.75, 0.25]}
     finally:
         _close(h, board)
+
+
+def _active(h):
+    """Key shortcuts of the window only fire in the active window (the test window lies off screen)."""
+    from PySide6.QtWidgets import QApplication
+    if not h.w.isActiveWindow():
+        h.w.activateWindow()
+        QApplication.setActiveWindow(h.w)
+        h.pump(0.05)
+    assert h.w.isActiveWindow()
+
+
+def test_redo_of_a_draft_from_everywhere(h: H):
+    """Felix' hand test 30.11.: a draft from review_note, Ctrl+Z takes it back – Ctrl+Shift+Z and Ctrl+Y bring it back,
+    wherever the focus lies: in the viewport, in the panel that shows the draft (it becomes empty on undo, the focus
+    leaves it), in the overlay board, in the toolbar. Undo and redo write no step of their own: afterwards the history
+    is exactly as long as before, nothing that only reloads or shows cleared redo. Second part: the draft went into
+    N1, whose large board is open while the toolbar has the focus – after Ctrl+Z the board shows N1 without the draft,
+    and closing it writes nothing (an outdated board brought the undone draft back and cleared redo)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QToolButton
+    from sketch_machine import brief
+    from sketch_machine.note_board import board_for
+    base, old = _setup(h)
+    server = mcp_server.Server(h.w, port=0).start()
+    board = board_for(h.v)
+    try:
+        sc = _scene(h)
+        folder, line, t_mark = _record(h, sc)
+        r = _call(h, server, "review_note", t=t_mark, text="Kante zu weich", title="Kante", quote="zu weich")
+        assert not r["isError"], r
+        draft = _notes(sc)[-1].id
+        steps = len(sc.core._undo)
+        h.v.set_notes_mode(True)
+        h.v.ws.active_note = draft
+        h.v._changed()
+        h.pump(0.2)
+        assert h.w.note_panel.note_id == draft, "the panel shows the draft"
+
+        def press(mods, key=Qt.Key_Z):
+            _active(h)
+            QTest.keyClick(QApplication.focusWidget() or h.w, key, mods)
+            h.pump(0.6)  # settle timers, ANSTOSS, panel reloads: everything that runs after the key
+            return read.note(sc, draft) is not None
+
+        toolbar_button = next(b for b in h.w.findChildren(QToolButton) if b.isVisible() and b.isEnabled())
+        places = [("viewport", lambda: h.v), ("panel", lambda: h.w.note_panel.view),
+                  ("overlay", lambda: (board.open(h.v, draft), board.view)[1]), ("toolbar", lambda: toolbar_button),
+                  ("toolbar, overlay open", lambda: (board.open(h.v, draft), toolbar_button)[1])]
+        for where, widget in places:
+            for redo_key in ((Qt.ControlModifier | Qt.ShiftModifier, Qt.Key_Z), (Qt.ControlModifier, Qt.Key_Y)):
+                _active(h)
+                widget().setFocus()
+                h.pump(0.1)
+                assert not press(Qt.ControlModifier), f"{where}: Ctrl+Z takes the draft back"
+                assert len(sc.core._redo) == 1, f"{where}: undo wrote nothing (redo is there)"
+                assert not board.isVisible(), f"{where}: the large board of the undone draft is closed"
+                assert press(*redo_key), f"{where}: redo {redo_key} brings the draft back"
+                assert len(sc.core._undo) == steps and not sc.core._redo, f"{where}: no step of its own"
+                h.v.ws.active_note = draft
+                h.v._changed()
+                h.pump(0.1)
+
+        n1 = _notes(sc)[0]
+        key = brief.index(sc)[1]["nid"][n1.id]
+        items = lambda: len(read.note(sc, n1.id).board.get("items", []))
+        before = items()
+        r = _call(h, server, "review_note", t=t_mark, text="Kante zu weich", quote="zu weich", note=key)
+        assert not r["isError"] and items() > before, r
+        steps = len(sc.core._undo)
+        board.open(h.v, n1.id)
+        toolbar_button.setFocus()
+        h.pump(0.1)
+        press(Qt.ControlModifier)
+        assert items() == before and len(sc.core._redo) == 1, "Ctrl+Z from the toolbar takes the draft out of N1"
+        assert board.isVisible() and board.loaded == (read.note(sc, n1.id).board or {}), "the board shows the core"
+        board.close_board()
+        h.pump(0.6)
+        assert items() == before and len(sc.core._redo) == 1, "closing the board wrote nothing"
+        press(Qt.ControlModifier, Qt.Key_Y)
+        assert items() > before and len(sc.core._undo) == steps and not sc.core._redo, "Ctrl+Y brings it back"
+        # the rule itself: a board that only shows writes nothing, even if it lags behind the core (nobody told it)
+        board.open(h.v, n1.id)
+        h.pump(0.05)
+        notes.set_values(sc.core, n1.id, board={})
+        sc.core.step()  # (no _changed: the board does not learn of it)
+        steps = len(sc.core._undo)
+        board.close_board()
+        assert len(sc.core._undo) == steps and items() == 0, "closing an outdated board wrote nothing"
+    finally:
+        if board.isVisible():
+            board.close_board()
+        h.v.set_notes_mode(False)
+        server.stop()
+        _restore(old)
+        shutil.rmtree(base, ignore_errors=True)

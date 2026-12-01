@@ -149,9 +149,35 @@ function Get-State {
       $open += "Unit $u is reported as finished but the engineer has not run for it: start ROLE: engineer UNIT: $u." }
   }
   # v4 #2: at study the engineer runs once per round, after the round QC
-  $rq = Join-Path $Work 'review\round_qc.md'
-  if ($Level -eq 'study' -and (Test-Path $rq) -and -not @($log | Where-Object { $_.role -eq 'engineer' -and $_.unit -eq 'ROUND' }).Count) {
+  $rq = Join-Path $Work ("review\round_qc_{0}.md" -f (RR))
+  if ($Level -eq 'study' -and (Test-Path $rq) -and -not @($log | Where-Object { $_.role -eq 'engineer' -and $_.unit -eq 'ROUND' -and $_.time -ge (Get-Item $rq).LastWriteTime.ToString('s') }).Count) {
     $open += "The round QC is written but the engineer has not run for this round: start ROLE: engineer UNIT: ROUND." }
+  # v5.5: the end of a round. Its round QC is due when every goal criterion of every unit has passed or is parked, or as
+  # soon as a round report exists; the hooks read the round QC's lines themselves; the report opens with the goal's state.
+  $goal = Read-Goal
+  $rrep = Join-Path $Work ("review\round_report_{0}.md" -f (RR))
+  $rq2 = Join-Path $Work ("review\round_qc_{0}_r2.md" -f (RR))
+  $qcf = @($rq2, $rq) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $goal.problems.Count) {
+    $allDone = -not $running.Count -and @($goal.criteria | ForEach-Object { $c = $_; $c.units | Where-Object { $gs = Goal-Status $log $_ $goal.since; $gs.last[$c.id] -ne 'PASS' -and -not (Is-Parked $goal $gs $c.id $_) } }).Count -eq 0
+    if (-not $qcf -and ($allDone -or (Test-Path $rrep))) {
+      $open += "ROUND END: every goal criterion has passed or is parked, or a round report exists - start ROLE: qc UNIT: ROUND for round $(RR) before the round is reported (rule 16)." }
+    elseif ($qcf) {
+      $res = Round-QcResult $goal $qcf $log
+      if ($res.missing.Count -and $qcf -eq $rq) {
+        $open += "ROUND END: the round QC $([IO.Path]::GetFileName($qcf)) has no line for " + ($res.missing -join ', ') + " - start ROLE: qc UNIT: ROUND again (every criterion and unit needs 'GOAL <id> <unit>: PASS|FAIL|PARKED')." }
+      elseif ($res.missing.Count) { }  # both round QCs used up: the status says so; the artist decides
+      elseif (-not (Test-Path $rrep)) { $open += "ROUND END: the round QC is done - write the round report $rrep, opening with $(if ($res.reached) { 'GOAL REACHED' } else { 'GOAL NOT REACHED - ' + ($res.notPass -join ', ') })." }
+      else {
+        $head = @([IO.File]::ReadAllLines($rrep) | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if (-not $head.Count -or $head[0] -notmatch '^\W*GOAL (REACHED|NOT REACHED)') { $open += "ROUND END: the round report $rrep must open with 'GOAL REACHED' or 'GOAL NOT REACHED - <criteria>' as the round QC found it (rule 16)." }
+        elseif ($head[0] -match '^\W*GOAL REACHED' -and -not $res.reached) { $open += "ROUND END: the round report says GOAL REACHED, but the round QC found " + ($res.notPass -join ', ') + ": open it with 'GOAL NOT REACHED - <criteria>' (rule 16)." }
+        elseif ($head[0] -match '^\W*GOAL NOT REACHED' -and $res.reached) { $open += "ROUND END: the round QC found every criterion passed: the round report opens with GOAL REACHED." }
+      }
+    }
+  } elseif (Test-Path $rrep) { $open += "ROUND END: a round report exists, but the goal of round $(RR) is not ready: " + ($goal.problems -join '; ') }
+  $ur = Unclosed-Round
+  if ($ur) { $open += "ROUND END: round $('{0:D2}' -f $ur) is not closed - start ROLE: qc UNIT: ROUND (it judges round $('{0:D2}' -f $ur) first), then write $(Round-File 'round_report' $ur), opening with its goal's state." }
   $veto = $null
   $lastFin = @($finished | Select-Object -Last 1)
   if ($lastFin.Count) {
@@ -181,6 +207,149 @@ function Missing-Readings($lv) {
   $rf = Join-Path $Work 'review\readings.md'
   $txt = if (Test-Path $rf) { Get-Content -Raw -Encoding UTF8 $rf } else { '' }
   @(Level-Keys $lv | Where-Object { $txt -notmatch ('(?im)^\s*[-*|]?\s*[`*]*' + $_ + '[`*]*\s*:\s*\S') })
+}
+
+
+# v5.5: the goal of each round. Closes three gaps: an artist's review goal that never became a checkable criterion, units
+# that drifted to easier work while the goal stayed open, and a round that ended without a round QC because the file of an
+# earlier round still existed. Round number = 1 + review round folders in the brief folder.
+# review/goal_RR.md: GOAL, OUTSIDE, UNITS, criteria rows "| G<n> | <priority> | <units or all> | <picture check> |
+# <camera and state> | <fails if> |", CONFIRMED (time of the artist's message that saw exactly this goal), PARKED lines.
+function Round-Dirs {
+  $rd = Join-Path $Brief 'review_rounds'
+  if (Test-Path $rd) { @(Get-ChildItem -Directory $rd | Where-Object { $_.Name -match '^review_\d+' } | Sort-Object Name) } else { @() }
+}
+function Round-No { 1 + @(Round-Dirs).Count }
+function RR { '{0:D2}' -f (Round-No) }
+# round r starts when review folder r-1 arrives (round 1 at the first export)
+function Round-Start([int]$r = (Round-No)) {
+  $d = @(Round-Dirs)
+  if ($r -gt 1 -and $d.Count -ge ($r - 1)) { $d[$r - 2].CreationTime.ToString('s') } else { '0000-00-00T00:00:00' }
+}
+function Goal-Path([int]$r = (Round-No)) { Join-Path $Work ("review\goal_{0:D2}.md" -f $r) }
+function Round-File([string]$kind, [int]$r) { Join-Path $Work ("review\{0}_{1:D2}.md" -f $kind, $r) }
+# the earliest earlier round that has a goal but no round QC or no round report: it is closed before the next goal holds
+function Unclosed-Round {
+  for ($r = 1; $r -lt (Round-No); $r++) {
+    if (-not (Test-Path (Goal-Path $r))) { continue }
+    $hasQc = (Test-Path (Round-File 'round_qc' $r)) -or (Test-Path (Join-Path $Work ("review\round_qc_{0:D2}_r2.md" -f $r)))
+    if (-not $hasQc -or -not (Test-Path (Round-File 'round_report' $r))) { return $r }
+  }
+  0
+}
+# what the artist confirms: GOAL, OUTSIDE, UNITS and the criteria rows, whitespace-normalised (PARKED and CONFIRMED excluded)
+function Goal-Hash([string[]]$lines) {
+  $keep = @($lines | Where-Object { $_ -match '^\s*(GOAL|OUTSIDE|UNITS)\s*:' -or $_ -match '^\s*\|\s*G\d+' } | ForEach-Object { ($_.Trim() -replace '\s+', ' ') })
+  $sha = [Security.Cryptography.SHA256]::Create()
+  ($sha.ComputeHash($Utf8.GetBytes(($keep -join "`n"))) | ForEach-Object { $_.ToString('x2') }) -join ''
+}
+# every artist message records the goal file as it stood at that moment (context hook)
+function Record-GoalSeen([string]$ts) {
+  $gp = Goal-Path
+  if (Test-Path $gp) { [IO.File]::AppendAllText((Join-Path $Gate 'goal_seen.tsv'), ("{0}`t{1}`t{2}`r`n" -f $ts, (RR), (Goal-Hash ([IO.File]::ReadAllLines($gp)))), $Utf8) }
+}
+function Empty-Fails([string]$s) {
+  $dash = '[-\.\s?' + [char]0x2013 + [char]0x2014 + [char]0x2026 + ']'
+  (-not $s) -or ($s -match ('^' + $dash + '*$')) -or ($s -match '^\s*(n/?a|none|tbd|todo|nothing|keine?)\s*\.?$')
+}
+function Read-Goal([int]$r = (Round-No)) {
+  $gp = Goal-Path $r; $rr = '{0:D2}' -f $r
+  $g = [pscustomobject]@{ path = $gp; round = $r; since = (Round-Start $r); problems = @(); criteria = @(); confirmed = ''; confirmText = ''; parked = @(); units = @(); hash = '' }
+  if ($r -eq (Round-No)) {
+    $ur = Unclosed-Round
+    if ($ur) { $g.problems += ("round $('{0:D2}' -f $ur) is not closed: its round QC (ROLE: qc UNIT: ROUND judges it first) and its report $(Round-File 'round_report' $ur) come before the goal of round $rr holds") }
+  }
+  if (-not (Test-Path $gp)) { $g.problems += "the goal of round $rr is missing: write $gp (conductor.md, 'Goal of a round') and have the artist confirm it"; return $g }
+  $lines = [IO.File]::ReadAllLines($gp)
+  $g.hash = Goal-Hash $lines
+  if (-not ($lines | Where-Object { $_ -match '^\s*GOAL:\s*\S' })) { $g.problems += 'no line GOAL: <the goal in one sentence, from the artist''s words>' }
+  $ul = @($lines | Where-Object { $_ -match '^\s*UNITS:\s*(.+)$' } | Select-Object -Last 1)
+  if ($ul.Count -and $ul[0] -match '^\s*UNITS:\s*(.+)$') { $g.units = @($Matches[1] -split '[,; ]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  if (-not $g.units.Count) { $g.problems += 'no line UNITS: <every unit of this round, comma separated> - a unit the goal needs counts even before it is started' }
+  foreach ($l in $lines) {
+    if ($l -match '^\s*\|\s*G\d+') {
+      if ($l -match '^\s*\|\s*(G\d+)\s*\|\s*(\d{1,3})\s*\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|') {
+        $id = $Matches[1].ToUpper(); $prio = [int]$Matches[2]; $check = $Matches[4].Trim(); $fails = $Matches[6].Trim()
+        $us = @($Matches[3] -split '[,; ]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($us -contains 'all') { $us = $g.units }
+        foreach ($u in $us) { if ($g.units -notcontains $u) { $g.problems += "criterion $id names unit $u, which is not in UNITS" } }
+        if (Empty-Fails $fails) { $g.problems += "criterion $id has no real 'fails if' - a criterion nothing can fail is no criterion" }
+        if (-not $us.Count) { $g.problems += "criterion $id names no unit" }
+        if (@($g.criteria | Where-Object { $_.id -eq $id }).Count) { $g.problems += "criterion $id appears twice" }
+        $g.criteria += [pscustomobject]@{ id = $id; prio = $prio; units = $us; check = $check; fails = $fails }
+      } else { $g.problems += "this criteria row cannot be read (six columns: id | priority number | units | picture check | camera and state | fails if): $($l.Trim())" }
+    }
+    if ($l -match '^\s*PARKED:\s*(G\d+)\s+([A-Za-z0-9_]+)') { $g.parked += [pscustomobject]@{ id = $Matches[1].ToUpper(); unit = $Matches[2] } }
+  }
+  if (-not $g.criteria.Count) { $g.problems += 'no criteria rows: | G1 | <priority> | <units or all> | <picture check> | <camera and state> | <fails if> |' }
+  $cl = @($lines | Where-Object { $_ -match '^\s*CONFIRMED:\s*(\S+)' } | Select-Object -Last 1)
+  if ($cl.Count -and $cl[0] -match '^\s*CONFIRMED:\s*(\S+)') { $g.confirmed = $Matches[1] }
+  if (-not $g.confirmed) { $g.problems += 'no line CONFIRMED: <time of the artist''s message that confirms this goal, as in review/gate/artist.log>' }
+  else {
+    $seen = Join-Path $Gate 'goal_seen.tsv'; $ok = $false; $atTime = $false
+    if (Test-Path $seen) { foreach ($l in [IO.File]::ReadAllLines($seen)) { $p = $l -split "`t"; if ($p.Count -ge 3 -and $p[0] -eq $g.confirmed) { $atTime = $true; if ($p[1] -eq $rr -and $p[2] -eq $g.hash) { $ok = $true } } } }
+    if (-not $ok) {
+      if (-not $atTime) { $g.problems += "CONFIRMED: $($g.confirmed) is not an artist message that saw this goal file - write the goal first, send it to the artist, then put the time of the artist's answer here" }
+      else { $g.problems += "the goal changed since the artist's message at $($g.confirmed): GOAL, OUTSIDE, UNITS and the criteria must be exactly what the artist saw - show the change and confirm again" }
+    } elseif ($g.confirmed -lt $g.since) { $g.problems += "CONFIRMED: $($g.confirmed) is older than round $rr" }
+    else {
+      $al = Join-Path $Gate 'artist.log'
+      if (Test-Path $al) {
+        $m = @(([IO.File]::ReadAllText($al) -split '(?m)^===== ') | Where-Object { $_.StartsWith($g.confirmed) } | Select-Object -Last 1)
+        if ($m.Count) { $b = ((($m[0] -split "`r?`n", 2)[1] + '') -replace '\s+', ' ').Trim(); if ($b.Length -gt 90) { $b = $b.Substring(0, 90) }; $g.confirmText = $b }
+      }
+    }
+  }
+  $g
+}
+function Covers($c, [string]$u) { $c.units -contains (Base-Unit $u) }
+# goal lines a unit's QC wrote since the goal was confirmed: "GOAL G1: PASS" / "GOAL G1 U1: FAIL - why" / "| GOAL G1 | PASS |".
+# The unit's latest QC report decides (a criterion it leaves out is open); FAILs are counted once per QC report.
+$GoalLineRe = '(?i)^\W*GOAL\s+(G\d+)(?:\s+([A-Za-z0-9][A-Za-z0-9_\-]*))?[\s*:|]{1,6}(PASS|FAIL|PARKED)\b'
+function Goal-Lines([string]$file, [string]$b) {
+  # -> hashtable id -> PASS/FAIL/PARKED for unit $b; a line naming another unit does not count; a FAIL beats a PASS
+  $r = @{}
+  foreach ($l in [IO.File]::ReadAllLines($file)) {
+    if ($l -match $GoalLineRe) {
+      $id = $Matches[1].ToUpper(); $tok = $Matches[2]; $v = $Matches[3].ToUpper()
+      if ($tok -and -not ($tok -eq $b -or $tok -like "$b-*")) { continue }
+      if ($r[$id] -ne 'FAIL') { $r[$id] = $v }
+    }
+  }
+  $r
+}
+function Goal-Status($log, [string]$u, [string]$since) {
+  $b = Base-Unit $u; $last = @{}; $fails = @{}
+  $qs = @($log | Where-Object { $_.role -eq 'qc' -and $_.unit -ne 'ROUND' -and $_.iter -ne 'TARGETS' -and (Base-Unit $_.unit) -eq $b -and $_.time -ge $since })
+  $files = @()
+  foreach ($q in $qs) { foreach ($f in @((Join-Path $Iter ($q.iter + '_qc.md')), (Join-Path $Iter ($q.iter + '_qc_r2.md')))) { if ((Test-Path $f) -and $files -notcontains $f) { $files += $f } } }
+  foreach ($f in $files) { $gl = Goal-Lines $f $b; foreach ($k in @($gl.Keys)) { if ($gl[$k] -eq 'FAIL') { $fails[$k] = 1 + [int]$fails[$k] } } }
+  if ($files.Count) { $lastF = $files | Sort-Object { (Get-Item $_).LastWriteTime } | Select-Object -Last 1; $last = Goal-Lines $lastF $b }
+  [pscustomobject]@{ last = $last; fails = $fails }
+}
+function Is-Parked($g, $gs, [string]$id, [string]$u) {
+  (@($g.parked | Where-Object { $_.id -eq $id -and $_.unit -eq (Base-Unit $u) }).Count -gt 0) -and ([int]$gs.fails[$id] -ge 2)
+}
+# the round QC's lines "GOAL G1 U1: PASS|FAIL|PARKED": the hooks derive the result themselves, never from VERDICT alone
+function Round-QcResult($g, [string]$file, $log) {
+  $got = @{}
+  foreach ($l in [IO.File]::ReadAllLines($file)) {
+    if ($l -match '(?i)^\W*GOAL\s+(G\d+)\s+([A-Za-z0-9][A-Za-z0-9_\-]*)[\s*:|]{1,6}(PASS|FAIL|PARKED)\b') {
+      $k = "$($Matches[1].ToUpper()) $(Base-Unit $Matches[2])"
+      if ($got[$k] -ne 'FAIL') { $got[$k] = $Matches[3].ToUpper() } }
+  }
+  $missing = @(); $notPass = @()
+  foreach ($c in $g.criteria) {
+    foreach ($u in $c.units) {
+      $k = "$($c.id) $u"
+      if (-not $got.ContainsKey($k)) { $missing += $k; continue }
+      if ($got[$k] -ne 'PASS') { $notPass += "$k $($got[$k])"; continue }
+      # a round-QC PASS counts only where the unit's own latest QC passed it too (a unit never built cannot pass)
+      $gs = Goal-Status $log $u $g.since
+      if ($gs.last[$c.id] -ne 'PASS') { $notPass += "$k (no unit QC PASS)" }
+    }
+  }
+  [pscustomobject]@{ missing = $missing; notPass = $notPass; reached = (-not $missing.Count -and -not $notPass.Count) }
 }
 
 # v4 #9: plan usage written by the status line (hooks/statusline.sh), else once by hand: "weekly=<n> 5h=<n> time=<iso>"
@@ -213,6 +382,23 @@ function Status-Text($st) {
   if ($st.running.Count) { $t += ($st.running | ForEach-Object { "- Builder iteration $($_.iter) (unit $($_.unit)) is running or has no report yet." }) }
   if ($st.open.Count) { $t += ($st.open | ForEach-Object { "- OPEN: $_" }) }
   if ($st.veto) { $t += "- VETO to fix: $($st.veto)" }
+  # v5.5: the round and its goal, every time
+  $goal = Read-Goal
+  if ($goal.problems.Count) { $t += "- ROUND $(RR) GOAL: not ready - " + ($goal.problems -join '; ') + '. No builder starts until the artist confirms the goal (rule 16).' }
+  else {
+    $t += "- ROUND $(RR) GOAL ($([IO.Path]::GetFileName($goal.path)), confirmed by the artist's message at $($goal.confirmed): '$($goal.confirmText)'):"
+    $built = @($st.builders | ForEach-Object { Base-Unit $_.unit } | Select-Object -Unique)
+    foreach ($c in ($goal.criteria | Sort-Object prio)) {
+      $parts = @($c.units | ForEach-Object {
+        $uu = $_
+        $gs = Goal-Status $st.log $uu $goal.since
+        $v = if ($gs.last[$c.id]) { $gs.last[$c.id] } elseif ($built -contains $uu) { 'open' } else { 'NOT STARTED' }
+        if (Is-Parked $goal $gs $c.id $uu) { $v = 'PARKED' }
+        elseif (@($goal.parked | Where-Object { $_.id -eq $c.id -and $_.unit -eq $uu }).Count) { $v += ' (PARKED line not valid yet: needs two failed QC reports)' }
+        "$uu $v" })
+      $t += "  $($c.id) (priority $($c.prio)) $($c.check): " + ($parts -join ', ')
+    }
+  }
   # v4 #7: changes made by a viewer since the artist's last message
   $vv = Join-Path $Gate 'viewer_veto.log'
   if (Test-Path $vv) {
@@ -350,13 +536,15 @@ switch ($Mode) {
     # these were logged as the artist's words)
     $p = if ($in -and $in.prompt) { [string]$in.prompt } else { '' }
     $isArtist = $p -and [string]$in.hook_event_name -eq 'UserPromptSubmit' -and -not $in.agent_id -and
-      $p -notmatch '^\s*<(task-notification|system-reminder|agent-message|teammate-message)' -and
+      $p -notmatch '^\s*<(task-notification|system-reminder|agent-message|teammate-message|cross-session-message|side-sessions-event|ci-monitor-event)' -and
       $p -notmatch '^\s*(\[usage-watcher\]|Usage watcher\b)'
     if ($isArtist) {
-      $entry = "===== {0}`r`n{1}`r`n" -f (Get-Date -Format 's'), $p
+      $ats = Get-Date -Format 's'
+      $entry = "===== {0}`r`n{1}`r`n" -f $ats, $p
       [IO.File]::AppendAllText((Join-Path $Gate 'artist.log'), $entry, $Utf8)
+      Record-GoalSeen $ats
       # v4 #3: SET: lines only from the artist's own message, never from a quoted message of another agent
-      if ($p -notmatch '<(task-notification|system-reminder|agent-message|teammate-message)') {
+      if ($p -notmatch '<(task-notification|system-reminder|agent-message|teammate-message|cross-session-message|side-sessions-event|ci-monitor-event)') {
         $setMsgs = @(Apply-Set $p)
         if ($setMsgs.Count) { Load-Conf }
       }
@@ -443,6 +631,25 @@ switch ($Mode) {
       'builder' {
         # pause set by the artist (PAUSE=<reason>, or SET: pause=<reason>): no new builder starts; checks of finished runs go on
         if ($C['PAUSE']) { & $deny ("Paused by the artist: " + $C['PAUSE'] + ". Start no builder. Finish the referee/QC of runs that ended, write the state, then wait for the artist.") }
+        # v5.5: every builder serves a criterion of this round's goal, confirmed by the artist, in priority order per unit
+        $goal = Read-Goal
+        if ($goal.problems.Count) { & $deny ("No builder without a confirmed goal for round $(RR) (rule 16, conductor.md 'Goal of a round'): " + ($goal.problems -join '; ') + ". Propose the goal to the artist and wait for the confirmation.") }
+        $serves = @()
+        if ($prompt -match '(?im)^\s*\**SERVES:\s*\**\s*([^\r\n]+)') { $serves = @([regex]::Matches($Matches[1], 'G\d+', 'IgnoreCase') | ForEach-Object { $_.Value.ToUpper() }) }
+        if (-not $serves.Count) { & $deny ("Name the goal criterion this run serves: a line SERVES: G<n> (from $($goal.path)). Work outside the round's goal needs the artist's word: propose it, and it becomes a criterion once the artist confirms it.") }
+        if ($serves.Count -gt 1) { & $deny "A builder run serves exactly one goal criterion (SERVES: G<n>), not $($serves -join ', ')." }
+        if ($goal.units -notcontains (Base-Unit $unit)) { & $deny "Unit $(Base-Unit $unit) is not in this round's goal (UNITS: $($goal.units -join ', ')). A new unit needs the artist's word: propose it, then confirm the goal again." }
+        $byId = @{}; foreach ($c in $goal.criteria) { $byId[$c.id] = $c }
+        foreach ($s in $serves) {
+          if (-not $byId.ContainsKey($s)) { & $deny "SERVES: $s is not a criterion of $($goal.path)." }
+          if (-not (Covers $byId[$s] $unit)) { & $deny "Criterion $s does not cover unit $unit (its units: $($byId[$s].units -join ', ')). Serve a criterion of this unit." }
+        }
+        $minP = $byId[$serves[0]].prio
+        $gs = Goal-Status $st.log $unit $goal.since
+        # at scout the unit QC comes only at the unit's end (levels.md): the order of priorities is the task's, not the hooks'
+        $block = @(if ($Level -ne 'scout') { $goal.criteria | Where-Object { $_.prio -lt $minP -and (Covers $_ $unit) -and $gs.last[$_.id] -ne 'PASS' -and -not (Is-Parked $goal $gs $_.id $unit) } })
+        if ($block.Count) {
+          & $deny ("Unit $(Base-Unit $unit) has not passed the higher-priority goal criteria " + (($block | ForEach-Object { "$($_.id) (priority $($_.prio): $($_.check))" }) -join '; ') + ". Serve them first. A criterion counts as passed when the unit's latest QC wrote 'GOAL <id>: PASS'; after two QC reports with 'GOAL <id>: FAIL' it may be parked with a line 'PARKED: <id> <unit> - <why>' in the goal file, and it heads the artist's list.") }
         # packages: UNIT <unit>-<package> (e.g. U45-hda, U45-kit) are parallel parts of one unit
         $isPkg = $unit -match '^([A-Za-z0-9_]+)-(.+)$'
         $baseUnit = if ($isPkg) { $Matches[1] } else { $unit }
@@ -600,12 +807,19 @@ switch ($Mode) {
           # round QC: checks the whole goal against the done criteria (project document, goal)
           if (-not $st.finished.Count) { & $deny 'Round QC needs at least one finished builder run.' }
           if ($st.running.Count) { & $deny "Builder iteration $($st.running[0].iter) is still running; the round QC checks a finished state." }
-          if ($st.open.Count) { & $deny ("Open obligations first: " + ($st.open -join ' ')) }
-          $r1 = Join-Path $Work 'review\round_qc.md'; $r2 = Join-Path $Work 'review\round_qc_r2.md'
+          $opn = @($st.open | Where-Object { $_ -notlike 'ROUND END:*' })
+          if ($opn.Count) { & $deny ("Open obligations first: " + ($opn -join ' ')) }
+          # v5.5: one round QC per round, named by the round number (a file of an earlier round never counts)
+          $tr = Unclosed-Round; if (-not $tr) { $tr = Round-No }
+          $goal = Read-Goal $tr
+          $gprob = @($goal.problems | Where-Object { $_ -notlike 'round * is not closed*' })
+          if ($gprob.Count) { & $deny ("The round QC judges the confirmed goal of round $('{0:D2}' -f $tr): " + ($gprob -join '; ')) }
+          $r1 = Round-File 'round_qc' $tr; $r2 = Join-Path $Work ("review\round_qc_{0:D2}_r2.md" -f $tr)
           $target = if (-not (Test-Path $r1)) { $r1 } elseif (-not (Test-Path $r2)) { $r2 } else { $null }
-          if (-not $target) { & $deny 'Two round QCs are done (rule 15): the artist decides.' }
+          if (-not $target) { & $deny 'Two round QCs of this round are done (rule 15): the artist decides.' }
           $itNo = 'ROUND'
-          $gateText = "GATE: you are the round QC. Check the whole goal against the done criteria in the project document: every work-list line of the goal, the last QC of every unit, open vetoes, the list for the artist. Write your report to $target; first line VERDICT: PASS or VERDICT: VETO - <criterion that fails>."
+          $crit = ($goal.criteria | ForEach-Object { "$($_.id) [units: $($_.units -join ', ')] $($_.check) - fails if $($_.fails)" }) -join ' | '
+          $gateText = "GATE: you are the round QC of round $('{0:D2}' -f $tr). Judge the goal in $($goal.path) on pictures, criterion by criterion and unit by unit: $crit. Write one line per criterion and listed unit, also for units that were never started: 'GOAL <id> <unit>: PASS', 'GOAL <id> <unit>: FAIL - <why, picture>' or 'GOAL <id> <unit>: PARKED - <why>'. A criterion without its picture evidence is FAIL, never PASS. The hooks read these lines, not the verdict. Also check open vetoes and the list for the artist. Write your report to $target; first line 'VERDICT: PASS' only when every line is PASS, else 'VERDICT: GOAL NOT REACHED - <criteria>'."
         } elseif ($stageName -eq 'targets') {
           # v4 #14: picture targets at unit start (study, final)
           if ($Level -eq 'scout') { & $deny 'At level scout there are no picture targets (levels.md). Start QC only for the check before showing.' }
@@ -625,12 +839,16 @@ switch ($Mode) {
           $target = if (-not (Test-Path $f1)) { $f1 } elseif ($maxQc -ge 2 -and -not (Test-Path $f2)) { $f2 } else { $null }
           if (-not $target) { & $deny "$maxQc QC round(s) for iteration $itNo are done (rule 15, level $Level): work goes on anyway - fix a real problem in the next builder run and list open points for the artist's next review." }
           $gateText = "GATE: you are QC for unit $unit, state of builder iteration $itNo. Builder report: $(BuilderReport $itNo). Picture targets: $(Join-Path $Units "$($unit)_targets.md"). Write your report to $target."
+          # v5.5: every unit QC also judges the round goal for its unit
+          $goal = Read-Goal
+          $mine = @($goal.criteria | Where-Object { Covers $_ $unit })
+          if ($mine.Count) { $gateText += " ROUND GOAL ($($goal.path)): for every criterion that covers this unit write one line 'GOAL <id>: PASS' or 'GOAL <id>: FAIL - <why, picture>', judged on the unit as it stands, not only on this run's change: " + (($mine | ForEach-Object { "$($_.id) $($_.check) - fails if $($_.fails)" }) -join ' | ') + ". Without its picture evidence a criterion is FAIL." }
         }
       }
       'engineer' {
         if ($unit -eq 'ROUND') {
-          $rq = Join-Path $Work 'review\round_qc.md'
-          if (-not (Test-Path $rq)) { & $deny 'The engineer of the round runs after the round QC (review/round_qc.md).' }
+          $rq = Join-Path $Work ("review\round_qc_{0}.md" -f (RR))
+          if (-not (Test-Path $rq)) { & $deny "The engineer of the round runs after the round QC of this round ($rq)." }
           $rep = $rq
         } else {
           $rep = Join-Path $Units "$($unit)_report.md"

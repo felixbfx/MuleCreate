@@ -1,6 +1,8 @@
 """Free mode (Q): strokes between points in space."""
 from .common import *  # noqa: F401,F403
 from ..i18n import tr
+from ..core import read, model
+from ..core.tool import node
 
 
 MULTI_FRAME = (230, 165, 60)  # frame in multi mode (amber, dashed)
@@ -8,19 +10,27 @@ MULTI_FRAME = (230, 165, 60)  # frame in multi mode (amber, dashed)
 
 class FreeDrawMixin:
     # --- Free mode (Q): draw without a plane, attached to existing things ---
+    def set_snap_backdrop(self, on):
+        """Magnet: also snap to the backdrop (only the position, no connection)."""
+        self.ws.snap_backdrop = bool(on)
+        self.ws.points_cache = None
+        self.notify(tr("Magnet: also snaps to the backdrop (position only, no connection)") if on
+                    else tr("Magnet: snaps only to edited objects"))
+        self.update()
+
     def set_magnet(self, on):
         self.ws.magnet = on
         self._snap_dot = None
-        self.notify(tr("Magnet an: Strichanfang und -ende rasten an Linien ein") if on
-                    else tr("Magnet aus: frei zeichnen, nichts rastet ein"))
+        self.notify(tr("Magnet on: stroke start and end snap to lines") if on
+                    else tr("Magnet off: draw freely, nothing snaps"))
         self.toggles_changed.emit()
         self._changed()
 
     def set_free_draw(self, on):
         self.free_draw = on
         self._free_hover = None
-        self.notify(tr("Frei-Modus an: an einer Linie oder auf einer Fläche ansetzen und in der Blickebene weiterzeichnen")
-                    if on else tr("Frei-Modus aus: gezeichnet wird wieder auf der aktiven Fläche"))
+        self.notify(tr("Free mode on: start on a line or a surface and keep drawing in the view plane")
+                    if on else tr("Free mode off: draws on the active surface again"))
         self.toggles_changed.emit()
         self._changed()
 
@@ -29,12 +39,30 @@ class FreeDrawMixin:
         return self.free_draw and not self.select_mode and not self.notes_mode and self.ws.draw_tool in ("pen", "brush")
 
     def _snap_points(self):
-        """All points (N,3): line ends, corners and inserted points; cached until _changed."""
-        cache = self.ws.points_cache
-        if cache is None or cache[0] is not self.scene:
-            pts = [c.points[k] for c in self._visible_curves() for k in components.knots(c)]
-            cache = self.ws.points_cache = (self.scene, np.array(pts) if pts else np.zeros((0, 3)))
-        return cache[1]
+        """All points the magnet snaps to (N,3), in the world: line ends, corners and inserted points of the shown
+        lines of the edited objects (with ws.snap_backdrop, or if none is edited: of all) - per line and knot one (a
+        point several lines share appears once per line, its ring is drawn as often). The same array as long as the
+        core is the same state and the same is shown."""
+        core, ws = self.scene.core, self.ws
+        lv = ws.layers_visible
+        key = (self._snap_key(), bool(lv["lines"]), bool(lv["brush"]))
+        cache = ws.points_cache
+        if cache is None or cache[0] is not core or cache[1] != core.rev or cache[3] != key:
+            editing = None if ws.snap_backdrop else self._active_strokes()
+            hidden = self._hidden_ids()
+            show = (bool(lv["lines"]), bool(lv["brush"]))
+            parts = []
+            for o in core.objects.values():
+                if o.kind != "lines" or o.id in hidden or (editing and o.id not in editing) or not o.geo.lines:
+                    continue
+                # rows of the point table at the knots of the shown lines (derived at the lines of the block)
+                rows = model.derived(o.geo.lines, ("anzeige.knoten", *show), (o.geo.lines,), lambda o=o: np.array(
+                    [int(ln.idx[k]) for ln in o.geo.lines
+                     if show[ln.data.get("style") == "brush"] and not ln.data.get("hidden") for k in node(ln)], np.intp))
+                if len(rows):
+                    parts.append(o.world()[rows])
+            cache = ws.points_cache = (core, core.rev, np.vstack(parts) if parts else np.zeros((0, 3)), key)
+        return cache[2]
 
     def _free_point_snap(self, pos):
         """Point (end, corner, inserted point) under the cursor, at any depth - the nearest one on
@@ -60,12 +88,12 @@ class FreeDrawMixin:
         eye, view = self.cam.eye, -self.cam.back
         best = None
         on_line = False
-        curve, point = self._curve_under(pos, PICK_PX)
-        if curve is not None:
+        line, point = self._curve_under(pos, PICK_PX)
+        if line is not None:
             best = ((point - eye) @ view, point)
             on_line = True
         surface, hit, _ = self._mesh_under(pos)  # surface (or mesh) under the cursor
-        if hit is not None and isinstance(surface, SurfaceObject):
+        if hit is not None and read.kind(self.scene.core, surface) == "surface":
             depth = (hit - eye) @ view
             if best is None or depth < best[0] - 1e-6:
                 best, on_line = (depth, hit), False
@@ -73,8 +101,9 @@ class FreeDrawMixin:
         return (point, on_line) if with_kind else point
 
     def _begin_free(self, anchor):
-        """Activate an imaginary plane facing the camera through the start point for this stroke."""
-        self._free_saved = (self.scene.active_plane, self.scene.active_mesh, self.ws.multi_mode)
+        """Lay an imagined plane facing the camera through the start point for this stroke: it is drawn on until the
+        stroke ends (_draw_plane; not in the scene, the handling of the session stays as it is)."""
+        self._free_multi = self.ws.multi_mode
         u, v = self.cam.right.copy(), self.cam.up.copy()
         if getattr(self.ws, "free_upright", False):
             # upright plane (right-click toggle): vertical, turned to the camera - up then really means
@@ -82,14 +111,12 @@ class FreeDrawMixin:
             flat = np.array([u[0], 0.0, u[2]])
             if abs(float(self.cam.back[1])) < 0.85 and np.linalg.norm(flat) > 0.2:  # steep from above: edge-on, as before
                 u, v = flat / np.linalg.norm(flat), np.array([0.0, 1.0, 0.0])
-        self.scene.active_plane = Plane("Frei", anchor.copy(), u, v, 1e5, 1e5)
-        self.scene.active_mesh = None
+        self._free_plane = read.virtual_plane(anchor, u, v, 1e5, "Frei")
         self.ws.multi_mode = False
 
     def _end_free(self):
-        if self._free_saved is not None:
-            self.scene.active_plane, self.scene.active_mesh, self.ws.multi_mode = self._free_saved
-            self._free_saved = None
+        if self._free_plane is not None:
+            self._free_plane, self.ws.multi_mode = None, self._free_multi
         self._free_start = None
 
     def _free_end_snap(self, pos):
@@ -99,8 +126,8 @@ class FreeDrawMixin:
         point = self._free_point_snap(pos)  # corners and inserted points become real nodes when snapping
         if point is not None:
             return point, True
-        curve, point = self._curve_under(pos, SNAP_PX)
-        return (point, True) if curve is not None else (None, False)
+        line, point = self._curve_under(pos, SNAP_PX, snap=True)
+        return (point, True) if line is not None else (None, False)
 
     def _free_span(self, points, target):
         """Free stroke with snapped end: lay it on the plane through start and target point that faces

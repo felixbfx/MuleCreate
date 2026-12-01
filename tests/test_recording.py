@@ -12,6 +12,7 @@ from PySide6.QtWebSockets import QWebSocketServer
 from PySide6.QtWidgets import QLineEdit
 
 from tests.harness import H
+from sketch_machine.core import read
 from sketch_machine import recorder
 
 
@@ -184,7 +185,7 @@ def test_pinned_shows_global_note_while_drawing(h: H):
     w._set_note_scope("global")
     h.draw_mode()
     h.pump(0.05)
-    assert w.note_panel.note_id == w.viewport.scene.global_note.id
+    assert w.note_panel.note_id == read.PROJECT_NOTE
     w._set_note_scope("local")
     w.set_note_pinned(False)
     h.pump(0.05)

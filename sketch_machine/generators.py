@@ -1,32 +1,58 @@
-"""Generators (symmetry, array): instances of the objects below them – display and export only, until converted.
+"""Generators (symmetry, array): instances of the objects below them - display and export only, until converted.
 
-Only the children and the generator's settings are stored. What it produces is a list of copies;
+A generator is a core object of the kind "null" (settings["kind"]: "symmetry" / "array"; "instance": instances.py). Only
+the children and the generator's settings are stored. What it produces is a list of copies;
 each copy is a sequence of operations on the world geometry of a child:
   ("clip", n, o)  cut off everything on the side n·(x-o) < 0 (symmetry: the mirror side)
   ("xform", M)    apply 4x4 matrix (mirroring, array copy)
 Nested (symmetry in array, array in array ...) the sequences are chained: first those of the inner
-generator, then those of the outer – so each generator acts on the finished result of the generators below it.
+generator, then those of the outer - so each generator acts on the finished result of the generators below it.
 
 A sequence without "xform" is the original itself (for symmetry: cut at the plane); it keeps its id.
-Every other copy gets its own fixed display id (vid) – for the coverage map: lines belong to the copy
+Every other copy gets its own fixed display id (vid) - for the coverage map: lines belong to the copy
 of their surface that has the same sequence.
+
+Everything here reads the core (core.model.Scene): a null's place is its transform, its settings settings["params"]
+(core/read/hierarchy.py: null_kind, null_parameter).
 """
 import itertools
 
 import numpy as np
 
-from .scene import SYMMETRY_PLANES, NullObject
+NULL_KINDS = ("null", "symmetry", "array", "instance")
+GENERATOR_KINDS = ("symmetry", "array")  # produce copies of what lies below them
+# "instance": shows another object or a group once more, with its own transform (instances.py)
+SYMMETRY_PLANES = {"zy": 0, "xz": 1, "xy": 2}  # mirror plane (local) -> axis along which to mirror
 
 CLIP_EPS = 1e-7  # this close to the mirror plane a point counts as on it (stays)
 _vid_counter = itertools.count(8_000_000)  # display ids of the copies: separate from the object ids, exact as float32
 _VIDS = {}
 
 
+def default_params(kind):
+    """Settings of a new generator (symmetry: mirror plane and kept side; array: see arrays.py)."""
+    if kind == "symmetry":
+        return {"plane": "zy", "side": 1}
+    if kind == "instance":
+        return {"source": None, "scale": 1.0}
+    if kind == "array":
+        return {"mode": "radial", "count": 6, "angle": 360.0, "offset": [1.0, 0.0, 0.0], "path": None, "up": None,
+                "spin": 0.0, "rand_rot": 0.0, "rot_axes": [True, True, True], "rand_off": 0.0,
+                "off_axes": [True, True, True], "seed": 1}
+    return {}
+
+
+def _read():
+    from .core import read  # (core/read.py reads the constants above)
+    return read
+
+
 def mirror_plane(null):
     """(Normal, point) of the mirror plane of a symmetry in world coordinates; the normal points to the kept side."""
-    n = null.axes[:, SYMMETRY_PLANES.get(null.params.get("plane", "zy"), 0)].astype(float)
+    prm = _read().null_parameter(null)
+    n = np.array(null.transform.axes[:, SYMMETRY_PLANES.get(prm.get("plane", "zy"), 0)], float)
     n = n / max(float(np.linalg.norm(n)), 1e-12)
-    return n * (1.0 if null.params.get("side", 1) >= 0 else -1.0), null.origin.astype(float)
+    return n * (1.0 if prm.get("side", 1) >= 0 else -1.0), np.array(null.transform.t, float)
 
 
 def reflection(n, o):
@@ -41,41 +67,92 @@ def reflection(n, o):
 def is_on(null):
     """Generator switched on (outliner switch)? Off: it cuts and multiplies nothing, its content stays as it
     is – like a plain null."""
-    return bool(null.params.get("on", True))
+    return bool(_read().null_parameter(null).get("on", True))
 
 
-def generator_copies(scene, null):
+def generator_copies(core, null):
     """[(key, operations)] of a generator – the first copy is always the original (without xform)."""
+    kind = _read().null_kind(null)
     if not is_on(null):
         return [((null.id, 0), ())]
-    if null.kind == "symmetry":
+    if kind == "symmetry":
         n, o = mirror_plane(null)
         clip = ("clip", n, o)
         return [((null.id, 0), (clip,)), ((null.id, 1), (clip, ("xform", reflection(n, o))))]
-    if null.kind == "array":
+    if kind == "array":
         from . import arrays
-        mats = arrays.matrices(scene, null)
+        mats = arrays.matrices(core, null)
         return [((null.id, 0), ())] + [((null.id, k), (("xform", m),)) for k, m in enumerate(mats[1:], start=1)]
     return [((null.id, 0), ())]
 
 
-def copies_by_object(scene):
-    """{id of an object: [(key, operations)]} for all objects under at least one generator (strokes,
-    surfaces, meshes). If an object is missing, it is drawn as it is. Hidden generators produce nothing –
-    they are hidden together with everything below."""
+def copies_by_object(core):
+    """{id: [(key, operations)]} for all objects under at least one generator or shown again by an instance: line
+    objects and meshes – and the surfaces of a line object (they go with it: the same sequences under their own id).
+    If an object is missing, it is drawn as it is. Hidden generators produce nothing – they are hidden together
+    with everything below."""
+    read = _read()
     gens = {}
     out = {}
-    for obj in scene.strokes + scene.surfaces + scene.meshes:
-        chain = [n for n in scene.ancestors(obj) if n.kind != "null"]
-        if not chain:
-            continue
+
+    def chained(chain):
         seqs = [((), ())]
         for null in chain:  # the inner generator first
             if null.id not in gens:
-                gens[null.id] = generator_copies(scene, null)
+                gens[null.id] = generator_copies(core, null)
             seqs = [(key + (gk,), ops + gops) for key, ops in seqs for gk, gops in gens[null.id]]
-        out[obj.id] = seqs
+        return seqs
+
+    nulls = [o for o in core.objects.values() if o.kind == "null"]
+    if not any(read.null_kind(n) != "null" for n in nulls):
+        return out
+    for obj in core.objects.values():
+        if obj.kind not in ("lines", "mesh"):
+            continue
+        chain = [n for n in read.ancestors(core, obj.id) if read.null_kind(n) in GENERATOR_KINDS]
+        if not chain:
+            continue
+        out[obj.id] = chained(chain)
+    if any(read.null_kind(n) == "instance" for n in nulls):
+        # Instances (instances.py): the source once more, with the transform of the instance - as a further copy beside what
+        # the generators supply. The original (without a generator: the empty sequence) stays the first.
+        from . import instances
+
+        def between(node, until):
+            chain = []
+            for n in read.ancestors(core, node.id):
+                if read.null_kind(n) in GENERATOR_KINDS:
+                    chain.append(n)
+                if until is not None and n is until:
+                    break
+            return chained(chain)
+
+        for oid, extra in instances.copies(core, between).items():
+            out.setdefault(oid, [((), ())]).extend(extra)
+    for oid in list(out):
+        o = core.objects[oid]
+        if o.kind == "lines":
+            for fl in o.surfaces:
+                out[fl.id] = out[oid]
     return out
+
+
+def in_object_space(ops, frame):
+    """The same operations for geometry given RELATIVE to an object with the 4x4 frame (local -> world): what they do
+    in the world, expressed in the object's own coordinates (clip plane and matrices taken into the object). The
+    result of applying them stands relative to the object again - its transform puts it into the world like the original.
+    If generator and object move together, these operations stay the same: nothing has to be cut or copied anew."""
+    frame = np.asarray(frame, float)
+    inv = np.linalg.inv(frame)
+    a = frame[:3, :3]
+    out = []
+    for op in ops:
+        if op[0] == "clip":
+            n = a.T @ np.asarray(op[1], float)
+            out.append(("clip", n / max(float(np.linalg.norm(n)), 1e-300), inv[:3, :3] @ np.asarray(op[2], float) + inv[:3, 3]))
+        else:
+            out.append(("xform", inv @ np.asarray(op[1], float) @ frame))
+    return tuple(out)
 
 
 def is_original(ops):
@@ -177,16 +254,26 @@ def transform_points(points, m):
     return np.asarray(points, float) @ m[:3, :3].T + m[:3, 3]
 
 
+def transform_normals(normals, m):
+    """Normals (N, 3) with the linear part of m: with the inverse transpose, length as before (like
+        Transform.direction). For rotation and mirroring this is the same as the matrix itself; in the coordinates of a
+        stretched object (in_object_space: inv × M × transform) it is not - there the normal would otherwise stand askew to the surface
+        (audit G2, K5)."""
+    n = np.asarray(normals, float)
+    out = n @ np.linalg.inv(m[:3, :3])
+    return out * (np.linalg.norm(n, axis=-1, keepdims=True) / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-300))
+
+
 def apply_polyline(points, ops, extra=(), normal_slots=()):
     """Operations on a polyline: [(points, extras)]. normal_slots: indices of the extras that are directions
-    (normals – rotate/mirror along, without offset)."""
+    (normals – rotate/mirror along, without offset; transform_normals)."""
     pieces = [(np.asarray(points, float), tuple(extra))]
     for op in ops:
         if op[0] == "clip":
             pieces = [q for p, ex in pieces for q in clip_polyline(p, op[1], op[2], ex)]
         else:
             m = op[1]
-            pieces = [(transform_points(p, m), tuple(e @ m[:3, :3].T if k in normal_slots else e
+            pieces = [(transform_points(p, m), tuple(transform_normals(e, m) if k in normal_slots else e
                                                      for k, e in enumerate(ex))) for p, ex in pieces]
     return pieces
 
@@ -270,7 +357,3 @@ class LRU:
         while len(self.data) > self.size:
             self.data.popitem(last=False)
         return value
-
-
-def descendants_of_generator(scene, null):
-    return [o for o in scene.descendants(null) if not isinstance(o, NullObject)]

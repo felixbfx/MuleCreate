@@ -12,7 +12,7 @@ The artist sets `LEVEL` in gate.conf, or by a message line `SET: level=<scout|st
 | Picture targets (QC) | none | 1 per hero view | up to 3 per hero view |
 | Sketch overlay (rule 10) | none; departures allowed as named variants (`DEPART:`) | hero cameras + 3 orthos: builder before publishing, QC at every check | as study, plus the control cameras; surface quality on tier A |
 | Referee | once per unit, over all its runs | after every builder run | after every builder run |
-| QC | once per unit, at its end, before showing | at unit end and before showing, 1 round | at unit end and before showing, up to 2 rounds (rule 15) |
+| QC | once per unit, at its end, before showing (so the priority order of the goal is kept by the main chat, not gated) | at unit end and before showing, 1 round | at unit end and before showing, up to 2 rounds (rule 15) |
 | Veto counts | broken or missing in a hero view | floating, broken, obvious intersection, a drawn line clearly off in a hero view | everything in rule 4, in hero and control cameras |
 | Collisions | ignored | hero views, rest state | as the key `collision` says |
 | Engineer | none | once per round | after every unit |

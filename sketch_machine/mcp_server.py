@@ -11,29 +11,39 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import keymap
 from .i18n import tr
+from .core import read
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, Signal
 
 PORT = 8770
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # the newest first
 IMAGE_MAX = 1568
 MOMENT_MAX = 800  # review_moment for checking: about a quarter of the image tokens; detail=true full size
+REFS_MAX = 40  # board-picture clicks per review draft (each picture lands only once, the clicks become arrows)
+_REF_ITEM = {"oneOf": [
+    {"type": "integer"},
+    {"type": "object", "properties": {"mark": {"type": "integer"},
+                                      "marks": {"type": "array", "items": {"type": "integer"}},
+                                      "text": {"type": "string"}},
+     "additionalProperties": False}]}
 
+READ_ONLY = {"readOnlyHint": True}  # (MCP) reads the scene only – runs right away, also in the middle of a drag
 TOOLS = [
-    {"name": "scene_brief",
+    {"name": "scene_brief", "annotations": READ_ONLY,
      "description": "The sketch currently open in Mule, as a Sketch Brief in markdown (live – not the last "
                     "export): task set by the artist, parts and hierarchy, notes with their text, open points. Also "
                     "names the hero cameras (with approved image prompts) and the folder of the last brief export. "
                     "Start here.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "render_view",
+    {"name": "render_view", "annotations": READ_ONLY,
      "description": "A picture of the open sketch without UI or labels. view: a hero camera name, one of persp, top, "
                     "front, right, back (framed on everything visible), or current (what the artist sees right now).",
      "inputSchema": {"type": "object", "properties": {
          "view": {"type": "string", "description": "hero camera name, persp/top/front/right/back, or current"},
          "xray": {"type": "boolean", "description": "see-through display (inside parts)"}},
          "required": ["view"], "additionalProperties": False}},
-    {"name": "note_images",
+    {"name": "note_images", "annotations": READ_ONLY,
      "description": "A note board as a picture (texts, reference images, screenshots and hand-drawn marks as the artist "
                     "arranged them) – live, without export. note: N1, N2 … as in the brief, a note title, or project "
                     "for the project note. sections: also each section of the board as a readable picture (as "
@@ -42,14 +52,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "note": {"type": "string"}, "sections": {"type": "boolean"}, "images": {"type": "boolean"}},
          "required": ["note"], "additionalProperties": False}},
-    {"name": "video_frames",
+    {"name": "video_frames", "annotations": READ_ONLY,
      "description": "Frames of a reference video on a note board – only for a video the artist wants read closely. "
                     "video: its file name as in the brief (videos/…). times: seconds in the video (at most 12); "
                     "without times: an even overview.",
      "inputSchema": {"type": "object", "properties": {
          "video": {"type": "string"}, "times": {"type": "array", "items": {"type": "number"}}},
          "required": ["video"], "additionalProperties": False}},
-    {"name": "image_captions",
+    {"name": "image_captions", "annotations": READ_ONLY,
      "description": "Pictures on the note boards with their file name (as in the brief: notes/…), the notes they are "
                     "on and their caption – by default the reference pictures without a caption (viewport screenshots "
                     "show the sketch itself and need none), at most 8 per call. Look at them with the board "
@@ -101,7 +111,8 @@ TOOLS = [
          "required": ["answers"], "additionalProperties": False}},
     {"name": "set_hero_prompt",
      "description": "Store an image prompt the artist approved on a hero camera (a screenshot marked as hero camera). "
-                    "Later exports list it as the approved prompt for the look images step. Empty prompt removes it.",
+                    "Later exports carry it in brief.json (cameras[].prompt) as approved; the recipe Mule Image builds "
+                    "its look prompts from it. Empty prompt removes it.",
      "inputSchema": {"type": "object", "properties": {"hero": {"type": "string"}, "prompt": {"type": "string"}},
                      "required": ["hero", "prompt"], "additionalProperties": False}},
     {"name": "dictate_note",
@@ -127,7 +138,7 @@ TOOLS = [
              "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
              "required": ["file"], "additionalProperties": False}}},
          "required": ["text"], "additionalProperties": False}},
-    {"name": "review_read",
+    {"name": "review_read", "annotations": READ_ONLY,
      "description": "A review recording made in Mule (menu View → Review): the artist walked through the scene and "
                     "talked feedback, like a supervisor in a dailies session; Mule recorded the voice and where the "
                     "camera was and what the cursor pointed at (no video – every moment can be rendered again). "
@@ -143,7 +154,7 @@ TOOLS = [
          "review": {"type": "string", "description": "name of the review (as listed); left out: the newest"},
          "start": {"type": "integer", "description": "skip this many transcript pieces (paging)"}},
          "additionalProperties": False}},
-    {"name": "review_moment",
+    {"name": "review_moment", "annotations": READ_ONLY,
      "description": "Pictures of moments of a review recording: the sketch rendered from the camera the artist had "
                     "at that time, with the cursor drawn in as a magenta ring – to see what the artist was talking "
                     "about. Pictures cost tokens: look at ONE moment per component first (its best pointing – a "
@@ -191,10 +202,22 @@ TOOLS = [
                     "pictures are added to its board. General remarks without a place: note = project. images: "
                     "more moments to show (times), default the moment t. Reference pictures: a BOARD MARK in "
                     "review_read is the artist clicking a picture on a note board (often the project note used as "
-                    "a reference board) – „the tank should look like this“: pass its number in refs on the note of "
-                    "the part they pointed at around it, and the picture goes onto that note's board with an arrow "
-                    "on the clicked spot (it stays on its own board too); say in the text what it shows for this "
-                    "part. 6. Finally tell the artist in the chat: "
+                    "a reference board) – „the tank should look like this“, „this edge flow, and here, and here“. "
+                    "Condense like the notes themselves – as few texts and arrows as possible, as many as needed: "
+                    "first read which clicks say the SAME thing (live the artist clicks „here, and here, and here“, "
+                    "or says three times that the windows are distorted). One statement = ONE text: "
+                    "{marks: [the 1–3 clicks that show it best, on different spots or pictures], text}; leave the "
+                    "other repeats out. Only a click that adds something of its own gets its own {mark, text}. "
+                    "Several statements about one picture are fine, each its own text. text = the statement worked "
+                    "through („edge loop runs around the hatch“), not the raw words. Clicks right next to each "
+                    "other on one picture are merged into one arrow anyway. Each picture lands only ONCE, "
+                    "however often it was clicked – all its clicks become arrows on that one picture; a picture "
+                    "already on the target board is annotated where it lies, nothing is copied. So: clicks on a "
+                    "picture on a note's own board (the artist had that board open) -> note = that note; clicks on "
+                    "the project/reference board meant for a part -> on that part's draft (the picture is copied "
+                    "there once and stays on its own board too). refs alone are enough (t = the first click); the "
+                    "3D view only comes along when you pass images. A plain number in refs = arrow from the main "
+                    "text. 6. Finally tell the artist in the chat: "
                     "how many drafts, which points were unclear or could not be placed. Prefer review_notes: all "
                     "drafts of a review in ONE call – they appear together in the open scene, one Ctrl+Z. Before "
                     "the first draft of a review Mule saves a backup of the scene (review_backups/ next to it); the "
@@ -215,9 +238,12 @@ TOOLS = [
          "images": {"type": "array", "items": {"type": "number"},
                     "description": "times of the pictures (max 4) – one per spot the note talks about; each gets "
                                    "an arrow where the artist pointed then"},
-         "refs": {"type": "array", "items": {"type": "integer"},
-                  "description": "BOARD MARK numbers (max 4): the clicked board picture goes onto this note's "
-                                 "board, with an arrow on the clicked spot"},
+         "refs": {"type": "array", "items": _REF_ITEM, "maxItems": REFS_MAX,
+                  "description": "BOARD MARKs of this point, condensed: {marks: [n, …], text: one statement} for "
+                                 "a thing said once but clicked several times (1–3 marks that show it best), "
+                                 "{mark: n, text} for a click with something of its own, or just n (arrow from the "
+                                 "main text). Each clicked picture appears once on this note's board (reused if "
+                                 "already there); one text block per statement with an arrow to each of its spots"},
          "discard": {"type": "boolean"}},
          "additionalProperties": False}},
     {"name": "review_notes",
@@ -233,7 +259,7 @@ TOOLS = [
              "note": {"type": "string"}, "anchor": {"type": "string"},
              "parts": {"type": "array", "items": {"type": "string"}},
              "images": {"type": "array", "items": {"type": "number"}},
-             "refs": {"type": "array", "items": {"type": "integer"}}},
+             "refs": {"type": "array", "items": _REF_ITEM, "maxItems": REFS_MAX}},
              "additionalProperties": False}}},
          "required": ["notes"], "additionalProperties": False}},
     {"name": "insert_images",
@@ -269,6 +295,8 @@ TOOLS = [
          "note": {"type": "string"}}, "additionalProperties": False}},
 ]
 
+READERS = frozenset(t["name"] for t in TOOLS if (t.get("annotations") or {}).get("readOnlyHint"))
+
 
 def backup_before_review(window, name):
     """Backup of the open scene in review_backups/ (per scene the newest backup.review_keep()), once per review and
@@ -278,39 +306,88 @@ def backup_before_review(window, name):
     key = (name, id(window.viewport.scene))
     if key in done:
         return ""
-    target, _ = backup.write(window.viewport.scene, window.path, {"views": window.views.state()},
+    window.commit_boards()  # the backup holds what the artist had on the boards, too
+    target, _ = backup.write(window.viewport.scene, window.location, {"views": window.views.state()},
                              folder=backup.REVIEW_FOLDER, keep=backup.review_keep())
     done.add(key)
     return (f" Before the first draft Mule saved a backup of the scene ({target}); the drafts go live into the open "
             "scene, unsaved – the artist saves once they checked them.")
 
 
+WAIT_S = 20  # this long a writing tool waits for a gesture to end, then it cancels
+BUSY_S = 300  # this long every tool waits for the main thread (a dialog is open ...)
+
+
+class _Job:
+    """A tool call on its way into the main thread. Its state changes under a lock exactly once: from
+        "waiting" to "running" (main thread, begin) or to "cancelled" (server thread, deadline passed, cancel). A
+        cancelled job never runs again - Claude already has the cancellation and may call again: no duplicate -,
+        a running one is no longer cancelled."""
+
+    def __init__(self, fn, writes):
+        self.fn, self.writes = fn, writes
+        self.state, self.on_step = "waiting", False  # on_step: it waits for a gesture to end
+        self.result = self.error = None
+        self.lock, self.done = threading.Lock(), threading.Event()
+
+    def begin(self):
+        with self.lock:
+            if self.state == "cancelled":
+                return False
+            self.state = "running"
+            return True
+
+    def cancel(self):
+        with self.lock:
+            if self.state == "running":
+                return False
+            self.state = "cancelled"
+            return True
+
+
 class _MainThread(QObject):
-    """Runs calls from the server thread in the Qt main thread and waits for the result."""
+    """Runs calls from the server thread in the Qt main thread and waits for the result. A writing tool is not the
+        artist's hand: it runs when no undo step is open (Scene.when_idle) - in the middle of a drag it waits until the
+        drag ends, then writes in an undo step of its own; after WAIT_S it gives up for good (_Job). A reading tool
+        (readOnlyHint) runs right away, also in the middle of a drag."""
     job = Signal(object)
 
-    def __init__(self):
+    def __init__(self, core=None):
         super().__init__()
+        self.core = core  # () -> the Scene of the window
         self.job.connect(self._run, Qt.QueuedConnection)
 
-    @staticmethod
-    def _run(job):
-        fn, box, done = job
-        try:
-            box["result"] = fn()
-        except Exception as exc:  # as a tool error to Claude
-            box["error"] = f"{type(exc).__name__}: {exc}"
-        finally:
-            done.set()
+    def _run(self, job):
+        def run():
+            if not job.begin():
+                return  # cancelled: the deadline passed, Claude already has the cancellation
+            try:
+                job.result = job.fn()
+            except Exception as exc:  # as a tool error to Claude
+                job.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                job.done.set()
+        if self.core is None or not job.writes:
+            return run()
+        core = self.core()
+        job.on_step = core.open
+        core.when_idle(run)
 
-    def call(self, fn, timeout=300):
-        box, done = {}, threading.Event()
-        self.job.emit((fn, box, done))
-        if not done.wait(timeout):
-            raise TimeoutError(tr("Mule antwortet nicht (beschäftigt oder ein Dialog ist offen)"))
-        if "error" in box:
-            raise RuntimeError(box["error"])
-        return box["result"]
+    def call(self, fn, writes=True):
+        job = _Job(fn, writes)
+        self.job.emit(job)
+        first = WAIT_S if writes else BUSY_S
+        if not job.done.wait(first):
+            if job.on_step and job.cancel():
+                raise TimeoutError(tr("The artist is dragging right now – please call again after the release "
+                "(nothing was written)"))
+            if not job.done.wait(BUSY_S - first):
+                raise TimeoutError(tr("Mule isn't responding (busy, or a dialog is open)") if job.cancel()
+                                   else tr("Mule isn't responding (busy, or a dialog is open) – the call is still "
+                                           "running"))
+        if job.error is not None:
+            raise RuntimeError(job.error)
+        return job.result
 
 
 def _png(img, max_px=IMAGE_MAX):
@@ -342,11 +419,10 @@ class Tools:
         has_context = brief.write_markdown(data, [], path, self.w.scene_base())
         with open(path, encoding="utf-8") as fh:
             md = fh.read()
-        if (data.get("task") or {}).get("kind") != "discuss":  # build brief (package v4): project document first
-            from . import brief_v4, recipes
-            recipe = recipes.get((data.get("task") or {}).get("recipe"))
-            project = "\n".join(brief_v4.project_md(data, self.w.scene_base(), None, has_context, recipe))
-            md = project + "\n\n---\n\n" + md
+        from . import brief_v4, recipes  # the recipe's project document first
+        recipe = recipes.get((data.get("task") or {}).get("recipe"))
+        project = "\n".join(brief_v4.project_md(data, self.w.scene_base(), None, has_context, recipe))
+        md = project + "\n\n---\n\n" + md
         heroes = brief.board_heroes(scene)
         export = self.w.last_brief
         # Blind test Glider 003: the AI read "exist only in an exported brief folder" in the export folder as "paths
@@ -356,7 +432,10 @@ class Tools:
                      "the export; where the scene changed since, render_view and note_images show it live).")
         else:
             files = "File paths below (views/…, notes/…) exist only in an exported brief folder."
-        head = [f"Scene file: {self.w.path or '(not saved)'}",
+        sc = self.vp.scene
+        head = [f"Scene file: {sc.path}" if sc.path else
+                f"Scene file: not saved yet – converted from {sc.source}, saving proposes {sc.location}" if sc.source else
+                "Scene file: (not saved)",
                 f"Last brief export: {export or '(none in this session)'}",
                 "Pictures: render_view (overviews, hero cameras – one call per camera –, the current view) and "
                 "note_images (note boards, sections=true for the section pictures); reference pictures without a "
@@ -400,7 +479,7 @@ class Tools:
         from . import brief
         scene = self.vp.scene
         nid = brief.index(scene)[1]["nid"]
-        return [(nid[n.id], n) for n in scene.notes] + [("project", scene.global_note)]
+        return [(nid[n.id], n) for n in read.notes(scene)] + [("project", read.project_note(scene))]
 
     def _note(self, note):
         notes = self._notes()
@@ -434,7 +513,7 @@ class Tools:
         if images:
             pics = [i for i in hit.board.get("items", []) if i.get("kind") == "image"][:8]
             for k, item in enumerate(pics, 1):
-                img = QImage.fromData(scene.asset_bytes(item["file"]) or b"")
+                img = QImage.fromData(read.board_image(scene, item["file"]) or b"")
                 if not img.isNull():
                     label = f"picture {k} `notes/{item['file']}`" + (
                         f" – hero camera „{item['hero_name']}“" if item.get("hero") else
@@ -487,7 +566,7 @@ class Tools:
                                         + (f" (call again with start={start + len(page)} for the rest)" if rest > 0
                                            else "") + ":"}]
         for f, (item, where) in page:
-            img = QImage.fromData(scene.asset_bytes(f) or b"")
+            img = QImage.fromData(read.board_image(scene, f) or b"")
             label = f"`notes/{f}` – on {', '.join(where)}" + (" – viewport screenshot" if item.get("view") else "") \
                 + (f" – caption „{caps[f]}“" if f in caps else "")                 + (f" → parts {', '.join(parts[f])}" if parts.get(f) else "") + (" – MISSING in the scene file" if img.isNull()
                                                                        else "")
@@ -521,19 +600,21 @@ class Tools:
 
     def write_clarified(self, answers, summary="", drop=()):
         from . import brief_ai
+        from .core import hierarchy
         scene = self.vp.scene
         new = [(a["question"], a["answer"]) for a in answers]
-        merged = brief_ai.merge_clarified(scene.brief_clarified, summary, new, drop)
-        scene.brief_clarified = merged
-        scene.dirty = True
+        merged = brief_ai.merge_clarified(read.brief(scene.core)[1], summary, new, drop)
+        hierarchy.write_brief(scene.core, clarified=merged)
         self.w._update_title()
+        if read.brief(scene.core)[1] != merged:  # (read back from the core: only what is there gets saved with the scene)
+            return [{"type": "text", "text": "Not saved: the scene did not take the clarified answers."}]
         where = "saved in the scene (later exports carry it)"
         if self.w.last_brief and os.path.isfile(os.path.join(self.w.last_brief, "brief.md")):
             brief_ai.write_clarified(self.w.last_brief, merged.get("summary", ""),
                                      [(a["question"], a["answer"]) for a in merged.get("answers", [])],
                                      history=[(a["question"], a["answer"]) for a in merged.get("history", [])])
             where += f" and written into {self.w.last_brief}/brief.md"
-        self.w.statusBar().showMessage(tr("KI: geklärte Punkte übernommen – Szene speichern nicht vergessen"), 8000)
+        self.w.statusBar().showMessage(tr("AI: clarified points added – don't forget to save the scene"), 8000)
         return [{"type": "text", "text": f"Now {len(merged.get('answers', []))} clarified answers"
                                          f"{' and a summary' if merged.get('summary') else ''}, {where}."}]
 
@@ -547,10 +628,10 @@ class Tools:
             key, hit = self._note(note)
         else:
             nid = open_note_id(self.vp)
-            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", scene.global_note))
+            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", read.project_note(scene)))
         arrows, missing = add_dictated_text(self.vp, hit, text, [(i["file"], i.get("at")) for i in images or ()])
         self.w._update_title()
-        self.w.statusBar().showMessage(tr("KI: Notiz auf „{0}“ eingetragen – Strg+Z nimmt sie zurück")
+        self.w.statusBar().showMessage(keymap.fmt(tr('AI: note added to “{0}” – {key:edit.undo} takes it back'))
                                        .format(hit.title or key), 8000)
         on_board = [i["file"] for i in hit.board.get("items", []) if i.get("kind") == "image"]
         return [{"type": "text", "text": f"Stored on {key} {hit.title or ''}".rstrip()
@@ -566,8 +647,8 @@ class Tools:
             key, hit = self._note(note)
         else:
             nid = open_note_id(self.vp)
-            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", scene.global_note))
-        base = os.path.dirname(self.w.path) if self.w.path else os.getcwd()
+            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", read.project_note(scene)))
+        base = os.path.dirname(os.path.abspath(self.w.location)) if self.w.location else os.getcwd()
         on_board = {i.get("file") for i in (hit.board or {}).get("items", []) if i.get("kind") == "image"}
         shots, missing, unreadable, twice = [], [], [], []
         for f in files[:12]:
@@ -588,7 +669,7 @@ class Tools:
         if shots:
             add_review_entries(self.vp, hit, (text or "").strip(), shots)
             self.w._update_title()
-            self.w.statusBar().showMessage(tr("KI: {0} Bild(er) auf „{1}“ gelegt – Strg+Z nimmt es zurück")
+            self.w.statusBar().showMessage(keymap.fmt(tr('AI: {0} picture(s) put on “{1}” – {key:edit.undo} undoes it'))
                                            .format(len(shots), hit.title or key), 8000)
         parts = [f"{len(shots)} picture(s) put on {key} {hit.title or ''}".rstrip()
                  + (" with text" if shots and (text or "").strip() else "") + "."]
@@ -611,10 +692,10 @@ class Tools:
             nid = open_note_id(self.vp)
             if nid is None:
                 raise ValueError("no board is open in Mule – name the note (N1 …, a title or project)")
-            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", scene.global_note))
+            key, hit = next(((k, n) for k, n in self._notes() if n.id == nid), ("project", read.project_note(scene)))
         edit_note_text(self.vp, hit, old, new, title)
         self.w._update_title()
-        self.w.statusBar().showMessage(tr("KI: Notiz „{0}“ geändert – Strg+Z nimmt es zurück")
+        self.w.statusBar().showMessage(keymap.fmt(tr('AI: note “{0}” changed – {key:edit.undo} takes it back'))
                                        .format(hit.title or key), 8000)
         return [{"type": "text", "text": f"Changed {key} {hit.title or ''}".rstrip() + "."}]
 
@@ -639,23 +720,22 @@ class Tools:
 
     def _label(self, maps, e):
         """“L12 (S2 wing)” / “M4 fuselage” for a target or marker event."""
-        scene = self.vp.scene
-        obj = scene.object_by_id(e.get("obj")) if e.get("obj") is not None else None
+        core, id = self.vp.scene.core, e.get("obj")
+        there = id is not None and read.find(core, id) is not None
         oid = None
-        if obj is not None:
+        if there:
             for m in ("sid", "fid", "mid", "hid"):
-                oid = maps[m].get(obj.id, oid)
-        name = f"{oid or '(hidden)'} {getattr(obj, 'name', '') or ''}".strip() if obj is not None else "(deleted)"
+                oid = maps[m].get(id, oid)
+        name = f"{oid or '(hidden)'} {read.name(core, id) or ''}".strip() if there else "(deleted)"
         if e.get("curve") is not None:
             lid = maps["lid"].get(e["curve"])
             return f"{lid} ({name})" if lid else f"a line of {name}"
         return name
 
     def _note_name(self, maps, nid):
-        scene = self.vp.scene
-        if nid == scene.global_note.id:
+        if nid == read.PROJECT_NOTE:
             return "the project note"
-        n = scene.note_by_id(nid)
+        n = read.note(self.vp.scene, nid)
         return f"{maps['nid'][nid]} „{n.title}“" if n is not None and nid in maps["nid"] else "a note deleted since"
 
     def _board_mark_text(self, maps, e):
@@ -666,7 +746,7 @@ class Tools:
         u, v = e.get("uv") or (0.5, 0.5)
         cap = f" „{e['unterschrift']}“" if e.get("unterschrift") else ""
         return (f"BOARD MARK {e['n']}: picture{cap} on {where}, clicked at {u:.0%} from left, {v:.0%} from top"
-                + ("" if self.vp.scene.asset_bytes(e["datei"]) is not None else " – picture no longer in the scene"))
+                + ("" if read.board_image(self.vp.scene, e["datei"]) is not None else " – picture no longer in the scene"))
 
     def _change_text(self, maps, e):
         """The artist's own change as short text."""
@@ -717,13 +797,24 @@ class Tools:
         tr_ = rv.read_transcript(folder)
         all_names = [n for n, _ in rv.list_reviews()]
         lines = [f"Review „{name}“ (reviews: {', '.join(all_names[:8])}{' …' if len(all_names) > 8 else ''})",
-                 f"Scene then: {head.get('szene') or '(not saved)'} – open now: {self.w.path or '(not saved)'}"
-                 + ("" if (head.get("szene") or None) == (self.w.path or None) else
+                 f"Scene then: {head.get('szene') or '(not saved)'} – open now: {self.w.location or '(not saved)'}"
+                 + ("" if (head.get("szene") or None) == (self.w.location or None) else
                     " – NOT THE SAME FILE: ids and pictures may not match"),
                  f"Length {rv.clock(events[-1]['t'] if events else 0)}, "
                  f"{sum(1 for e in events if e['typ'] == 'marke')} „Hier!“ mark(s), "
                  f"{sum(1 for e in events if e['typ'] == 'brettmarke')} board mark(s), "
                  f"{len(rv.cameras(events))} camera change(s)."]
+        by_pic = {}
+        for e in events:
+            if e["typ"] == "brettmarke" and e.get("datei"):
+                by_pic.setdefault((e["datei"], e.get("brett")), []).append(e)
+        if by_pic:
+            maps_b = self._ids()
+            lines.append("Board marks by picture (each picture lands once per note, its clicks become arrows – "
+                         "pass them together in refs): " + "; ".join(
+                             f"„{es[0].get('unterschrift') or f}“ on {self._note_name(maps_b, b)}: marks "
+                             + ", ".join(f"{e['n']} @{rv.clock(e['t'])}" for e in es)
+                             for (f, b), es in by_pic.items()))
         if not head.get("ton", True):
             lines.append(f"No sound was recorded ({head.get('fehler') or 'no microphone'}).")
         drafts = [(k, n) for k, n in self._notes() if n.review and n.review.get("review") == name]
@@ -785,8 +876,8 @@ class Tools:
             if sel:
                 bits.append("selected " + ", ".join(sel))
             if s["note"] is not None and s["note"] in nid:
-                n = self.vp.scene.note_by_id(s["note"])
-                bits.append(f"board {nid[s['note']]} „{getattr(n, 'title', '')}“")
+                n = read.note(self.vp.scene, s["note"])
+                bits.append(f"board {nid[s['note']]} „{n.title if n is not None else ''}“")
             lines.append(f"[{rv.clock(s['start'])}–{rv.clock(s['end'])}] „{s['text']}“"
                          + (" — " + " · ".join(bits) if bits else ""))
         rest = len(segs) - start - len(page)
@@ -851,17 +942,15 @@ class Tools:
         return out
 
     def _part(self, maps, pid):
-        """Part identifier (L#, S#, F#, M#, H#) -> (object, line or None)."""
-        scene = self.vp.scene
+        """Part identifier (L#, S#, F#, M#, H#) -> (id of the object or surface, line id or None)."""
         pid = pid.strip()
         for m in ("sid", "fid", "mid", "hid"):
             for oid, k in maps[m].items():
                 if k == pid:
-                    return scene.object_by_id(oid), None
+                    return oid, None
         for cid, k in maps["lid"].items():
             if k == pid:
-                c = scene.curve_by_id(cid)
-                return scene.owner_of(c), c
+                return read.owner(self.vp.scene.core, cid).id, cid
         raise ValueError(f"unknown part id {pid!r} (ids as in scene_brief)")
 
     def _pick_moment(self, cam, uv):
@@ -882,12 +971,12 @@ class Tools:
         return hit
 
     def _anchor_for(self, maps, m, anchor):
-        """NoteAnchor for the draft: under the cursor (target of the moment), on a part or none."""
+        """Anchor (notes.anchor) for the draft: under the cursor (target of the moment), on a part or none."""
         import numpy as np
         from . import notes
-        from .note_tool import _member_points
-        from .scene import NoteAnchor
+        from .core import notes as core_notes
         scene = self.vp.scene
+        points = lambda cid: read.points(*read.find_part(scene.core, cid))  # world points of a line (core)
         anchor = (anchor or "cursor").strip()
         if anchor.lower() == "none":
             return None
@@ -895,20 +984,20 @@ class Tools:
             e = m["ziel"]
             if e is None:
                 return None
-            curve = scene.curve_by_id(e["curve"]) if e.get("curve") is not None else None
+            cid = e.get("curve") if e.get("curve") is not None and read.find_part(scene.core, e["curve"]) else None
             point = np.array(e["point"], float)
-            if curve is not None and len(curve.points) > 1:
-                _, t = notes.curve_param(curve.points, point)
-                return NoteAnchor(notes.curve_point(curve.points, t), curve.id, t)
-            return NoteAnchor(point)
-        obj, curve = self._part(maps, anchor)
-        if curve is not None:
-            return NoteAnchor(notes.curve_point(curve.points, 0.5), curve.id, 0.5)
-        pts = _member_points(obj, scene)
+            if cid is not None and len(points(cid)) > 1:
+                _, t = notes.curve_param(points(cid), point)
+                return core_notes.anchor(notes.curve_point(points(cid), t), cid, t)
+            return core_notes.anchor(point)
+        id, cid = self._part(maps, anchor)
+        if cid is not None:
+            return core_notes.anchor(notes.curve_point(points(cid), 0.5), cid, 0.5)
+        pts = read.part_points(scene.core, id)
         if pts is None or not len(pts):
             raise ValueError(f"part {anchor} has no geometry to point at")
         c = pts.mean(axis=0)
-        return NoteAnchor(pts[int(np.argmin(np.linalg.norm(pts - c, axis=1)))].astype(float))
+        return core_notes.anchor(pts[int(np.argmin(np.linalg.norm(pts - c, axis=1)))])
 
     def _review_backup(self, folder):
         """Before the first draft of a review (once per scene; "Send review" already does it on sending): backup
@@ -927,11 +1016,12 @@ class Tools:
             self.w.review_sender.activity()
 
     def review_notes(self, notes, review=None):
+        from .note_board import commit_open_boards
         scene = self.vp.scene
         self._review(review)  # unknown review: error before anything happens
+        commit_open_boards(self.vp)  # the artist's own edits stay a step of their own
         self._batch = True
-        scene.checkpoint()  # all drafts together: one Ctrl+Z
-        out = []
+        out = []  # (all drafts together: one Ctrl+Z - the step closes after the loop)
         try:
             for k, spec in enumerate(notes, 1):
                 try:
@@ -941,6 +1031,7 @@ class Tools:
                 out.append(f"{k}. {msg}")
         finally:
             self._batch = False
+            scene.core.step()
             self.vp._changed()
             self.w._update_title()
         made = sum(1 for line in out if "FAILED" not in line)
@@ -948,7 +1039,8 @@ class Tools:
         folder = rv.find_review(review)
         if getattr(self.w, "review_sender", None) is not None and folder:
             self.w.review_sender.finished(os.path.basename(folder), made)
-        self.w.statusBar().showMessage(tr("KI: {0} Review-Entwürfe eingefügt – Strg+Z nimmt alle zurück").format(made),
+        self.w.statusBar().showMessage(keymap.fmt(tr('AI: {0} review drafts inserted – {key:edit.undo} takes them '
+        'all back')).format(made),
                                        10000)
         return [{"type": "text", "text": f"{made} of {len(notes)} draft(s) in the scene (one undo step):\n"
                  + "\n".join(out)}]
@@ -962,36 +1054,50 @@ class Tools:
         from . import notes
         from . import review as rv
         from .note_board import add_review_entries, review_items, SNAP_MAX, SNAP_QUALITY
+        from .core import notes as core_notes
         from .note_tool import NEW_OFFSET_PX
-        from .scene import Note, NoteMember
         scene, vp = self.vp.scene, self.vp
         if discard:
             if not note:
                 raise ValueError("discard needs note (the N# of the draft)")
             key, hit = self._note(note)
-            if not hit.review or hit is scene.global_note:
+            if not hit.review or hit.id == read.PROJECT_NOTE:
                 raise ValueError(f"{key} is not a review draft – only drafts can be discarded here")
-            scene.checkpoint()
-            scene.notes.remove(hit)
+            core_notes.removed(scene.core, hit.id)
             if vp.ws.active_note == hit.id:
                 vp.ws.active_note = None
-            vp._changed()
-            self.w._update_title()
+            if not getattr(self, "_batch", False):  # in review_notes: the batch closes the one step
+                scene.core.step()
+                vp._changed()
+                self.w._update_title()
             return [{"type": "text", "text": f"Draft {key} „{hit.title}“ deleted."}]
-        if t is None and mark is None:
-            raise ValueError("give t (seconds in the review) or mark")
+        if t is None and mark is None and not refs:
+            raise ValueError("give t (seconds in the review), mark or refs")
         folder, events = self._review(review)
         name = os.path.basename(folder)
         text = (text or "").strip()
-        board_refs = []
-        for r in list(refs or ())[:4]:
+        pins, first_ref_t = [], None  # clicks on board pictures: each picture once, one arrow per click
+        flat = []  # {marks: [...], text} = one statement shown at several clicks: one text, one arrow each
+        for r in refs or ():
+            if isinstance(r, dict):
+                txt = (r.get("text") or "").strip() or None
+                ms = list(r.get("marks") or ()) + ([r["mark"]] if r.get("mark") is not None else [])
+                if not ms:
+                    raise ValueError("a ref needs mark or marks")
+                flat += [(m, txt) for m in ms]
+            else:
+                flat.append((r, None))
+        for r, r_text in flat[:REFS_MAX]:
             ev = next((e for e in events if e["typ"] == "brettmarke" and e.get("n") == int(r)), None)
             if ev is None:
                 raise ValueError(f"no board mark {r} in this review")
-            data = scene.asset_bytes(ev["datei"]) if ev.get("datei") else None
+            data = read.board_image(scene, ev["datei"]) if ev.get("datei") else None
             if data is None:
                 raise ValueError(f"board mark {r}: no picture there (or it was removed from the scene)")
-            board_refs.append((data, None, tuple(ev.get("uv") or (0.5, 0.5)), ev.get("unterschrift")))
+            pins.append((data, tuple(ev.get("uv") or (0.5, 0.5)), ev.get("unterschrift"), r_text))
+            first_ref_t = ev["t"] if first_ref_t is None else first_ref_t
+        if t is None and mark is None and first_ref_t is not None:
+            t = first_ref_t  # a note only about reference pictures: its moment is the first click
         if mark is not None:
             hit = next((e for e in events if e["typ"] == "marke" and e.get("n") == int(mark)), None)
             if hit is None:
@@ -1033,22 +1139,40 @@ class Tools:
 
         copied = self._review_backup(folder)
         batch = getattr(self, "_batch", False)
-        times = [float(x) for x in (images if images is not None else [t])][:4]
+        # with reference pictures the 3D view only comes along when asked for (images) – otherwise it is just clutter
+        times = [float(x) for x in (images if images is not None else [] if pins else [t])][:4]
         how = (f" t moved {asked:.1f} -> {t:.1f} s to " if abs(t - asked) > 0.05 else " At ") \
             + ("„Hier!“ mark " + str(point["n"]) if point is not None and point["typ"] == "marke"
                else f"the spoken „{point['wort']}“" if point is not None and point["typ"] == "wort"
                else "a cursor rest" if point is not None else "") \
             + ("." if point is not None else " No pointing near t: no arrow and no cursor anchor.")
-        shots = [shot(x) for x in times] + board_refs
+        shots = [shot(x) for x in times]
         stamp = f"Review {name.rsplit('_', 2)[-2] if name.count('_') >= 2 else name}, {rv.clock(t)}"
+        ref_txt = ""
+        if pins:
+            import hashlib
+            from .note_board import _distinct_spots, _ext_of
+            groups = {}
+            for p in pins:
+                groups.setdefault(p[3] or "", []).append(
+                    (hashlib.sha1(p[0]).hexdigest()[:16] + (_ext_of(p[0]) or ".jpg"), p[1]))
+            names = {n for g in groups.values() for n, _ in g}
+            arrows = sum(len(_distinct_spots(g)) for g in groups.values())
+            own = sum(1 for k in groups if k)
+            ref_txt = (f" Reference clicks: {len(pins)} click(s) -> {arrows} arrow(s) on {len(names)} picture(s)"
+                       " (each picture once"
+                       + (", reused where it already lies on this board" if note else "")
+                       + (", clicks right next to each other merged" if arrows < len(pins) else "") + ")"
+                       + (f", {own} text(s) of their own" if own else "") + ".")
         if note:  # to an existing note (or the project note)
             key, hit = self._note(note)
             body = (text + "\n" if text else "") + f"({stamp} – draft)"
-            add_review_entries(vp, hit, body, shots, checkpoint=not batch)
+            add_review_entries(vp, hit, body, shots, checkpoint=not batch, pins=pins)
             self.w._update_title()
             self._drafted(batch, name)
             return [{"type": "text", "text": f"Added to {key} {hit.title or ''}".rstrip()
-                     + f": text and {len(shots)} picture(s), marked „{stamp} – draft“." + how + copied}]
+                     + f": text and {len(shots)} view picture(s), marked „{stamp} – draft“." + ref_txt + how
+                     + copied}]
         if not text:
             raise ValueError("empty text")
         anc = self._anchor_for(maps, m, anchor)
@@ -1058,51 +1182,48 @@ class Tools:
             c.set_state(np.array(cam["target"], float), float(cam["dist"]), np.array(cam["rot"], float))
             c.ortho = bool(cam.get("ortho"))
             if anc is not None:
-                right = notes.right_vector(Note("", anc.point), c.right)
-                wpp = float(vp._world_per_px(max(float((anc.point - c.eye) @ -c.back), 1e-3)))
-                where = anc.point + right * NEW_OFFSET_PX[0] * wpp + notes.UP * NEW_OFFSET_PX[1] * wpp
+                at = np.array(anc["point"], float)
+                right = notes.right_vector(None, c.right)
+                wpp = float(vp._world_per_px(max(float((at - c.eye) @ -c.back), 1e-3)))
+                where = at + right * NEW_OFFSET_PX[0] * wpp + notes.UP * NEW_OFFSET_PX[1] * wpp
             else:
                 where = np.array(cam["target"], float)
         members, bad = [], []
         for pid in parts or ():
             try:
-                obj, curve = self._part(maps, pid)
+                members.append(core_notes.arm(*self._part(maps, pid)))
             except ValueError:
                 bad.append(pid)
-                continue
-            if obj is not None:
-                members.append(NoteMember(obj.id, curve.id if curve is not None else None))
-        if anc is not None:
-            anc.members = members
+        if anc is not None and members:
+            anc = dict(anc, members=members)
         if t_end is None:  # end of the transcript section in which t lies
             segs = (rv.read_transcript(folder) or {}).get("segments") or []
             t_end = next((s["end"] for s in segs if s["start"] - 0.5 <= float(t) <= s["end"] + 0.5), float(t) + 6)
         first = text.splitlines()[0].strip().lstrip("-•*– ").strip()
         title = (title or first).strip()[:60]
         gscene = QGraphicsScene()
-        pics, texts = review_items(scene, gscene, text, shots)
+        pics, texts = review_items(scene, gscene, text, shots, pins)
         gscene.clear()
-        new = Note(title, np.asarray(where, float), "m", anchors=[anc] if anc is not None else [],
-                   board={"items": pics + texts},
-                   review={"review": name, "t": round(float(t), 2), "t_end": round(float(t_end), 2),
-                           "quote": (quote or "").strip()})
+        new_id = core_notes.created(scene.core, title, np.asarray(where, float), "m", anchors=[anc] if anc is not None else [],
+                                  board={"items": pics + texts},
+                                  review={"review": name, "t": round(float(t), 2), "t_end": round(float(t_end), 2),
+                                          "quote": (quote or "").strip()})
         if not batch:
-            scene.checkpoint()
-        scene.notes.append(new)
-        if not batch:
+            scene.core.step()
             vp._changed()
             self.w._update_title()
-            self.w.statusBar().showMessage(tr("KI: Review-Entwurf „{0}“ angelegt – Strg+Z nimmt ihn zurück")
+            self.w.statusBar().showMessage(keymap.fmt(tr('AI: review draft “{0}” created – {key:edit.undo} undoes it'))
                                            .format(title), 8000)
         self._drafted(batch, name)
-        key = self._ids()["nid"].get(new.id, "N?")
+        key = self._ids()["nid"].get(new_id, "N?")
         where_txt = ("at what the cursor was on" if (anchor or "cursor") == "cursor" else f"at {anchor}") \
             if anc is not None else "without a leader line (nothing under the cursor – pass anchor with a part id?)"
-        return [{"type": "text", "text": f"Draft {key} „{title}“ created {where_txt}, {len(shots)} picture(s)"
+        return [{"type": "text", "text": f"Draft {key} „{title}“ created {where_txt}, {len(shots)} view picture(s)"
                  + (" with an arrow to the cursor spot" if any(s[2] for s in shots) else "")
                  + (f", {len(members)} octopus arm(s)" if members else "")
                  + (f". Unknown part ids left out: {', '.join(bad)}" if bad else "")
-                 + (". parts need an anchor – none added" if members and anc is None else "") + "." + how + copied}]
+                 + (". parts need an anchor – none added" if members and anc is None else "") + "." + ref_txt
+                 + how + copied}]
 
     def set_hero_prompt(self, hero, prompt):
         from .note_board import set_hero_prompt
@@ -1155,7 +1276,7 @@ class Server:
 
     def __init__(self, window, port=PORT):
         self.tools = Tools(window)
-        self.main = _MainThread()
+        self.main = _MainThread(lambda: self.tools.vp.scene.core)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
         self.httpd.daemon_threads = True
         self.httpd.mcp = self
@@ -1202,7 +1323,8 @@ class Server:
                     pre = getattr(self.tools, "pre_" + name, None)  # long-running work outside the main thread (transcript)
                     if pre is not None:
                         pre(**args)
-                    result = {"content": self.main.call(lambda: (fn(**args), self.tools._activity())[0]),
+                    result = {"content": self.main.call(lambda: (fn(**args), self.tools._activity())[0],
+                                                        writes=name not in READERS),
                               "isError": False}
                 except Exception as exc:
                     result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}

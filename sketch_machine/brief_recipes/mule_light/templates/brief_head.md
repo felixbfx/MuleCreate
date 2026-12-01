@@ -1,0 +1,1 @@
+This file holds the notes and the scene – the reference you come back to part by part. What is fixed between you and the artist is in `CONTRACT.md`; the task and the pictures of the first round are in `project.md`.{{#has_context}} Notes of later rounds: `context.md` (intent only, nothing in it is built in this round).{{/has_context}}

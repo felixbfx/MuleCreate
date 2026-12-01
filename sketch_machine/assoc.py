@@ -23,7 +23,7 @@ def with_ext(path):
 
 def strip_ext(name):
     """File name without the scene extension (.mule, .sketch.json, .json)."""
-    for ext in (EXT, ".json", ".sketch"):
+    for ext in (EXT, ".mulea", ".json", ".sketch"):
         if name.endswith(ext):
             name = name[:-len(ext)]
     return name

@@ -1,17 +1,19 @@
-"""Assignment on brief export: the dialog only sets the task sentence, notes, "discuss only", look pre-stage and
-focus. Build brief = working-method package v4 (rules, levels, conductor, roles, hooks) + project.md (goal, round card,
-task) + brief.md (content); "discuss only" keeps the short core (core.md with the clarification list)."""
+"""Assignment on brief export: the dialog only sets the task sentence, notes, "Builds on", the recipe and focus
+("discuss only" and the look pre-stage were removed 2026-11-30 – old stored values are ignored). Brief = the recipe
+(Mule Default: the light brief, CONTRACT.md; Mule Legacy, chosen as "default": package v4/v5 with rules, levels,
+conductor, roles, hooks) + project.md + brief.md (content). The tests named "legacy" choose Mule Legacy on purpose."""
 import os
 import tempfile
 
 from PySide6.QtCore import Qt
 
 from sketch_machine.i18n import tr
+from tests import core_build as ka
 from tests.harness import H
 from tests.test_brief_content import _scene
 from sketch_machine import brief
 from sketch_machine.brief_dialog import BriefDialog
-from sketch_machine.scene import Scene
+from sketch_machine.core import read, notes
 
 # old settings (v0.99.68–91): fields the clarification list now asks for are dropped when read
 OLD_TASK = {"task": "Build the glider as a model", "notes": "Leave out the landing gear this time", "kind": "new",
@@ -26,36 +28,38 @@ def _md(sc, folder=None):
     return open(path, encoding="utf-8").read()
 
 
-def _core(md):
-    return md[md.index("## Core"):md.index(brief.READ_SECTION)]
-
-
 def test_old_tasks_keep_only_what_the_dialog_still_sets(h: H):
-    assert brief.task_clean(OLD_TASK) == {"task": OLD_TASK["task"], "notes": OLD_TASK["notes"], "parts": ["look"]}
-    assert brief.task_clean({"kind": "discuss", "parts": ["look"]}) == {"kind": "discuss"}, "discuss without look"
+    assert brief.task_clean(OLD_TASK) == {"task": OLD_TASK["task"], "notes": OLD_TASK["notes"]}
+    assert brief.task_clean({"kind": "discuss", "parts": ["look"]}) == {}, \
+        "discuss only and the look pre-stage of older scenes are ignored silently"
     assert brief.task_clean({"task": "  ", "kind": "revise"}) == {}
     sc = _scene(h)
-    sc.brief_task = brief.task_clean(OLD_TASK)
-    base = tempfile.mkdtemp()
-    assert Scene.from_dict(sc.to_dict(base), base).brief_task == sc.brief_task
+    ka.task(sc, brief.task_clean(OLD_TASK))
+    assert read.brief(ka.reopened(sc).core)[0] == read.brief(sc.core)[0] == brief.task_clean(OLD_TASK)
+    ka.task(sc, {"task": "x", "kind": "discuss", "parts": ["look"]})  # as a scene before 2026-11-30 stored it
+    assert brief.task_clean(read.brief(sc.core)[0]) == {"task": "x"}
+    md, project = _project(sc)
+    assert "Do not build anything" not in md and "## Look images" not in md and "Look pictures first" not in project
+    assert BriefDialog(None, read.brief(sc.core)[0]).values() == {"task": "x"}, "the dialog drops them, no message"
 
 
 def _project(sc, folder=None):
     """brief.md and project.md as in the build export (without images): returns (brief.md, project.md)."""
-    from sketch_machine import brief_v4
+    from sketch_machine import brief_v4, recipes
     folder = folder or tempfile.mkdtemp()
     data = brief.analyse(sc)
     ctx = brief.write_markdown(data, [], os.path.join(folder, "brief.md"), "t")
-    brief_v4.write_project(data, "t", folder, ctx)
+    brief_v4.write_project(data, "t", folder, ctx, recipes.get((data.get("task") or {}).get("recipe")))
     return (open(os.path.join(folder, "brief.md"), encoding="utf-8").read(),
             open(os.path.join(folder, brief_v4.PROJECT_FILE), encoding="utf-8").read())
 
 
 def test_build_brief_head_and_project_document(h: H):
-    """Package v4: brief.md is content (notes, scene); goal, round card and task are in project.md; the old
-    core (core.md) is omitted in the build brief."""
+    """Package v4 (Mule Legacy): brief.md is content (notes, scene); goal, round card and task are in project.md; the
+    old core (core.md) is omitted in the build brief."""
     sc = _scene(h)
-    sc.brief_task = {"task": "Build wing", "notes": "  Ignore the landing gear this time\n\nPriority: joints  "}
+    ka.task(sc, {"task": "Build wing", "notes": "  Ignore the landing gear this time\n\nPriority: joints  ",
+                    "recipe": "default"})
     folder = tempfile.mkdtemp()
     md, project = _project(sc, folder)
     assert "## Core" not in md and md.index("`project.md`") < md.index(brief.READ_SECTION) < md.index("## Overview")
@@ -64,7 +68,7 @@ def test_build_brief_head_and_project_document(h: H):
     assert "> Ignore the landing gear this time\n>\n> Priority: joints\n" in project
     assert "a creature, a place or a whole scene" in project and "**It is a prompt, not a finished spec.**" in project
     assert "`SET: level=scout|study|final`" in project and "key `level`" in project
-    assert "`review/round_report.md`" in project, "done criteria of the goal"
+    assert "`review/round_report_<round>.md`" in project and "`review/goal_<round>.md`" in project, "done criteria of the goal"
     for old in ("Stage:", "Parts of this task", "Software / environment", "### First round", "Goals and checks",
                 "## How to work with the artist"):
         assert old not in md, f"old core or rules text: {old}"
@@ -72,6 +76,7 @@ def test_build_brief_head_and_project_document(h: H):
 
 def test_first_round_in_the_project_document(h: H):
     sc = _scene(h)
+    ka.task(sc, {"recipe": "default"})  # Mule Legacy
     md, project = _project(sc)
     assert "set no task sentence on export – the first round works out the goal" in project
     first = project[project.index("## First round"):]
@@ -85,9 +90,9 @@ def test_first_round_in_the_project_document(h: H):
 
 
 def test_package_in_brief_folder_and_work_folder(h: H):
-    """Export copies the package (rules, levels, conductor, roles, hooks, agent types) into the brief folder and creates
-    the work folder next to it (vis map as a tool); gate.conf and settings.json with real paths. If a run is already
-    going there, rules and hooks stay untouched."""
+    """Mule Legacy: export copies the package (rules, levels, conductor, roles, hooks, agent types) into the brief folder
+    and creates the work folder next to it (vis map as a tool); gate.conf and settings.json with real paths. If a run
+    is already going there, rules and hooks stay untouched – also when Mule Default is chosen for the new export."""
     import json
     from sketch_machine import brief_v4
     root = tempfile.mkdtemp()
@@ -96,6 +101,7 @@ def test_package_in_brief_folder_and_work_folder(h: H):
     with open(os.path.join(folder, brief.CORE_FILE), "w", encoding="utf-8") as fh:
         fh.write("old core")
     sc = _scene(h)
+    ka.task(sc, {"recipe": "default"})
     files = brief.export(sc, h.v, folder, "hafen")
     work = os.path.join(root, "work_hafen")
     assert brief_v4.work_dir(folder) == work and os.path.isdir(os.path.join(work, "review"))
@@ -126,16 +132,13 @@ def test_package_in_brief_folder_and_work_folder(h: H):
     with open(os.path.join(folder, "rules.md"), "w", encoding="utf-8") as fh:
         fh.write("Rules of the running run")
     assert brief_v4.running(folder)
+    ka.task(sc, {})  # Mule Default chosen: the running Legacy run keeps its recipe, its texts too
     files = brief.export(sc, h.v, folder, "hafen")
     assert open(os.path.join(folder, "rules.md"), encoding="utf-8").read() == "Rules of the running run"
     assert "rules.md" not in files and "project.md" in files and "brief.md" in files
-
-
-def _text_note(title, *texts):
-    import numpy as np
-    from sketch_machine.scene import Note
-    return Note(title, np.array([1.0, 2.0, 0.0]),
-                board={"items": [{"kind": "text", "x": 0, "y": 80 * k, "text": t} for k, t in enumerate(texts)]})
+    assert not os.path.exists(os.path.join(folder, "CONTRACT.md")), "no second way of working in a running run"
+    assert "`conductor.md`" in open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
+    assert "rules.md" in open(os.path.join(folder, "project.md"), encoding="utf-8").read()
 
 
 def test_review_round_only_what_is_new(h: H):
@@ -148,8 +151,11 @@ def test_review_round_only_what_is_new(h: H):
     root = tempfile.mkdtemp()
     base = os.path.join(root, "alpaka_brief")
     sc = _scene(h)
-    sc.notes += [_text_note("Wheel", "Wheel bigger"), _text_note("Saddle", "Saddle made of leather"),
-                 _text_note("Handlebar", "Handlebar straight")]
+    core = sc.core
+    ka.task(sc, {"recipe": "default"})  # Mule Legacy: its package update is part of this test
+    ka.text_note(h, "Wheel", "Wheel bigger")
+    saddle = ka.text_note(h, "Saddle", "Saddle made of leather")
+    ka.text_note(h, "Handlebar", "Handlebar straight")
     brief.export(sc, h.v, base, "alpaka")
     gate = os.path.join(base, ".claude", "hooks", "gate.conf")
     stamp = os.path.getmtime(gate), open(os.path.join(base, "brief.md"), encoding="utf-8").read()
@@ -159,9 +165,10 @@ def test_review_round_only_what_is_new(h: H):
         n.pop("uid", None)
     json.dump(data, open(os.path.join(base, "brief.json"), "w", encoding="utf-8"))
     # review: wheel changed, saddle deleted, pedal new, handlebar the same
-    wheel = next(n for n in sc.notes if n.title == "Wheel")
-    wheel.board = {"items": [{"kind": "text", "x": 0, "y": 0, "text": "Wheel much bigger, 26 inch"}]}
-    sc.notes = [n for n in sc.notes if n.title != "Saddle"] + [_text_note("Pedal", "Pedals made of aluminum")]
+    wheel = next(n for n in read.notes(sc) if n.title == "Wheel")
+    notes.set_values(core, wheel.id, board={"items": [{"kind": "text", "x": 0, "y": 0, "text": "Wheel much bigger, 26 inch"}]})
+    notes.removed(core, saddle)
+    ka.text_note(h, "Pedal", "Pedals made of aluminum")
     target = review_round.next_folder(base)
     assert os.path.dirname(target) == os.path.join(base, review_round.ROUNDS_DIR)
     assert os.path.basename(target).startswith("review_01_") and review_round.round_number(target) == 1
@@ -211,10 +218,7 @@ def test_review_round_only_what_is_new(h: H):
     assert open(local, encoding="utf-8").read() == "LEVEL=final\n" and os.path.isfile(work_tool)
     assert open(os.path.join(base, "brief.md"), encoding="utf-8").read() == stamp[1], "content stays"
     # the note's id stays across saving and loading
-    path = os.path.join(root, "s.sketch.json")
-    sc.save(path)
-    loaded, _ = Scene.load(path)
-    assert [n.uid for n in loaded.notes] == [n.uid for n in sc.notes]
+    assert [n.uid for n in read.notes(ka.reopened(sc))] == [n.uid for n in read.notes(sc)]
 
 
 def test_review_round_from_the_app(h: H):
@@ -224,22 +228,22 @@ def test_review_round_from_the_app(h: H):
     root = tempfile.mkdtemp()
     base = os.path.join(root, "x_brief")
     sc = h.v.scene
-    keep = sc.brief_task
+    keep = read.brief(sc.core)[0]
     try:
-        sc.brief_task = {}
+        ka.task(sc, {})
         h.w.export_brief_to(base)
-        sc.brief_task = {"based_on": base}
+        ka.task(sc, {"based_on": base})
         target = h.w.export_brief_to()
         assert review_round.round_number(target) == 1 and os.path.isfile(os.path.join(target, "review.md"))
         assert h.w.last_brief == os.path.abspath(base)
-        sc.brief_task = {"based_on": os.path.join(root, "doesnotexist")}
+        ka.task(sc, {"based_on": os.path.join(root, "doesnotexist")})
         try:
             h.w.export_brief_to()
             assert False, "no round without a brief"
         except ValueError as exc:
             assert "brief.json" in str(exc)
     finally:
-        sc.brief_task = keep
+        ka.task(sc, keep)
 
 
 def test_review_round_in_the_dialog(h: H):
@@ -261,12 +265,11 @@ def test_review_round_in_the_dialog(h: H):
     dlg.based_on.setText(base)
     dlg._sync()
     assert "review_02_" in dlg.based_on_info.text()
-    dlg.discuss.setChecked(True)
-    assert dlg.round_folder() is None and "review.md" not in dlg.prompt.toPlainText()
-    dlg.discuss.setChecked(False)
+    assert not dlg.recipe_row.isEnabled() and "Review" in dlg.recipe_info.text(), "the round keeps its brief's recipe"
     dlg.based_on.setText(os.path.join(root, "empty"))
     assert dlg.round_folder() is None and "brief.json" in dlg.based_on_info.text()
-    assert "GATE STATUS" in dlg.prompt.toPlainText(), "normal build brief"
+    assert "START_HERE.md" in dlg.prompt.toPlainText() and "GATE STATUS" not in dlg.prompt.toPlainText(), \
+        "normal build brief (Mule Default)"
     dlg.based_on.setText("")
     assert "based_on" not in dlg.values() and not dlg.based_on_info.text()
 
@@ -301,39 +304,34 @@ def test_general_for_every_object(h: H):
     assert "develop the rest – main bodies, cross-sections, transitions, connections" in md
 
 
-def test_discuss_only(h: H):
-    sc = _scene(h)
-    sc.brief_task = {"kind": "discuss"}
-    md = _md(sc)
-    core = _core(md)
-    assert "**Do not build anything.**" in core and "### First round" not in core and "Work list" not in core
-    assert f"    1. {brief.CLARIFY[0]}" in core, "clarification questions as a guide"
-    how = md[md.index("## How to work with the artist"):]
-    assert "Review sheets" not in how and "bible" not in how and "**Feedback**" in how
-
-
 def test_binding_per_object_in_the_outliner(h: H):
     """Outliner column "Brief": binding on a null (inherited) or an object, in the core under the task;
     saved, one undo step."""
     from sketch_machine.outliner import BRIEF, BRIEF_ROLE
     sc = _scene(h)
-    group = next(n for n in sc.nulls if n.name == "Wing")
-    wing = next(m for m in sc.meshes if m.name == "Wing_L")
-    h.v.set_binding([group.id], "fixed")
-    assert sc.binding_of(wing) == ("fixed", group), "mesh inherits from the null"
+    core = sc.core
+    ka.task(sc, {"recipe": "default"})  # the round card of Mule Legacy
+    group = next(o.id for o in core.objects.values() if o.kind == "null" and o.name == "Wing")
+    wing = next(o.id for o in core.objects.values() if o.kind == "mesh" and o.name == "Wing_L")
+    own = lambda k, i: k.objects[i].settings.get("binding")
+    inherited = lambda i: next((n.settings["binding"] for n in read.ancestors(core, i) if n.settings.get("binding")), None)
+    h.v.set_binding([group], "fixed")
+    assert own(core, wing) is None and inherited(wing) == "fixed", "mesh inherits from the null"
     data = brief.analyse(sc)
     assert data["meshes"][0]["binding"] == "fixed"
     assert data["bindings"] == [{"id": "H1", "name": "Wing", "level": "fixed", "group": True}]
     project = _project(sc)[1]
     assert "| Wing | H1 and everything in it | – (first round) | fixed |" in project, "round card"
-    h.v.set_binding([wing.id], "guide")
-    assert sc.binding_of(wing) == ("guide", wing), "own level beats that of the null"
-    base = tempfile.mkdtemp()
-    again = Scene.from_dict(sc.to_dict(base), base)
-    assert [n.binding for n in again.nulls] == ["fixed"] and again.meshes[0].binding == "guide"
-    sc.undo()  # undo restores copies: fetch the objects again
-    wing = next(m for m in sc.meshes if m.name == "Wing_L")
-    assert wing.binding is None and sc.binding_of(wing)[0] == "fixed"
+    ka.task(sc, {})  # Mule Default names the bound parts too
+    assert "| Wing | H1 and everything in it | fixed |" in _project(sc)[1]
+    ka.task(sc, {"recipe": "default"})
+    h.v.set_binding([wing], "guide")
+    assert own(core, wing) == "guide", "own level beats that of the null"
+    assert brief.analyse(sc)["meshes"][0]["binding"] == "guide"
+    again = ka.reopened(sc).core
+    assert own(again, group) == "fixed" and own(again, wing) == "guide"
+    h.v.undo()
+    assert own(core, wing) is None and inherited(wing) == "fixed"
     h.app.processEvents()
     out = h.w.outliner
     out.rebuild()
@@ -347,10 +345,7 @@ def test_dialog_values(h: H):
     task = brief.task_clean(OLD_TASK)
     dlg = BriefDialog(None, task, selected=0)
     assert dlg.values() == task, "dialog shows the saved task"
-    assert dlg.look.isChecked() and dlg.look.isEnabled()
-    dlg.discuss.setChecked(True)
-    assert not dlg.look.isEnabled() and dlg.values() == {"task": task["task"], "notes": task["notes"],
-                                                         "kind": "discuss"}
+    assert not hasattr(dlg, "discuss") and not hasattr(dlg, "look"), "both switches are gone"
     dlg._clear()
     assert dlg.values() == {}
     picked = BriefDialog(None, {}, selected=3)
@@ -372,34 +367,48 @@ def test_dialog_closes(h: H):
 
 def test_dialog_shows_open_points_before_the_export(h: H):
     """Open points from the scene are in the dialog, not in the brief; a hint if there is no goal and no notes."""
-    from sketch_machine.scene import NoteAnchor
-    import numpy as np
     sc = _scene(h)
-    sc.notes[0].anchors.append(NoteAnchor(np.array([0.0, 30.0, 0.0])))
+    ka.anchor_added(sc, read.notes(sc)[0].id, [0.0, 30.0, 0.0])
+    ka.done(h)
     checks = brief.precheck(sc, brief.analyse(sc))
     assert any(p.startswith("N1 Wing: ") and " 2 " in p for p in checks["points"]), checks["points"]
     assert "wing" in checks["text"] and "wing_l" in checks["text"], "note titles and names count"
-    assert brief.part_hints({}, "") == [tr("Kein Auftragssatz und keine Notizen – die KI kennt das Ziel nicht")]
-    assert not brief._mentions("original", ["rig"]) and brief._mentions("rigging, wingjoint", ["rig", "joint"])
-    dlg = BriefDialog(None, {"parts": ["look"]}, 0, checks)
-    assert tr("<b>Vor dem Export prüfen ({0}):</b><br>").format(2) in dlg.hints.text() and not dlg.hints_box.isHidden()
-    dlg.notes.setPlainText("Stimmung: staubig, warmes Licht")
-    assert tr("<b>Vor dem Export prüfen ({0}):</b><br>").format(1) in dlg.hints.text(), "hints follow the text live"
+    assert brief.part_hints({}, "") == [tr("No assignment sentence and no notes – the AI doesn't know the goal")]
+    n = len(checks["points"])
+    dlg = BriefDialog(None, {}, 0, dict(checks, text=""))
+    # folded by default (Felix 2026-11-30): the header says only how many; open, the list
+    assert not dlg.points.expanded() and dlg.points.content.isHidden()
+    assert dlg.points.summary() == tr("{0} open points – the AI asks about them in its first message").format(n + 1)
+    assert "N1 Wing: " in dlg.hints.text()
+    dlg.points.set_expanded(True)
+    assert not dlg.points.content.isHidden() and not dlg.hints_box.isHidden()
+    dlg.notes.setPlainText("Staubig, warmes Licht")
+    assert dlg.points.summary().startswith(f"{n} "), "the count follows the text live"
+    none = BriefDialog(None, {"task": "x"}, 0, {"points": [], "text": ""})
+    assert none.points.summary() == tr("Nothing open – the AI clarifies scope and way of working in its first message")
+    assert none.hints_box.isHidden()
 
 
 def test_autoprompt_in_the_dialog(h: H):
-    """Autoprompt: is in the field, follows the settings (look pre-stage), own changes stay; on export the
-    actual folder instead of the proposed one."""
-    dlg = BriefDialog(None, {}, 0, None, "glider", r"C:\scenes\glider_brief")
+    """Autoprompt: is in the field (folded away, the switch stays visible), follows the settings (recipe), own
+    changes stay; on export the actual folder instead of the proposed one."""
+    light = BriefDialog(None, {}, 0, None, "glider", r"C:\scenes\glider_brief").prompt.toPlainText()
+    assert "START_HERE.md" in light and "CONTRACT.md" in light and r"C:\scenes\glider_brief" in light
+    assert "GATE STATUS" not in light and "conductor.md" not in light, "Mule Default: no hooks to check"
+    dlg = BriefDialog(None, {"recipe": "default"}, 0, None, "glider", r"C:\scenes\glider_brief")  # Mule Legacy
     text = dlg.prompt.toPlainText()
     assert "glider" in text and r"(C:\scenes\glider_brief)" in text and "write_clarified" in text and "set_hero_prompt" not in text
     assert "conductor.md" in text and "project.md" in text and "GATE STATUS" in text and "Core" not in text
     assert "Stufe" in text, "level at the very bottom of the first message"
-    other = BriefDialog(None, {"kind": "discuss"}, 0, None, "glider", r"C:\scenes\glider_brief")
-    talk = other.prompt.toPlainText()
-    assert "Core" in talk and "GATE STATUS" not in talk, "discuss only: old short core"
-    dlg.look.setChecked(True)
-    assert "set_hero_prompt" in dlg.prompt.toPlainText(), "follows the look pre-stage"
+    assert not dlg.prompt_box.expanded() and dlg.prompt.isHidden(), "the text is folded away"
+    assert dlg.layout().isRowVisible(dlg.copy_prompt) and dlg.layout().isRowVisible(dlg.prompt_box)
+    dlg.copy_prompt.setChecked(False)
+    assert not dlg.layout().isRowVisible(dlg.prompt_box), "no autoprompt, no text"
+    dlg.copy_prompt.setChecked(True)
+    image = dlg.recipe_combo.findData("mule_image")
+    dlg.recipe_combo.setCurrentIndex(image)
+    assert "image brief" in dlg.prompt.toPlainText() or "Bild-Brief" in dlg.prompt.toPlainText(), "follows the recipe"
+    dlg.recipe_combo.setCurrentIndex(dlg.recipe_combo.findData("default"))
     # Harbor test 2026-11-12: the session ran in the project folder instead of the brief folder, the hooks were missing. The sentence asks
     # for the brief folder first and names it twice (location of the session, brief).
     assert dlg.prompt_text(r"D:\neu\glider_brief").count(r"D:\neu\glider_brief") == 2
@@ -407,7 +416,8 @@ def test_autoprompt_in_the_dialog(h: H):
     if os.sep == "\\":
         assert r"C:\x\05_built\b_brief" in dlg.prompt_text("C:/x/05_built\\b_brief"), "path without mixed slashes"
     dlg.prompt.setPlainText(r"Own text for C:\scenes\glider_brief")
-    dlg.look.setChecked(False)
+    assert dlg.prompt_box.summary() == tr("Autoprompt text (your own version)")
+    dlg.task.setText("changed")
     assert dlg.prompt.toPlainText().startswith("Own text"), "own change stays"
 
 
@@ -419,9 +429,9 @@ def test_clarified_in_the_dialog(h: H):
                                                {"question": "Color?", "answer": "decide"}]}
     dlg = BriefDialog(None, {}, clarified=c)
     assert dlg.layout().isRowVisible(dlg.clarified_label.parentWidget())
-    assert dlg.clarified_label.text().startswith(tr("{0} Punkt{1}").format(2, "e") + tr(" und eine Zusammenfassung"))
-    assert dlg.clarified_text() == "A glider.\n\n• Foldable? → Yes\n• Color? → " + tr("entscheidet die KI")
+    assert dlg.clarified_label.text().startswith(tr("{0} point(s)").format(2, "e") + tr(" and a summary"))
+    assert dlg.clarified_text() == "A glider.\n\n• Foldable? → Yes\n• Color? → " + tr("the AI decides")
     dlg.clarified_drop.setChecked(True)
-    assert dlg.clear_clarified and dlg.clarified_drop.text() == tr("Behalten")
+    assert dlg.clear_clarified and dlg.clarified_drop.text() == tr("Keep")
     dlg.clarified_drop.setChecked(False)
     assert not dlg.clear_clarified

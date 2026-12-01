@@ -4,11 +4,11 @@ surface and never hangs on the border in the middle; a short slip is dropped, a 
 neighbouring surface. A new stroke never moves existing lines. Applies equally to fill and curve surfaces."""
 import numpy as np
 
+from sketch_machine.core import read, draw
+from sketch_machine.vp.snapping import _point_mesh_distance
+from tests import core_build as ka
 from tests.harness import H, line
 from tests.test_loft import _size
-from sketch_machine import network
-from sketch_machine.scene import PatchSurface
-from sketch_machine.vp.snapping import _point_mesh_distance
 
 
 def _poly_dist(pts, poly):
@@ -18,42 +18,23 @@ def _poly_dist(pts, poly):
     return float(np.linalg.norm(a[None] + t[..., None] * ab[None] - pts[:, None], axis=2).min(axis=1).max())
 
 
-def _join_ends(sc, curves):
-    """Make line ends at the same place into shared points (as drawn and snapped)."""
-    network.sync(sc)
-    ends = [(c, k) for c in curves for k in (0, len(c.points) - 1)]
-    for i, (a, ka) in enumerate(ends):
-        for b, kb in ends[i + 1:]:
-            if a is not b and np.linalg.norm(a.points[ka] - b.points[kb]) < 1e-9 and \
-                    network.pid_of(a, ka) != network.pid_of(b, kb):
-                network.join(sc, a, ka, b, kb)
-                network.sync(sc)
-
-
 def _body(h: H, top_kind):
     """Top surface (L-shaped fill surface or square curve surface, y = 0) with a wall at the front edge z = 0
-    (curve surface going down, shared border line). -> (top surface, wall, all lines)"""
-    sc = h.new_scene()
-    sc.new_stroke()
+    (curve surface going down, shared border line), all in one line object. -> (top surface id, wall id, all lines)"""
+    h.new_scene()
+    oid = ka.object(h)
     if top_kind == "fill":
         P = [[0, 0, 0], [6, 0, 0], [6, 0, 2], [2, 0, 2], [2, 0, 6], [0, 0, 6]]
     else:
         P = [[0, 0, 0], [6, 0, 0], [6, 0, 4], [0, 0, 4]]
     P = [np.array(p, float) for p in P]
-    top_lines = []
-    for a, b in zip(P, P[1:] + P[:1]):
-        sc.add_curve(line(a, b, 25), None)
-        top_lines.append(sc.curves[-1])
-    edge = top_lines[0]  # front edge, shared with the wall
-    wall_lines = [edge]
-    for a, b in (([6, 0, 0], [6, -2, 0]), ([6, -2, 0], [0, -2, 0]), ([0, -2, 0], [0, 0, 0])):
-        sc.add_curve(line(np.array(a, float), np.array(b, float), 13), None)
-        wall_lines.append(sc.curves[-1])
-    _join_ends(sc, top_lines + wall_lines[1:])
-    top = sc.create_fill([(c, False) for c in top_lines]) if top_kind == "fill" else sc.create_patch(top_lines)
-    wall = sc.create_patch(wall_lines)
-    sc.sync_lofts()
-    return top, wall, top_lines + wall_lines[1:]
+    top_lines = [ka.line(h, oid, line(a, b, 25)) for a, b in zip(P, P[1:] + P[:1])]
+    wall_lines = [top_lines[0]] + [ka.line(h, oid, line(np.array(a, float), np.array(b, float), 13)) for a, b in
+                                   (([6, 0, 0], [6, -2, 0]), ([6, -2, 0], [0, -2, 0]), ([0, -2, 0], [0, 0, 0]))]
+    top = ka.fill_surface(h, oid, top_lines) if top_kind == "fill" else ka.curve_surface(h, oid, top_lines)
+    wall = ka.curve_surface(h, oid, wall_lines)
+    ka.done(h)
+    return top, wall, [ka.Ref(h, oid, i) for i in top_lines + wall_lines[1:]]
 
 
 def _draw_z(h: H, top, tip_y):
@@ -72,27 +53,24 @@ def _draw_z(h: H, top, tip_y):
     world.append(np.array(pts[-1], float))
     before = {c.id for c in h.curves()}
     h.stroke_world(np.array(world, float))
-    h.sc.sync_lofts()
-    return [c for c in h.curves() if c.id not in before and not c.paint]
+    return [c for c in h.curves() if c.id not in before and not read.is_paint(c.line)]
 
 
 def _check(h: H, top, wall, existing, new):
-    sc = h.sc
+    core = h.sc.core
     for c, before in existing:  # same shape (an inserted connection point lies on it)
         d = max(_poly_dist(c.points, before), _poly_dist(before, c.points))
         assert d < 1e-9, f"existing line {c.id} moved ({d:.2g})"
-    hosts = {s.id: s for s in (top, wall)}
     for c in new:
-        s = hosts.get(c.plane_id)
-        assert s is not None, f"line {c.id} belongs to none of the surfaces"
-        verts, tris = s.fill_mesh()[:2]
-        size = _size(verts)
-        off = max(_point_mesh_distance(p, verts, tris) for p in c.points) / size
-        assert off < 0.005, f"line {c.id} runs {off:.1%} beside its surface ({s.name})"
-        border = sc.patch_border(s) if isinstance(s, PatchSurface) else \
-            [sc.curve_by_id(i) for cid, _ in s.links for i in sc.link_ids(cid)]
-        border_pids = {p for b in border if b is not None for p in (b.pids or {}).values()}
-        inner = [k for k, pid in (c.pids or {}).items() if 0 < k < len(c.points) - 1 and pid in border_pids]
+        fid = read.plane(c.line)
+        assert fid in (top, wall), f"line {c.id} belongs to none of the surfaces"
+        o, fl = read.find(core, fid)
+        assert o.id == c.oid
+        verts, tris = (np.asarray(x) for x in read.net_world(o, fl)[:2])
+        off = max(_point_mesh_distance(p, verts, tris) for p in c.points) / _size(verts)
+        assert off < 0.005, f"line {c.id} runs {off:.1%} beside its surface ({fl.name})"
+        border_rows = {int(r) for i in read.outlines(fl, o.geo) for r in o.geo.line(i).idx}
+        inner = [k for k in range(1, len(c.line.idx) - 1) if int(c.line.idx[k]) in border_rows]
         assert not inner, f"line {c.id} hangs on the border in the middle (point {inner})"
 
 
@@ -101,8 +79,8 @@ def _run(h: H, kind, tip_y, expect):
     existing = [(c, c.points.copy()) for c in lines]
     new = _draw_z(h, top, tip_y)
     _check(h, top, wall, existing, new)
-    on_top = sum(c.plane_id == top.id for c in new)
-    on_wall = sum(c.plane_id == wall.id for c in new)
+    on_top = sum(read.plane(c.line) == top for c in new)
+    on_wall = sum(read.plane(c.line) == wall for c in new)
     assert (on_top, on_wall) == expect, f"{kind}, tip {tip_y}: {on_top} lines on top, {on_wall} on the wall, expected {expect}"
 
 
@@ -131,17 +109,19 @@ def test_z_stroke_runs_onto_the_wall(h: H):
 
 def test_crossing_does_not_move_existing_line(h: H):
     """A new stroke crosses an existing line (just beside it, within tolerance): the shared point lies
-    on the existing line, it stays as it was – the new stroke comes to it."""
-    sc = h.sc
-    sc.new_stroke()
-    sc.add_curve(line([0, 0, 0], [4, 0, 0], 41), None)
-    old = sc.curves[-1]
-    sc.add_curve(line([2.03, 0.004, -1], [2.0, 0.004, 1], 21), None)
-    new = sc.curves[-1]
-    network.sync(sc)
+    on the existing line, it stays as it was – the new stroke comes to it (core/draw.crossed)."""
+    oid = ka.object(h)
+    old = ka.Ref(h, oid, ka.line(h, oid, line([0, 0, 0], [4, 0, 0], 41)))
+    new = ka.Ref(h, oid, ka.line(h, oid, line([2.03, 0.004, -1], [2.0, 0.004, 1], 21)))
     before = old.points.copy()
-    assert network.connect_crossings(sc, new, [old], 0.01) == 1
-    k = next(j for j, p in old.pids.items() if p in set(new.pids.values()))
+    core = h.sc.core
+    geo, n = draw.crossed(core.objects[oid].geo, new.id, old.id, 0.01)
+    assert n == 1
+    core.write(oid, geo=geo)
+    ka.done(h)
+    shared = set(old.line.idx.tolist()) & set(new.line.idx.tolist())
+    assert len(shared) == 1
+    k = next(j for j in range(len(old.line.idx)) if old.pid(j) in shared)
     pts = old.points
     seg = np.linalg.norm(np.cross(pts[k] - before[0], before[-1] - before[0])) / np.linalg.norm(before[-1] - before[0])
     assert seg < 1e-9, "crossing point lies on the existing line (it stays straight)"

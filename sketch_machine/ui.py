@@ -2,8 +2,9 @@
 (anthracite, muted gray, copper as accent – after the artist's reference)."""
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 # --- Color scheme ---
 BG = "#1e1e1f"          # window, bars
@@ -117,6 +118,16 @@ def _draw(name, p, c):
         p.setPen(QPen(c.darker(160) if c == ICON_ON else c.darker(140), 7, Qt.SolidLine, Qt.FlatCap))
         p.drawLine(QPointF(13, 33), QPointF(13, 41))
         p.drawLine(QPointF(35, 33), QPointF(35, 41))
+    elif name == "magnet_all":  # Magnet that also snaps to the backdrop: two horseshoes
+        for x0, y0, w in ((5, 7, 6), (27, 17, 5)):
+            s = 18 if w == 6 else 15
+            p.setPen(QPen(c, w, Qt.SolidLine, Qt.FlatCap))
+            p.drawArc(QRectF(x0, y0, s, s), 0, 180 * 16)
+            p.drawLine(QPointF(x0, y0 + s / 2), QPointF(x0, y0 + s + 2))
+            p.drawLine(QPointF(x0 + s, y0 + s / 2), QPointF(x0 + s, y0 + s + 2))
+            p.setPen(QPen(c.darker(160) if c == ICON_ON else c.darker(140), w, Qt.SolidLine, Qt.FlatCap))
+            p.drawLine(QPointF(x0, y0 + s + 2), QPointF(x0, y0 + s + 8))
+            p.drawLine(QPointF(x0 + s, y0 + s + 2), QPointF(x0 + s, y0 + s + 8))
     elif name == "translate":
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             _arrow(p, 24 + dx * 3, 24 + dy * 3, 24 + dx * 17, 24 + dy * 17)
@@ -309,6 +320,63 @@ def swatch(rgb, current=False):
     return QIcon(pix)
 
 
+class Collapsible(QWidget):
+    """A section that folds away: a one-line header (arrow + short summary) and the content below it, closed by
+    default. set_summary() keeps the header saying what is inside while it is closed; the window around it shrinks
+    again when it closes (dialogs, settings)."""
+    toggled = Signal(bool)
+
+    def __init__(self, summary="", content=None, expanded=False, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.header = QToolButton()
+        self.header.setObjectName("collapsibleHeader")
+        self.header.setCheckable(True)
+        self.header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.header.toggled.connect(self._toggled)
+        lay.addWidget(self.header)
+        self.content = None
+        self._summary = summary
+        if content is not None:
+            self.set_content(content)
+        self.header.setChecked(expanded)
+        self._toggled(expanded)
+
+    def set_content(self, widget):
+        if self.content is not None:
+            self.layout().removeWidget(self.content)
+            self.content.setParent(None)
+        self.content = widget
+        self.layout().addWidget(widget)
+        widget.setVisible(self.expanded())
+
+    def set_summary(self, text):
+        self._summary = text
+        self.header.setText(text)
+
+    def summary(self):
+        return self._summary
+
+    def expanded(self):
+        return self.header.isChecked()
+
+    def set_expanded(self, on):
+        self.header.setChecked(bool(on))
+
+    def _toggled(self, on):
+        self.header.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        self.header.setText(self._summary)
+        if self.content is not None:
+            self.content.setVisible(on)
+        win = self.window()
+        if not on and win is not self and win.isVisible():  # closed: the window gives the space back
+            win.adjustSize()
+        self.toggled.emit(on)
+
+
 STYLE = f"""
 QMainWindow, QWidget {{ background: {BG}; color: {TEXT}; font-size: 12px; }}
 QMenuBar {{ background: {BG}; color: {TEXT}; border-bottom: 1px solid {LINE}; }}
@@ -354,4 +422,6 @@ QScrollBar::handle:horizontal {{ background: {LINE}; border-radius: 4px; min-wid
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QAbstractScrollArea::corner {{ background: {PANEL}; }}
 QLabel#railCaption {{ color: {TEXT_DIM}; font-size: 10px; }}
+QToolButton#collapsibleHeader {{ color: {TEXT_DIM}; padding: 2px 4px; text-align: left; }}
+QToolButton#collapsibleHeader:checked {{ background: transparent; color: {TEXT}; border: 1px solid transparent; }}
 """

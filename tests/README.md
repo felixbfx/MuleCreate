@@ -1,20 +1,19 @@
 # Tests
 
-## Three levels
+## Two levels
 
 | Level | What | Duration | When | Command |
 |---|---|---|---|---|
 | 1 Core | data model and calculation without a window | seconds | after every change | `python tests/run.py --core` |
 | 2 Operation | the real program in a real window, real mouse events | minutes | the affected area while working, everything before every commit to the shared core | `python tests/run.py [name part …]` |
-| 3 Large | review run and measurement on the harbour scene | minutes | after every step of the rebuild plan, before every package | `python tests/run.py --gross`, `python bench/hafen.py` |
 
-Without arguments, levels 1 and 2 run, the fast ones first.
+Without arguments, both levels run, the fast ones first.
 
 A test file belongs to level 1 if it carries the line `LEVEL = "core"`. Its tests get `h = None` and no window is
-opened; the harness check modes still apply. Everything else is level 2.
+opened. Everything else is level 2.
 
-Level 3 needs the frozen harbour scene (`Feedback/2026-11-11_architektur/messlatte/hafen_messlatte.mule`); it is not
-in Git.
+Measurements on the large harbour scene (not in Git) are in `bench/` (`real_mouse.py`, `edit_measure.py`,
+`transform_measure.py`, `core_compare.py`, `core_steps.py`).
 
 ## Results
 
@@ -26,17 +25,13 @@ them individually.
 
 ## Check modes
 
-In every test the harness switches on check modes that compare a fast path against the safe, slow one
-(`SM_FAST=1` turns them off for measurements):
+In every test the harness switches on check modes (`SM_FAST=1` turns them off for measurements):
 
-| Check mode | compares |
+| Check mode | checks |
 |---|---|
+| `model.CHECK` | after every undo step and every Undo/Redo the whole core scene: every id unique and below the next free one, every reference of the right kind (`Scene.check`, strict) |
 | `Renderer.VERIFY_STROKES` | partial upload of the strokes and the remembered surface table against the full preparation |
 | `DisplayListMixin.VERIFY_LISTS` | remembered stroke entries per line object against freshly assembled ones |
-| `SurfaceSyncMixin.VERIFY_SYNC` | skipped and co-moved surfaces against the full reconciliation; report book against the stamp |
-| `Scene.VERIFY_UNDO` | shared undo copy against the full copy |
-| `Scene.VERIFY_INDEX` | directories (object, line to an id) against the search over all lists |
-| `SurfaceObject.VERIFY_KEY` | remembered surface key against the recomputed one |
 
 A check mode only catches what a test plays through. Every change to reconciliation, undo or display is therefore also
 reviewed by a second, independent agent (this is how two gaps in the report book were found on 12 Nov. that all tests
@@ -45,10 +40,15 @@ had let through).
 ## Rules for new tests
 
 - What can be checked without a window goes into level 1.
-- Read the scene through the harness queries (`h.world(line)`, `h.object_of(line)`, `h.connected(a, ka, b, kb)`,
-  `h.surfaces_of(obj)`, `h.shape(surface)`), not through inner fields such as `curve.points` or `curve.pids`. With the
-  object islands and the placement per object (rebuild plan, stage 2), where points live and how connections are
-  stored will change; then the harness is adapted instead of every test. Old tests are converted when they break.
+- Build the starting scene on the core: `tests/core_build.py` (line objects, lines, fill and curve surfaces, nulls,
+  notes) for window tests, the core functions directly (`core/model.py`, e.g. `tests/test_core.quad`) for level 1,
+  or load a file with `core/file.open_scene`. Read through the core (`core/read/`, `core_build.Ref`), not through
+  fields a test happens to know. There is no old scene model any more (`scene.py` was deleted).
+- Comparisons with the old program: what it did is recorded once in `tests/assets/*_alt.json` (with the starting
+  scenes in core format, `tests/assets/*.mule`), recorded before the old model was deleted. Files of the old formats
+  (versions 1–6) are opened only through the frozen reader `sketch_machine/legacy_1_6` (`core/file.open_scene`); it is
+  never changed (`test_old_versions` checks it byte for byte). One real file per old version is in
+  `tests/scenes_alt/`.
 - Never check speed by the clock, but by the work counters (`sketch_machine/counters.py`, example
   `tests/test_messlatte.py`): times depend on the machine, counters do not.
 - Never compare nets by point count or `np.allclose` without a shape check (the subdivision depends on curvature).

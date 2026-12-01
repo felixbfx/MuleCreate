@@ -1,0 +1,166 @@
+{
+ "verts": 1664,
+ "faces": 1662,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 8,
+  "4": 1656
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "3": 8
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 0,
+   "valence": 3,
+   "boundary": false,
+   "bend": 92.2,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    0.0,
+    0.45,
+    0.25
+   ]
+  },
+  {
+   "v": 15,
+   "valence": 3,
+   "boundary": false,
+   "bend": 92.2,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    0.0,
+    -0.45,
+    0.25
+   ]
+  },
+  {
+   "v": 24,
+   "valence": 3,
+   "boundary": false,
+   "bend": 92.2,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    0.0,
+    -0.45,
+    -0.25
+   ]
+  },
+  {
+   "v": 39,
+   "valence": 3,
+   "boundary": false,
+   "bend": 92.2,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    0.0,
+    0.45,
+    -0.25
+   ]
+  },
+  {
+   "v": 1416,
+   "valence": 3,
+   "boundary": false,
+   "bend": 89.8,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    1.6,
+    -0.35,
+    -0.21
+   ]
+  },
+  {
+   "v": 1431,
+   "valence": 3,
+   "boundary": false,
+   "bend": 89.8,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    1.6,
+    0.35,
+    -0.21
+   ]
+  },
+  {
+   "v": 1392,
+   "valence": 3,
+   "boundary": false,
+   "bend": 86.8,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    1.6,
+    0.35,
+    0.21
+   ]
+  },
+  {
+   "v": 1407,
+   "valence": 3,
+   "boundary": false,
+   "bend": 86.8,
+   "hops": 0,
+   "tags": [
+    "cap",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": true,
+   "co": [
+    1.6,
+    -0.35,
+    0.21
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "casing: corners held along the length, flat held ends"
+}

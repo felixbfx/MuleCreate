@@ -2,19 +2,20 @@
 What lies in front of the plane stays untinted."""
 import numpy as np
 
+from sketch_machine.core import draw
+from tests import core_build as ka
 from tests.harness import H
 
 
 def _setup(h):
     h.new_scene()
-    sc = h.sc
-    plane = sc.new_plane(np.array([0.0, 0.0, 0.0]), np.array([1.0, 0, 0]), np.array([0, 1.0, 0]))
-    plane.size_u = plane.size_v = 4.0
-    sc.new_stroke()
+    plane = draw.plane_created(h.sc.core, "Ebene", [0.0, 0.0, 0.0], [1.0, 0, 0], [0, 1.0, 0], 4.0)
+    oid = ka.object(h)
     # dark stroke behind the plane (z = -2), one piece sticks out sideways past the plane
-    sc.add_curve(np.linspace([-1.0, 0.5, -2.0], [5.0, 0.5, -2.0], 40), None, np.full(40, 0.25))
+    ka.line(h, oid, np.linspace([-1.0, 0.5, -2.0], [5.0, 0.5, -2.0], 40), width=0.25)
     # the same stroke in front of the plane (z = +2)
-    sc.add_curve(np.linspace([-1.0, -0.8, 2.0], [5.0, -0.8, 2.0], 40), None, np.full(40, 0.25))
+    ka.line(h, oid, np.linspace([-1.0, -0.8, 2.0], [5.0, -0.8, 2.0], 40), width=0.25)
+    ka.done(h)
     h.v.selection = []
     h.v._changed()
     h.camera([0.5, 0.0, 0.0], 14, [0.0, 0.0, 1.0])

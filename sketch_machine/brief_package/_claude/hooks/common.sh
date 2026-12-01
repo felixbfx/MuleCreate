@@ -43,11 +43,13 @@ re='\.(py|pyw|vfl|vex|h|hda|hdanc|otl|hip|hiplc|hipnc|blend|usd|usda|usdc|bat|cm
 [[ $tool == Write || $tool == Edit || $tool == NotebookEdit ]] && [[ $fpath =~ $re ]] && is_code_write=1
 # shell command that writes (approximate)
 is_write_cmd=0
-re='(>|tee |sed +-i|cp |mv |rm |rmdir|del |ren |Set-Content|Out-File|Add-Content|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|Clear-Content|WriteAll|chmod |truncate|touch )'
-[[ $cmd =~ $re ]] && is_write_cmd=1
+re='(>|tee |sed +-i|cp |mv |rm |rmdir|mkdir |(^|[ ;&|(])(dd|install|ln) |sort .*-o|del |ren |Set-Content|Out-File|Add-Content|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|Clear-Content|WriteAll|chmod |truncate|touch )'
+# v5.5: redirections that write nothing (2>/dev/null, >/dev/null, 2>&1, > NUL) are no write - they made read commands look like writes
+cmd_w="$(printf '%s' "$cmd" | sed -E 's#[0-9&]?>>?[[:space:]]*(/dev/null|NUL|\$null)([[:space:];|&)]|$)#\2#g; s#[0-9]?>&[0-9]([[:space:];|&)]|$)#\1#g')"
+[[ $cmd_w =~ $re ]] && is_write_cmd=1
 # files nobody may change during a run: hook settings and scripts (incl. gate.local.conf), agent types, rules, roles, the brief itself, the gate logs
-re_prot_path='(\.claude[/\\]+(settings[^/\\]*\.json|hooks|agents)|'"$BRIEFNAME"'[/\\]+(rules\.md|levels\.md|CLAUDE\.md|core\.md|conductor\.md|brief\.md|brief\.json|context\.md|project\.md|roles[/\\])|review[/\\]+gate[/\\])'
-re_prot_cmd='(\.claude[/\\]+(settings|hooks|agents)|settings(\.local)?\.json|rules\.md|levels\.md|CLAUDE\.md|roles[/\\]|gate\.conf|gate\.local\.conf|gate\.ps1|review[/\\]+gate|disableAllHooks)'
+re_prot_path='(\.claude[/\\]+(settings[^/\\]*\.json|hooks|agents)|'"$BRIEFNAME"'[/\\]+(rules\.md|levels\.md|CLAUDE\.md|core\.md|conductor\.md|brief\.md|brief\.json|context\.md|project\.md|roles[/\\]|review_rounds[/\\])|review[/\\]+gate[/\\])'
+re_prot_cmd='(\.claude[/\\]+(settings|hooks|agents)|settings(\.local)?\.json|rules\.md|levels\.md|CLAUDE\.md|roles[/\\]|gate\.conf|gate\.local\.conf|gate\.ps1|review[/\\]+gate|review_rounds|disableAllHooks)'
 # v4 #6: live tools (Houdini / Blender MCP) and the read-only ones the main chat may use
 re_live_any='^mcp__(houdini|blender)'
 re_live_ro='^mcp__houdini[A-Za-z0-9_-]*__(inspect|geo|problems|screenshot)$|^mcp__blender[A-Za-z0-9_-]*__(get_[A-Za-z0-9_]+|search_[A-Za-z0-9_]+)$'

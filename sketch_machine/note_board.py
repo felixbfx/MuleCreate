@@ -3,7 +3,10 @@
 Lies semi-transparent over the viewports (the sketch stays visible) or as its own window (e.g. on
 the second monitor). Ctrl+V pastes images and text, files can be dragged in. Every change lands
 in the note immediately (one undo step in the shared history, Ctrl+Z/Ctrl+Y also in the board); images live
-in the scene (scene.assets) and are saved with it in the same file (like PureRef).
+in the scene (core: settings of the scene, read.board_image) and are saved with it in the same file (like PureRef).
+
+Notes are read from the kern (lesen.notiz – records, read only) and written through kern/notizen.py. Where a function
+takes a "sitzung", it is the session (vp.scene: kern/sitzung.py).
 """
 import base64
 import copy
@@ -22,9 +25,9 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsItem, QGraphicsPix
                                QGraphicsScene, QGraphicsTextItem, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QSlider, QToolButton, QVBoxLayout, QWidget)
 
-from . import board_links, shapes, timing, ui, video
+from . import board_links, keymap, prefs, shapes, timing, ui, video
+from .core import read, notes
 from .note_tool import camera_glyph, note_font
-from .scene import unique_name
 from .vp.common import HOLD_MS, HOLD_PX
 from .i18n import tr
 
@@ -59,33 +62,24 @@ BACKDROP_PAD = 36.0  # margin around the selection when creating (extra room at 
 BACKDROP_SHADE = (34, 62)  # darkening (alpha of black) of the surface and the title bar
 AUTO_PAD = 16.0  # margin of the auto backdrops: with title bar below the distance of the groups (board_links.SECTION_GAP),
 #                  otherwise neighbors overlap
-BOARD_PEN_DEFAULT = 4.0  # brush width in the board in board units (independent of zoom), Ctrl+Shift scales
-BOARD_PEN_RANGE = (0.3, 200.0)
-_board_pen = None  # remembered width (QSettings board_pen)
+BOARD_PEN_DEFAULT = prefs.default("board_pen")  # brush width in the board in board units (independent of zoom)
+BOARD_PEN_RANGE = prefs.range_of("board_pen")
 
 
 def board_pen():
-    global _board_pen
-    if _board_pen is None:
-        from PySide6.QtCore import QSettings
-        _board_pen = QSettings("SketchMachine", "SketchMachine").value("board_pen", BOARD_PEN_DEFAULT, type=float)
-    return _board_pen
+    return prefs.get("board_pen")  # (Preferences → Drawing; Ctrl+Shift scales in the board)
 
 
 def set_board_pen(width):
-    global _board_pen
-    from PySide6.QtCore import QSettings
-    _board_pen = min(max(float(width), BOARD_PEN_RANGE[0]), BOARD_PEN_RANGE[1])
-    QSettings("SketchMachine", "SketchMachine").setValue("board_pen", _board_pen)
-    return _board_pen
+    return prefs.put("board_pen", width)
 
 
 SETTLE_MS = 500  # painting: this long after the last stroke without a new one, only then into the note (undo step) and show the connection
 LINK_SHOW_MS = 2500  # this long the board shows after painting what the stroke connects (selected: permanent)
 LINK_COLOR = QColor(96, 196, 206)
 # pen colors of the board (None = ink: follows the interface); plus a custom color via the color wheel
-BOARD_COLORS = ((None, tr("Tinte")), ((0.80, 0.22, 0.20), tr("Rot")), ((0.20, 0.42, 0.80), tr("Blau")),
-                ((0.24, 0.58, 0.30), tr("Grün")), ((0.92, 0.56, 0.16), "Orange"))
+BOARD_COLORS = ((None, tr("Ink")), ((0.80, 0.22, 0.20), tr("Red")), ((0.20, 0.42, 0.80), tr("Blue")),
+                ((0.24, 0.58, 0.30), tr("Green")), ((0.92, 0.56, 0.16), "Orange"))
 
 
 def _rgba(color, alpha=None):
@@ -325,7 +319,7 @@ class ImageItem(QGraphicsPixmapItem):
 
 
 class VideoItem(ImageItem):
-    """Reference video on the board: an image (preview in scene.assets, counts for arrows, captions, sections and the
+    """Reference video on the board: an image (preview stored in the scene, counts for arrows, captions, sections and the
     brief like any image) with playback. The video's frames only replace the display during playback, at the same
     pixel size – places on the image (uv of the arrows) stay valid. The board controls playback (NoteBoard.toggle_video)."""
     BAR_SHARE, BUTTON_SHARE = 0.045, 0.11  # timeline and button as a fraction of the shorter image side
@@ -382,7 +376,7 @@ class VideoItem(ImageItem):
         p.drawText(bar.adjusted(bar.height() * 0.4, 0, -bar.height() * 0.4, 0), Qt.AlignRight | Qt.AlignVCenter,
                    f"{video.time_label(self.position)} / {video.time_label(self.duration)}")
         if self.absent:
-            p.drawText(self.image_rect(), Qt.AlignCenter, tr("Video fehlt"))
+            p.drawText(self.image_rect(), Qt.AlignCenter, tr("Video missing"))
         elif not self.playing:
             center, radius = self._button()
             p.setPen(Qt.NoPen)
@@ -692,11 +686,11 @@ class ShotRow(QFrame):
         top = QHBoxLayout()
         top.setSpacing(2)
         self.color = QToolButton()
-        self.color.setToolTip(tr("Farbe der Kamera (Kategorien) – neue Kameras haben immer die Standardfarbe"))
+        self.color.setToolTip(tr("Camera colour (categories) – new cameras always get the default colour"))
         self.color.clicked.connect(self._color_menu)
         top.addWidget(self.color)
         self.name = QToolButton()
-        self.name.setToolTip(tr("Name der Kamera – klicken zum Umbenennen"))
+        self.name.setToolTip(tr("Camera name – click to rename"))
         self.name.clicked.connect(self._rename)
         self.name.setObjectName("camname")
         self.name.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -706,16 +700,19 @@ class ShotRow(QFrame):
         top = QHBoxLayout()
         top.setSpacing(2)
         self.frame = QToolButton()
-        self.frame.setToolTip(tr("Frames dieser Stellung (bis zur nächsten) – klicken: zum ersten springen, Rechtsklick: ändern"))
+        self.frame.setToolTip(tr("Frames of this position (until the next) – click: jump to the first, right-click: "
+        "change"))
         self.frame.clicked.connect(lambda: self._later(lambda vp, cam, pose: vp.set_frame(pose.frame)))
         self.frame.setContextMenuPolicy(Qt.CustomContextMenu)
         self.frame.customContextMenuRequested.connect(lambda _p: self._set_frame())
         top.addWidget(self.frame)
         top.addStretch(1)
         self.buttons = {}
-        for key, text, tip in (("look", "👁", tr("Durch diese Kamera schauen (bei dieser Stellung) – Esc verlässt sie")),
-                               ("set", "⟲", tr("Stellung ändern: bekommt die Ansicht, durch die du gerade schaust – keine Animation")),
-                               ("add", "➜", tr("Neue Stellung ab dem aktuellen Frame aus der Ansicht, durch die du gerade schaust (Fahrt) – neues Bild"))):
+        for key, text, tip in (("look", "👁", tr("Look through this camera (at this position) – Esc leaves it")),
+                               ("set", "⟲", tr("Change position: takes the view you are looking through – no "
+                               "animation")),
+                               ("add", "➜", tr("New position from the current frame, from the view you are looking "
+                               "through (camera move) – new picture"))):
             b = QToolButton(text=text)
             b.setToolTip(tip)
             b.clicked.connect(lambda _=False, k=key: self._action(k))
@@ -726,7 +723,7 @@ class ShotRow(QFrame):
         focal.setSpacing(4)
         self.focal = QSlider(Qt.Horizontal)
         self.focal.setRange(0, 1000)
-        self.focal.setToolTip(tr("Brennweite dieser Stellung – hält den Ausschnitt (Alt: reiner Zoom)"))
+        self.focal.setToolTip(tr("Focal length of this position – keeps the framing (Alt: plain zoom)"))
         self.focal.sliderPressed.connect(self._focal_pressed)
         self.focal.valueChanged.connect(self._focal_moved)
         self.focal.sliderReleased.connect(self._focal_released)
@@ -750,7 +747,7 @@ class ShotRow(QFrame):
         vp = self.board.vp
         if vp is None or not self.item.shot:
             return None
-        cam = vp.scene.timing.camera_by_id(self.item.shot["cam"])
+        cam = read.shots(vp.scene).camera_by_id(self.item.shot["cam"])
         pose = timing.pose_by_id(cam, self.item.shot["pose"]) if cam is not None else None
         return (vp, cam, pose) if pose is not None else None
 
@@ -763,7 +760,7 @@ class ShotRow(QFrame):
         pix.fill(QColor.fromRgbF(*cam.rgb))
         self.color.setIcon(QIcon(pix))
         self.name.setText(cam.name)
-        self.frame.setText(timing.pose_range_label(cam, pose, vp.scene.timing.end))
+        self.frame.setText(timing.pose_range_label(cam, pose, read.shots(vp.scene).end))
         self.focal.blockSignals(True)
         self.focal.setValue(_mm_to_slider(pose.mm))
         self.focal.blockSignals(False)
@@ -807,7 +804,7 @@ class ShotRow(QFrame):
         ref = self._ref()
         if ref is None:
             return
-        text, ok = QInputDialog.getText(self.board, tr("Kamera umbenennen"), tr("Name"), text=ref[1].name)
+        text, ok = QInputDialog.getText(self.board, tr("Rename camera"), tr("Name"), text=ref[1].name)
         if ok and text.strip() and text.strip() != ref[1].name:
             self._later(lambda vp, cam, pose: vp.set_cam_props(cam, name=text.strip()))
 
@@ -817,8 +814,8 @@ class ShotRow(QFrame):
         if ref is None:
             return
         vp, cam, pose = ref
-        tm = vp.scene.timing
-        value, ok = QInputDialog.getInt(self.board, tr("Stellung ab Frame"), tr("Frame"), pose.frame, tm.start, tm.end)
+        tm = read.shots(vp.scene)
+        value, ok = QInputDialog.getInt(self.board, tr("Position from frame"), tr("Frame"), pose.frame, tm.start, tm.end)
         if ok and value != pose.frame:
             self._later(lambda vp, cam, pose: vp.move_pose(cam, pose, value))
 
@@ -836,7 +833,7 @@ class ShotRow(QFrame):
             vp.begin_focal(cam)
         keep = not (QApplication.keyboardModifiers() & Qt.AltModifier)
         vp.set_cam_focal(cam, _slider_to_mm(v), keep, pose=pose)
-        self.mm.setText(f"{pose.mm:.0f} mm")
+        self.mm.setText(f"{_slider_to_mm(v):.0f} mm")
         if not self.focal.isSliderDown():
             self._later(lambda vp, cam, pose: vp.end_focal(cam, pose))
 
@@ -976,10 +973,10 @@ class BoardView(QGraphicsView):
         self.setMouseTracking(True)
 
     def event(self, e):
-        # Ctrl+V/Z/Y belong to the board – otherwise the shortcuts of the main window take over (Ctrl+V pasted the
-        # 3D clipboard instead of the image)
-        if e.type() == QEvent.ShortcutOverride and e.modifiers() & Qt.ControlModifier and \
-                e.key() in (Qt.Key_V, Qt.Key_Z, Qt.Key_Y, Qt.Key_C, Qt.Key_X):
+        # the board's keys (keymap context "board": paste, undo, copy …) belong to the board – otherwise the shortcuts
+        # of the main window take over (Ctrl+V pasted the 3D clipboard instead of the image)
+        if e.type() == QEvent.ShortcutOverride and e.modifiers() & (Qt.ControlModifier | Qt.AltModifier) and \
+                keymap.matches(e, "board"):
             e.accept()
             return True
         return super().event(e)
@@ -1103,8 +1100,8 @@ class BoardView(QGraphicsView):
         for st in strokes:
             st.set_points(st.pts, [max(w * factor, 0.05) for w in st.widths])
         if strokes:
-            self.board.hint.setText((tr("Dicke der gewählten Striche ({0})") if self.scene().selectedItems() else
-                                     tr("Dicke aller Striche im Brett ({0})")).format(len(strokes)))
+            self.board.hint.setText((tr("Width of the selected strokes ({0})") if self.scene().selectedItems() else
+                                     tr("Width of all strokes on the board ({0})")).format(len(strokes)))
         return bool(strokes)
 
     def _scale_pen(self, factor, at=None):
@@ -1112,7 +1109,7 @@ class BoardView(QGraphicsView):
         w = set_board_pen(board_pen() * factor)
         self._pen_show = (at if at is not None else self._cursor, time.monotonic() + 1.2)
         QTimer.singleShot(1300, self.viewport().update)
-        self.board.hint.setText(tr("Pinselbreite im Brett: {0:.2g} (gilt bei jedem Zoom)").format(w))
+        self.board.hint.setText(tr("Brush width on the board: {0:.2g} (the same at every zoom)").format(w))
         self.viewport().update()
 
     def _erase_at(self, pos):
@@ -1143,11 +1140,11 @@ class BoardView(QGraphicsView):
         self._stroke_w = float(np.mean(s.widths))
         self._start = QPointF(s.pts[0])
         if self._shape is not None:
-            extra = tr(" · Strg: Quadrat") if self._shape["kind"] == "rect" else tr(" · Strg: Winkelschritte") \
+            extra = tr(" · Ctrl: square") if self._shape["kind"] == "rect" else tr(" · Ctrl: angle steps") \
                 if self._shape["kind"] == "arc" else ""
-            self.board.hint.setText(tr("{0} erkannt – Maus: Größe{1} · Loslassen: fertig").format(shapes.NAMES[self._shape['kind']], extra))
+            self.board.hint.setText(tr("{0} recognized – mouse: size{1} · release: done").format(shapes.NAMES[self._shape['kind']], extra))
         else:
-            self.board.hint.setText(tr("Gerade – Strg: Winkelschritte · Loslassen: fertig"))
+            self.board.hint.setText(tr("Straight line – Ctrl: angle steps · release: done"))
         self._update_straight(self._last)
 
     @staticmethod
@@ -1251,7 +1248,7 @@ class BoardView(QGraphicsView):
             taken = self.hero_names(skip=item)
             if not item.hero_name:  # default: smallest free number in the whole scene
                 item.hero_name = next(f"Hero {n}" for n in range(1, len(taken) + 2) if f"Hero {n}" not in taken)
-            item.hero_name = unique_name(item.hero_name, taken)
+            item.hero_name = _free_name(item.hero_name, taken)
         self.board.commit()
         self.viewport().update()
         if item.hero:
@@ -1262,7 +1259,7 @@ class BoardView(QGraphicsView):
         names = {i.hero_name for i in self.scene().items() if isinstance(i, ImageItem) and i.hero and i is not skip}
         vp = self.board.vp
         if vp is not None:
-            for note in vp.scene.notes + [vp.scene.global_note]:
+            for note in read.notes(vp.scene) + [read.project_note(vp.scene)]:
                 if note.id != self.board.note_id:
                     names |= {i.get("hero_name") for i in note.board.get("items", []) if i.get("hero")}
         return names - {None, ""}
@@ -1300,7 +1297,7 @@ class BoardView(QGraphicsView):
         edit.hide()
         edit.deleteLater()
         if apply and _on_scene(item, self.scene()) and name and name != item.hero_name:
-            item.hero_name = unique_name(name, self.hero_names(skip=item))  # duplicate: append _1, _2 …
+            item.hero_name = _free_name(name, self.hero_names(skip=item))  # duplicate: append _1, _2 …
             self.board.commit()
         self.viewport().update()
 
@@ -1445,12 +1442,12 @@ class BoardView(QGraphicsView):
         p.drawEllipse(tip, 7 * px, 7 * px)
 
         def what(item):
-            return ("Screenshot" if item.view else tr("Bild")) if isinstance(item, ImageItem) else                 "Text" if isinstance(item, TextBlock) else tr("ins Leere")
+            return ("Screenshot" if item.view else tr("Picture")) if isinstance(item, ImageItem) else                 "Text" if isinstance(item, TextBlock) else tr("into empty space")
         kind = link["kind"]
         text = (f"„{board_links.label_of(source)}“ → {what(target)}" if kind == "link" else
                 f"{what(source)} → {what(target)}" if kind == "image" else
-                tr("Markierung auf {0}").format(what(target)) if kind == "mark" and target is not None else
-                tr("unklar – kein Ende an Text oder Bild"))
+                tr("Mark on {0}").format(what(target)) if kind == "mark" and target is not None else
+                tr("unclear – no end on text or picture"))
         at = self.mapFromScene(tip)
         p.save()
         p.resetTransform()
@@ -1480,13 +1477,13 @@ class BoardView(QGraphicsView):
         ctrl, shift = bool(e.modifiers() & Qt.ControlModifier), bool(e.modifiers() & Qt.ShiftModifier)
         if ctrl and shift:  # as in the 3D view: Ctrl+Shift = thickness of the strokes (selected, otherwise all)
             if self._scale_strokes(1.1 ** steps):
-                self.board.commit(burst="board-widths")
+                self.board.commit()
             return
         if ctrl and (self.board.paint_tool is not None or not isinstance(item, (ImageItem, TextBlock))):
             return self._scale_pen(1.15 ** steps, self.mapToScene(e.position().toPoint()))  # as in the 3D view: brush
         if ctrl and isinstance(item, (ImageItem, TextBlock)):  # Ctrl+mouse wheel on image/text (without painting): scale
             item.setScale(max(0.02, item.scale() * ZOOM_STEP ** steps))
-            self.board.commit(burst="board-wheel")  # notches of a rotation: one undo step
+            self.board.commit()  # (every notch is its own undo step)
         else:
             self._zoom_by(ZOOM_STEP ** steps)
 
@@ -1505,42 +1502,44 @@ class BoardView(QGraphicsView):
         if item is None:
             if can_paste:  # into the void: paste copied elements here
                 menu = QMenu(self)
-                menu.addAction(tr("Einfügen\tStrg+V"), self.board.paste)
+                menu.addAction(tr("Paste") + "\t" + keymap.label("board.paste"), self.board.paste)
                 menu.exec(e.globalPos())
             return
         menu = QMenu(self)
         row = getattr(item, "row", None) if item.shot else None
         if row is not None and row._ref() is not None:
             _vp, cam, _pose = row._ref()
-            menu.addAction(tr("Durch die Kamera schauen\tDoppelklick"), lambda: row._action("look"))
-            menu.addAction(tr("Kamera umbenennen …"), row._rename)
-            menu.addAction(tr("Stellung ab Frame …"), row._set_frame)
-            sizes = menu.addMenu(tr("Symbolgröße"))
+            menu.addAction(tr("Look through the camera\tDouble-click"), lambda: row._action("look"))
+            menu.addAction(tr("Rename camera …"), row._rename)
+            menu.addAction(tr("Position from frame …"), row._set_frame)
+            sizes = menu.addMenu(tr("Symbol size"))
             for f in (0.25, 0.5, 1.0, 2.0, 4.0):
                 a = sizes.addAction(f"× {f:g}")
                 a.setCheckable(True)
                 a.setChecked(abs(cam.size - f) < 1e-6)
                 a.triggered.connect(lambda _=False, f=f: row._later(lambda vp, c, p: vp.set_cam_props(c, size=f)))
             menu.addSeparator()
-        menu.addAction(tr("Bildunterschrift …") if not item.caption else tr("Bildunterschrift ändern …"),
+        menu.addAction(tr("Caption …") if not item.caption else tr("Edit caption …"),
                        lambda: self.edit_caption(item))
         if isinstance(item, VideoItem) and not item.absent:
-            menu.addAction(tr("Standbild ins Brett"), lambda: self.board.video_still(item))
+            menu.addAction(tr("Add still to the board"), lambda: self.board.video_still(item))
         menu.addSeparator()
         if not item.isSelected():  # right click on an unselected image: this one is meant
             self.scene().clearSelection()
             item.setSelected(True)
-        menu.addAction(tr("Kopieren\tStrg+C"), self.board.copy_selection)
-        menu.addAction(tr("Ausschneiden\tStrg+X"), lambda: self.board.copy_selection(cut=True))
+        menu.addAction(tr("Copy") + "\t" + keymap.label("board.copy"), self.board.copy_selection)
+        menu.addAction(tr("Cut") + "\t" + keymap.label("board.cut"), lambda: self.board.copy_selection(cut=True))
         if can_paste:
-            menu.addAction(tr("Einfügen\tStrg+V"), self.board.paste)
+            menu.addAction(tr("Paste") + "\t" + keymap.label("board.paste"), self.board.paste)
         menu.exec(e.globalPos())
 
     def edit_caption(self, item):
         """Write an image's caption – applies to the same image in all notes (one undo step)."""
         from PySide6.QtWidgets import QInputDialog
         text, ok = QInputDialog.getMultiLineText(
-            self, tr("Bildunterschrift"), tr("Wofür steht das Bild hier, und worauf kommt es an? (z. B. „nur das Scharnier links – die Proportionen des Fotos gelten nicht“; leer: keine Unterschrift)"),
+            self, tr("Caption"), tr("What does this picture stand for here, and what matters about it? "
+            "(e.g. “only the hinge on the left – the photo's proportions don't "
+            "apply”; empty: no caption)"),
             item.caption)
         if not ok or text.strip() == item.caption:
             return
@@ -1739,36 +1738,36 @@ class BoardView(QGraphicsView):
                 self.scene().focusItem().clearFocus()
                 return
             return super().keyPressEvent(e)
-        mods = e.modifiers()
-        if e.key() == Qt.Key_V and mods & Qt.ControlModifier:
+        aid = keymap.match(e, "board")  # (keymap.py, context "board"; Esc is fixed)
+        if aid == "board.paste":
             return self.board.paste()
-        if e.key() in (Qt.Key_C, Qt.Key_X) and mods & Qt.ControlModifier:  # elements from board to board
-            return self.board.copy_selection(cut=e.key() == Qt.Key_X)
-        if mods & Qt.ControlModifier and e.key() in (Qt.Key_Z, Qt.Key_Y):  # same history as in the 3D view
-            return self.board.undo(redo=e.key() == Qt.Key_Y or bool(mods & Qt.ShiftModifier))
-        if e.key() == Qt.Key_A and not mods:  # pen
+        if aid in ("board.copy", "board.cut"):  # elements from board to board
+            return self.board.copy_selection(cut=aid == "board.cut")
+        if aid in ("board.undo", "board.redo"):  # same history as in the 3D view
+            return self.board.undo(redo=aid == "board.redo")
+        if aid == "board.pen":
             return self.board.set_paint_tool("pen")
-        if e.key() == Qt.Key_D and not mods:  # eraser
+        if aid == "board.eraser":
             return self.board.set_paint_tool("eraser")
-        if e.key() == Qt.Key_B and not mods:  # backdrop around the selection
+        if aid == "board.backdrop":  # backdrop around the selection
             return self.board.add_backdrop()
-        if e.key() == Qt.Key_B and mods == Qt.ShiftModifier:  # auto backdrops by proximity
+        if aid == "board.auto_backdrops":  # auto backdrops by proximity
             return self.board.auto_backdrops()
         if e.key() == Qt.Key_Escape and self.board.paint_tool is not None:  # first painting off, then close
             return self.board.set_paint_tool(None)
-        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+        if aid == "board.delete":
             for item in self.scene().selectedItems():
                 self.scene().removeItem(item)
             self.board.commit()
             return
         if e.key() == Qt.Key_Escape:
             return self.board.close_board()
-        if e.key() == Qt.Key_Space and not mods:  # video: running or selected – play/pause
+        if aid == "board.play":  # video: running or selected – play/pause
             chosen = self.board.video_item or next((i for i in self.scene().selectedItems()
                                                     if isinstance(i, VideoItem)), None)
             if chosen is not None:
                 return self.board.toggle_video(chosen)
-        if e.key() == Qt.Key_F:  # show everything
+        if aid == "board.fit":  # show everything
             return self.board.fit()
         super().keyPressEvent(e)
 
@@ -1801,6 +1800,7 @@ class NoteBoard(QFrame):
         self._settle_timer = QTimer(self, singleShot=True, interval=SETTLE_MS)
         self._settle_timer.timeout.connect(self._settle)
         self._settle_strokes = []
+        self._settle_waits = False  # the timer fired, the commit waits for the end of a drag (Scene.when_idle)
         self.setObjectName("noteboard")
         self.gscene = QGraphicsScene(self)
         self.gscene.setSceneRect(QRectF(-20000, -20000, 40000, 40000))
@@ -1810,14 +1810,15 @@ class NoteBoard(QFrame):
         self.gscene.selectionChanged.connect(self.view.viewport().update)  # selected strokes show their connection
         self.gscene.changed.connect(lambda _rects: follow_arrows(self.gscene))  # Mule arrows follow text and image
         self.title = QLineEdit()
-        self.title.setPlaceholderText(tr("Überschrift"))
+        self.title.setPlaceholderText(tr("Heading"))
         self.title.setFont(note_font(24 if overlay else 18))
         head = QHBoxLayout()
         head.setContentsMargins(18 if overlay else 10, 12 if overlay else 8, 12 if overlay else 6, 4)
         if not overlay:  # panel: Local (clicked note) | Global (note of the whole scene)
             self.scope_buttons = {}
-            for key, text, tip in (("local", tr("Lokal"), tr("Die im Viewport angeklickte Notiz")),
-                                   ("global", "Global", tr("Notiz der ganzen Szene: Projekt-Infos, Moodboard, allgemeine Prompts"))):
+            for key, text, tip in (("local", tr("Local"), tr("The note clicked in the viewport")),
+                                   ("global", "Global", tr("Note for the whole scene: project info, moodboard, "
+                                   "general prompts"))):
                 b = QToolButton()
                 b.setText(text)
                 b.setCheckable(True)
@@ -1830,12 +1831,19 @@ class NoteBoard(QFrame):
         head.addWidget(self.title, 1)
         self.cam_button = QToolButton()
         self.cam_button.setIcon(camera_icon(INK))
-        self.cam_button.setToolTip(tr("Ansicht als Bild einfügen (aktuelle Perspektive, ohne Bedienelemente) – Doppelklick aufs Bild fliegt dorthin zurück"))
+        self.cam_button.setToolTip(tr("Insert view as picture (current perspective, without controls) – double-click "
+        "the picture to fly back there"))
         self.cam_button.clicked.connect(self.add_snapshot)
         head.addWidget(self.cam_button)
         self.backdrop_button = QToolButton()
         self.backdrop_button.setIcon(backdrop_icon(INK))
-        self.backdrop_button.setToolTip(tr("Backdrop (B): Rahmen mit Titel um die Auswahl (sonst in der Mitte) – markiert, was zusammengehört; am Reiter verschieben nimmt den Inhalt mit, im Sketch Brief ein eigener Abschnitt · Rechtsklick: Auto-Backdrops (Shift+B)"))
+        keymap.bind_text(self.backdrop_button, "setToolTip", keymap.fmt(tr('Backdrop ({key:board.backdrop}): frame '
+        'with a title around the selection '
+        '(otherwise in the middle) – marks what '
+        'belongs together; moving it by its tab '
+        'takes the content along, its own section '
+        'in the Sketch Brief · right-click: auto '
+        'backdrops ({key:board.auto_backdrops})')))
         self.backdrop_button.clicked.connect(self.add_backdrop)
         self.backdrop_button.setContextMenuPolicy(Qt.CustomContextMenu)
         self.backdrop_button.customContextMenuRequested.connect(self._backdrop_menu)
@@ -1849,7 +1857,10 @@ class NoteBoard(QFrame):
         self.paint_button = QToolButton()
         self.paint_button.setText("✎")
         self.paint_button.setCheckable(True)
-        self.paint_button.setToolTip(tr("Malen (A: Stift, D: Radierer, Esc: aus) – Größe und Druck wie im 3D-View, Farbe daneben"))
+        keymap.bind_text(self.paint_button, "setToolTip", keymap.fmt(tr('Paint ({key:board.pen}: pen, '
+        '{key:board.eraser}: eraser, Esc: off) – '
+        'size and pressure as in the 3D view, color '
+        'next to it')))
         self.paint_button.clicked.connect(lambda on: self.set_paint_tool("pen" if on else None))
         head.addWidget(self.paint_button)
         self.color_buttons = []  # pen colors of the board: fixed colors and a custom one (color wheel)
@@ -1857,13 +1868,13 @@ class NoteBoard(QFrame):
         for rgb, name in BOARD_COLORS:
             b = QToolButton(objectName="swatch")
             b.setIconSize(QSize(18, 18))
-            b.setToolTip(tr("Stiftfarbe: {0}").format(name))
+            b.setToolTip(tr("Pen color: {0}").format(name))
             b.clicked.connect(lambda _=False, c=rgb: self.set_pen_color(c))
             self.color_buttons.append((b, rgb))
             head.addWidget(b)
         self.custom_button = QToolButton(objectName="swatch")
         self.custom_button.setIconSize(QSize(18, 18))
-        self.custom_button.setToolTip(tr("Eigene Stiftfarbe (Farbrad)"))
+        self.custom_button.setToolTip(tr("Own pen color (color wheel)"))
         self.custom_button.clicked.connect(self._open_color_popup)
         head.addWidget(self.custom_button)
         head.addSpacing(4)
@@ -1872,27 +1883,36 @@ class NoteBoard(QFrame):
         if overlay:
             button = QToolButton()
             button.setText("✕")
-            button.setToolTip(tr("Schließen (Esc) – der Inhalt landet in der Notiz"))
+            button.setToolTip(tr("Close (Esc) – the content goes into the note"))
             button.clicked.connect(self.close_board)
         else:
             self.pin_button = QToolButton()  # pinned: panel stays visible also while drawing, painting and in edit
             self.pin_button.setText("📌")
             self.pin_button.setCheckable(True)
-            self.pin_button.setToolTip(tr("Anheften: das Notizbrett bleibt in jedem Modus sichtbar (Zeichnen, Malen, Edit) – als Referenzbrett"))
+            self.pin_button.setToolTip(tr("Pin: the note board stays visible in every mode (Draw, Paint, Edit) – as "
+            "a reference board"))
             self.pin_button.clicked.connect(lambda on: on_pin and on_pin(on))
             head.addWidget(self.pin_button)
             button = QToolButton()
             button.setText("⤢")
-            button.setToolTip(tr("Maximieren: das Brett füllt das ganze Programmfenster (Esc: zurück)"))
+            button.setToolTip(tr("Maximize: the board fills the whole program window (Esc: back)"))
             button.clicked.connect(lambda: on_maximize and on_maximize())
         head.addWidget(button)
-        self.empty = QLabel(tr("Im Viewport eine Notiz anklicken – hier steht dann alles, was zu ihr gehört."))
+        self.empty = QLabel(tr("Click a note in the viewport – everything belonging to it appears here."))
         self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
-        self.hint = QLabel(tr("Strg+V: Bild oder Text einfügen · Dateien hineinziehen · Doppelklick: Text · Kamera: Ansicht als Bild (Doppelklick darauf fliegt zurück) · A/✎: malen, D: radieren · B: Backdrop (Shift+B: automatisch) · Ecken ziehen: skalieren · Entf: löschen · Strg+Z/Y · Mausrad/Alt+Rechts: zoomen · Mitte/Alt+Ziehen: verschieben · F: alles zeigen · Esc: schließen") if overlay else
-                           tr("Strg+V / hineinziehen: Bild, Text · Doppelklick: Text · Kamera: Ansicht · A: malen · B: Backdrop · ⤢: groß"))
+        self._hint_text = (keymap.fmt(tr('{key:board.paste}: paste picture or text · drag files in · double-click: '
+        'text · camera: view as picture (double-click it to fly back) · '
+        '{key:board.pen}/✎: paint, {key:board.eraser}: erase · '
+        '{key:board.backdrop}: backdrop ({key:board.auto_backdrops}: automatic) · '
+        'drag corners: scale · {key:board.delete}: delete · '
+        '{key:board.undo}/{key:board.redo} · wheel/Alt+right: zoom · '
+        'middle/Alt+drag: pan · {key:board.fit}: show all · Esc: close')) if overlay else
+                           keymap.fmt(tr('{key:board.paste} / drag in: picture, text · double-click: text · camera: '
+                           'view · {key:board.pen}: paint · {key:board.backdrop}: backdrop · ⤢: large')))
+        self.hint = QLabel()
         self.hint.setWordWrap(True)
-        self._hint_text = self.hint.text()
+        keymap.bind_text(self.hint, "setText", self._hint_text)
         self.review_bar = self._make_review_bar(overlay)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 8)
@@ -1976,13 +1996,14 @@ class NoteBoard(QFrame):
         self.review_label.setStyleSheet("color: #b0602a;")
         row.addWidget(self.review_label, 1)
         self.review_play = QToolButton()
-        self.review_play.setText(tr("▶ Anhören"))
-        self.review_play.setToolTip(tr("Die Stelle der Review-Aufnahme abspielen, aus der dieser Entwurf stammt (nochmal: Stopp)"))
+        self.review_play.setText(tr("▶ Listen"))
+        self.review_play.setToolTip(tr("Play the spot of the review recording this draft comes from (again: stop)"))
         self.review_play.clicked.connect(self._review_play)
         row.addWidget(self.review_play)
         accept = QToolButton()
-        accept.setText(tr("✓ Übernehmen"))
-        accept.setToolTip(tr("Entwurf durchgesehen: wird eine normale Notiz (Strg+Z nimmt es zurück)"))
+        accept.setText(tr("✓ Accept"))
+        keymap.bind_text(accept, "setToolTip", keymap.fmt(tr('Draft checked: becomes a normal note ({key:board.undo} '
+        'undoes it)')))
         accept.clicked.connect(self._review_accept)
         row.addWidget(accept)
         self._review_player = self._review_audio = None
@@ -1992,7 +2013,7 @@ class NoteBoard(QFrame):
         return bar
 
     def _review_note(self):
-        note = self.vp.scene.note_by_id(self.note_id) if self.vp is not None and self.note_id is not None else None
+        note = read.note(self.vp.scene, self.note_id) if self.vp is not None else None
         return note if note is not None and note.review else None
 
     def _update_review_bar(self):
@@ -2005,7 +2026,7 @@ class NoteBoard(QFrame):
         r = note.review
         quote = (r.get("quote") or "").strip()
         short = quote if len(quote) <= 160 else quote[:157] + "…"
-        self.review_label.setText(tr("Review-Entwurf · {0}").format(review.clock(r.get("t", 0)))
+        self.review_label.setText(tr("Review draft · {0}").format(review.clock(r.get("t", 0)))
                                   + (f" · „{short}“" if short else ""))
         self.review_label.setToolTip(quote)
         self.review_play.setEnabled(os.path.isfile(self._review_audio_path(r)))
@@ -2034,24 +2055,24 @@ class NoteBoard(QFrame):
         player.setPosition(int(start * 1000))
         player.play()
         self._review_stop.start(int(max(end - start, 1.0) * 1000))
-        self.review_play.setText(tr("■ Stopp"))
+        self.review_play.setText(tr("■ Stop"))
 
     def _review_halt(self):
         self._review_stop.stop()
         if self._review_player is not None:
             self._review_player.stop()
-        self.review_play.setText(tr("▶ Anhören"))
+        self.review_play.setText(tr("▶ Listen"))
 
     def _review_accept(self):
         note = self._review_note()
         if note is None:
             return
         self.commit()
-        self.vp.scene.checkpoint()
-        note.review = None
+        if notes.set_values(self.vp.scene.core, note.id, review=None):
+            self.vp.scene.core.step()
         self.vp._changed()
         self._update_review_bar()
-        self.vp.notify(tr("{0}: Entwurf übernommen – Strg+Z nimmt es zurück").format(note.title or tr("Notiz")))
+        self.vp.notify(keymap.fmt(tr('{0}: draft accepted – {key:board.undo} undoes it')).format(note.title or tr("Note")))
 
     def _show_empty(self, empty):
         if empty:
@@ -2079,10 +2100,10 @@ class NoteBoard(QFrame):
         # --- Open / close ----------------------------------------------------
     def show_note(self, vp, nid):
         """Panel: show this note (None: empty). Changes made beforehand go into the previous note."""
-        if self._settle_timer.isActive() and self.vp is not None:
+        if self._settle_pending() and self.vp is not None:
             self.commit()  # waiting strokes belong to the previous note
         self.vp = vp
-        note = vp.scene.note_by_id(nid) if nid is not None else None
+        note = read.note(vp.scene, nid)
         same = note is not None and note.id == self.note_id  # undo or similar: new state of the same note, view stays
         self.note_id = note.id if note is not None else None
         self._style()
@@ -2101,7 +2122,7 @@ class NoteBoard(QFrame):
         if self.note_id is not None and self.note_id != nid:
             self.commit()
         self.vp = vp
-        note = vp.scene.note_by_id(nid)
+        note = read.note(vp.scene, nid)
         if note is None:
             return
         self.note_id = nid
@@ -2115,7 +2136,7 @@ class NoteBoard(QFrame):
 
     def _clear(self):
         """Clear the board without a text writing the half-empty state into the note on losing focus."""
-        was, self.committing = self.committing, True
+        what, self.committing = self.committing, True
         self.stop_video()
         self.view._end_hero_edit(apply=False)  # open name field belongs to an image that is about to disappear
         # references of the view to elements that are about to be deleted (otherwise every drawing fails afterwards)
@@ -2125,10 +2146,10 @@ class NoteBoard(QFrame):
         try:
             self.gscene.clear()
         finally:
-            self.committing = was
+            self.committing = what
 
     def _load(self, note, keep_view=False):
-        if self._settle_timer.isActive():  # strokes not yet adopted first into their note
+        if self._settle_pending():  # strokes not yet adopted first into their note
             self.commit()
         transform = self.view.transform()
         center = self.view.mapToScene(self.view.viewport().rect().center())
@@ -2139,7 +2160,7 @@ class NoteBoard(QFrame):
         self.view.resetTransform()
         self.title.setText(note.title)
         _populate(self.gscene, self.vp.scene, note.board)
-        if self.vp.scene.is_shot_note(note):
+        if read.is_shot_note(self.vp.scene, note.id):
             self._attach_shot_rows()
         self.loaded, self.loaded_title = self.serialize(), note.title
         self._update_review_bar()
@@ -2169,8 +2190,7 @@ class NoteBoard(QFrame):
                 item.row.refresh()
 
     def is_shots(self):
-        return self.vp is not None and self.note_id is not None and \
-            self.vp.scene.is_shot_note(self.vp.scene.note_by_id(self.note_id))
+        return self.vp is not None and read.is_shot_note(self.vp.scene, self.note_id)
 
     def _shots(self):
         return [i for i in self.gscene.items(Qt.AscendingOrder) if isinstance(i, ImageItem) and i.view]
@@ -2182,8 +2202,9 @@ class NoteBoard(QFrame):
         shots, missing = self._shots(), len(self._missing_shots())
         self.retake_button.setVisible(bool(shots))
         self.retake_button.setToolTip(
-            tr("{0} fehlende Screenshot(s) aus ihrer gespeicherten Kamera neu aufnehmen").format(missing) if missing else
-            tr("Alle {0} Screenshots dieses Bretts neu aufnehmen – je Bild: gespeicherte Kamera, gleiches Seitenverhältnis (Striche passen wieder), X-Ray, Drahtgitter und Licht wie gerade eingestellt. Einzeln: ↻ oben rechts am Bild").format(len(shots)))
+            tr("Retake {0} missing screenshot(s) from their saved camera").format(missing) if missing else
+            tr("Retake all {0} screenshots of this board – per picture: saved camera, same aspect ratio (strokes fit "
+            "again), X-Ray, wireframe and light as currently set. Single: ↻ at the top right of the picture").format(len(shots)))
 
     def retake_missing(self):
         """Retake missing screenshots (image file lost) from their camera – if none is missing, all. Position and
@@ -2195,7 +2216,7 @@ class NoteBoard(QFrame):
             self._retake(item)
         self.commit()
         self._update_retake()
-        self.vp.notify(tr("{0} Screenshot(s) neu aufgenommen – Strg+Z nimmt es zurück").format(len(shots)))
+        self.vp.notify(keymap.fmt(tr('{0} screenshot(s) retaken – {key:board.undo} undoes it')).format(len(shots)))
 
     def retake_item(self, item, current=False):
         """↻ on a screenshot: retake, position and size in the board stay. current: from the current
@@ -2205,15 +2226,15 @@ class NoteBoard(QFrame):
         self._retake(item, current)
         self.commit()
         self._update_retake()
-        self.vp.notify(tr("Screenshot neu aufgenommen") + (tr(" aus der jetzigen Ansicht") if current else "") +
-                       tr(" – Strg+Z nimmt es zurück"))
+        self.vp.notify(tr("Screenshot retaken") + (tr(" from the current view") if current else "") +
+                       keymap.fmt(tr(' – {key:board.undo} undoes it')))
 
     def _retake(self, item, current=False, look=None):
         """Replace the image of a screenshot: in the same aspect ratio as before (placeholder: like the viewport),
         same width in the board."""
         old = item.pixmap()
         aspect = None if item.missing else old.width() / max(old.height(), 1)
-        cam = self.vp.scene.timing.camera_by_id(item.shot["cam"]) if item.shot else None
+        cam = read.shots(self.vp.scene).camera_by_id(item.shot["cam"]) if item.shot else None
         pose = timing.pose_by_id(cam, item.shot["pose"]) if cam is not None else None
         if pose is not None:  # shots: through the camera at its pose (image format, focal length, drawings)
             data, view = self.vp.camera_jpeg(cam, pose.frame, pose=pose), timing.pose_view(pose)
@@ -2225,7 +2246,7 @@ class NoteBoard(QFrame):
         if not pix.loadFromData(QByteArray(data)):
             return
         name = hashlib.sha1(data).hexdigest()[:16] + ".jpg"
-        self.vp.scene.assets[name] = data
+        _image(self.vp, name, data)
         corner = item.sceneBoundingRect().topLeft()
         if not item.missing:  # same width as before (the new image may have more or fewer pixels)
             item.setScale(item.scale() * old.width() / max(pix.width(), 1))
@@ -2238,13 +2259,19 @@ class NoteBoard(QFrame):
         item.update()
 
     def undo(self, redo=False):
-        """Ctrl+Z/Ctrl+Y in the board: same history as in the 3D view; the board shows the state of the note afterwards."""
-        if self.vp is None or self.note_id is None:
+        """Ctrl+Z/Ctrl+Y in the board: same history as in the 3D view; the board shows the state of the note afterwards.
+        An empty board (its note was just undone, or none is clicked) still serves the history: the redo that brings
+        the note back must arrive from where the undo came (Felix' hand test 30.11.: draft undone in the panel – the
+        panel became empty and swallowed Ctrl+Shift+Z/Ctrl+Y)."""
+        if self.vp is None:
             return
-        self.commit()
         nid = self.note_id
+        if nid is not None:
+            self.commit()
         (self.vp.redo if redo else self.vp.undo)()
-        note = self.vp.scene.note_by_id(nid)
+        if nid is None:  # (the panels follow the active note themselves: scene_changed)
+            return
+        note = read.note(self.vp.scene, nid)
         if note is None:  # the note itself was undone
             if self.overlay:
                 self.note_id = None
@@ -2295,8 +2322,6 @@ class NoteBoard(QFrame):
                 if item.caption_parts:
                     entry["caption_parts"] = list(item.caption_parts)
             if isinstance(item, VideoItem):
-                if self.vp is not None:  # copied next to the scene on saving: from now on the copy
-                    item.path = self.vp.scene.video_moved.get(item.path, item.path)
                 entry["video"] = {"path": item.path, "duration": item.duration}
             return entry
         if isinstance(item, StrokeItem) and item.pts:
@@ -2319,13 +2344,13 @@ class NoteBoard(QFrame):
         pairs = [(i, e) for i, e in ((i, self._entry(i)) for i in chosen) if e is not None]
         if not pairs:
             if self.vp is not None:
-                self.vp.notify(tr("Kopieren: erst Bilder oder andere Elemente im Brett wählen"))
+                self.vp.notify(tr("Copy: first select pictures or other items on the board"))
             return False
         mime = QMimeData()
         # the image data comes along (names are content hashes): pasting works in another scene or Mule window too
         files = {e["file"] for _, e in pairs if e.get("kind") == "image" and e.get("file")}
         assets = {f: base64.b64encode(data).decode("ascii") for f in sorted(files)
-                  if self.vp is not None and (data := self.vp.scene.asset_bytes(f)) is not None}
+                  if self.vp is not None and (data := read.board_image(self.vp.scene, f)) is not None}
         mime.setData(BOARD_MIME, json.dumps({"cut": bool(cut), "items": [e for _, e in pairs], "assets": assets})
                      .encode("utf-8"))
         images = [i for i, _ in pairs if isinstance(i, ImageItem)]
@@ -2340,8 +2365,8 @@ class NoteBoard(QFrame):
                 self.gscene.removeItem(item)
             self.commit()
         if self.vp is not None:
-            self.vp.notify((tr("{0} Element(e) ausgeschnitten") if cut else tr("{0} Element(e) kopiert")).format(len(pairs))
-                           + tr(" – in einem anderen Brett mit Strg+V einfügen"))
+            self.vp.notify((tr("{0} item(s) cut") if cut else tr("{0} item(s) copied")).format(len(pairs))
+                           + keymap.fmt(tr(' – paste into another board with {key:board.paste}')))
         return True
 
     def _paste_entries(self, clip, pos):
@@ -2354,12 +2379,12 @@ class NoteBoard(QFrame):
         if self.vp is None or not entries:
             return
         for name, text in (clip.get("assets") or {}).items():  # images from another scene / Mule window
-            if self.vp.scene.asset_bytes(name) is None:
+            if read.board_image(self.vp.scene, name) is None:
                 try:
-                    self.vp.scene.assets[name] = base64.b64decode(text)
+                    _image(self.vp, name, base64.b64decode(text))
                 except (ValueError, TypeError):
                     pass
-        lost = [e for e in entries if e.get("kind") == "image" and self.vp.scene.asset_bytes(e.get("file")) is None]
+        lost = [e for e in entries if e.get("kind") == "image" and read.board_image(self.vp.scene, e.get("file")) is None]
         entries = [e for e in entries if not any(e is x for x in lost)]
         xs, ys = [], []
         for e in entries:
@@ -2393,9 +2418,9 @@ class NoteBoard(QFrame):
             again.setData(BOARD_MIME, json.dumps({"cut": False, "items": clip.get("items") or [],
                                                   "assets": clip.get("assets") or {}}).encode("utf-8"))
             QApplication.clipboard().setMimeData(again)
-        text = tr("{0} Element(e) eingefügt").format(len(entries))
+        text = tr("{0} item(s) pasted").format(len(entries))
         if lost:
-            text += tr(" – {0} Bild(er) fehlen in dieser Szene und wurden ausgelassen").format(len(lost))
+            text += tr(" – {0} picture(s) are missing in this scene and were left out").format(len(lost))
         self.vp.notify(text)
 
     def _attach_shot_rows_new(self, before):
@@ -2419,6 +2444,18 @@ class NoteBoard(QFrame):
         self._settle_timer.start()
 
     def _settle(self):
+        """The timer is not the artist's hand: it commits when no undo step is open (Scene.when_idle) – in the middle
+        of a drag in the 3D view it waits until the drag ends."""
+        if self.vp is None:
+            return self._settled()
+        self._settle_waits = True
+        self.vp.scene.core.when_idle(self._settled)
+
+    def _settle_pending(self):
+        return self._settle_timer.isActive() or self._settle_waits
+
+    def _settled(self):
+        self._settle_waits = False
         strokes, self._settle_strokes = self._settle_strokes, []
         self.commit(light=True)
         for st in reversed(strokes):
@@ -2426,48 +2463,64 @@ class NoteBoard(QFrame):
                 self.view.show_link(st)
                 break
 
-    def commit(self, burst=None, light=False):
-        """Content and heading into the note (one undo step, only if something changed; burst: the same
-        identifier within one second belongs to the same step). light: only board content changed (painting) – the
-        3D view rebuilds nothing, only window title and other open boards of this note."""
-        self._settle_timer.stop()
-        if self.vp is None or self.note_id is None or self.committing:
-            return
-        note = self.vp.scene.note_by_id(self.note_id)
+    def pending(self):
+        """What commit would write into the note – {"board": …, "title": …} – read only, or None: nothing done on this
+        board (a board that only shows never writes – also not when it shows an older state of the note than the
+        core, an undo that did not come through it: it would bring it back), or the note has it already."""
+        if self.vp is None or self.note_id is None:
+            return None
+        note = read.note(self.vp.scene, self.note_id)
         if note is None:
-            return
+            return None
         board, title = self.serialize(), self.title.text().strip()
-        if board != (note.board or {}) or (title and title != note.title):
+        if board == self.loaded and (not title or title == (self.loaded_title or "").strip()):
+            return None
+        if board == (note.board or {}) and (not title or title == note.title):
+            return None
+        return dict(board=board, **({"title": title} if title else {}))
+
+    def commit(self, light=False, step=True):
+        """Content and heading into the note (one undo step, only if something changed). light: only board content
+        changed (painting) – the 3D view rebuilds nothing, only window title and other open boards of this note.
+        step False: into the open undo step, which the caller closes (all drafts of a review at once)."""
+        self._settle_timer.stop()
+        self._settle_waits = False
+        if self.committing:
+            return
+        values = self.pending()
+        if values is not None:
+            session = self.vp.scene
+            note = read.note(session, self.note_id)
+            board, title = values["board"], values.get("title")
             self.committing = True
             title_same = not title or title == note.title
             try:
-                self.vp.scene.checkpoint(burst)
-                note.board = board
-                if title:
-                    note.title = title
-                self.loaded, self.loaded_title = board, note.title
-                if self.vp.scene.is_shot_note(note):  # shots: deleted camera images take their pose along
-                    tm = self.vp.scene.timing
-                    timing.sync_boards(tm)
+                notes.set_values(session.core, note.id, **values)
+                if step:
+                    session.core.step()
+                self.loaded, self.loaded_title = board, title or note.title
+                shots = read.is_shot_note(session, note.id)
+                if shots:  # shots: deleted camera images take their pose along (the board decides: read.shots)
+                    tm = read.shots(session)
                     for v in self.vp.ws.viewports:
                         if v._look is not None and tm.camera_by_id(v._look) is None:
                             v.leave_camera()
                     self.vp.ws.timing_changed.emit()
-                if light and title_same and not self.vp.scene.is_shot_note(note):
-                    self._light_refresh(note)
+                if light and title_same and not shots:
+                    self._light_refresh(note.id)
                 else:
                     self.vp._changed()
             finally:
                 self.committing = False
 
-    def _light_refresh(self, note):
+    def _light_refresh(self, nid):
         """After a light commit: star in the window title, other open boards of this note, note overlay."""
         win = self.vp.window()
         if hasattr(win, "_update_title"):
             win._update_title()
-        for b in _open_boards(self.vp, note.id):
+        for b in _open_boards(self.vp, nid):
             if b is not self and not b.edited():
-                b._load(note, keep_view=True)
+                b._load(read.note(self.vp.scene, nid), keep_view=True)
         self.vp.update_view(all_views=True)
 
         # --- Video ---
@@ -2535,13 +2588,13 @@ class NoteBoard(QFrame):
             if self.vp is not None:
                 self.vp.notify(text)
         if not video.available():
-            return fail(tr("Videos brauchen PySide6-Addons – in dieser Installation nicht vorhanden."))
+            return fail(tr("Videos need PySide6-Addons, which this installation does not have."))
         frames, duration = video.read_frames(path, lambda d: [min(POSTER_MS, d * 0.1)])
         if not frames:
-            return fail(tr("Video konnte nicht gelesen werden: {0}").format(os.path.basename(path)))
+            return fail(tr("Could not read the video: {0}").format(os.path.basename(path)))
         data, ext = _encode(frames[0][1])
         name = hashlib.sha1(data).hexdigest()[:16] + ext
-        self.vp.scene.assets[name] = data
+        _image(self.vp, name, data)
         pix = QPixmap.fromImage(frames[0][1])
         item = VideoItem(pix, name, os.path.abspath(path), duration)
         item.position = frames[0][0]
@@ -2594,10 +2647,11 @@ class NoteBoard(QFrame):
                                        Qt.BlankCursor if tool == "eraser" else Qt.ArrowCursor)
         self.view._cursor = None
         self.view.viewport().update()
-        self.hint.setText(tr("Malen: Stift · am Strichende stillhalten: Gerade/Form · D: Radierer · Esc oder ✎: aus")
+        self.hint.setText(keymap.fmt(tr('Paint: pen · hold still at the stroke end: straight line/shape · '
+        '{key:board.eraser}: eraser · Esc or ✎: off'))
                           if tool == "pen" else
-                          tr("Radierer · Strg+Shift: ganze Striche · A: Stift · Esc oder ✎: aus") if tool == "eraser" else
-                          self._hint_text)
+                          keymap.fmt(tr('Eraser · Ctrl+Shift: whole strokes · {key:board.pen}: pen · Esc or ✎: off')) if tool == "eraser" else
+                          keymap.fmt(self._hint_text))
         if tool is not None:
             self.gscene.clearSelection()
             self.view.setFocus()
@@ -2641,7 +2695,7 @@ class NoteBoard(QFrame):
     def _backdrop_menu(self, at):
         """Right click on the backdrop button: auto backdrops."""
         menu = QMenu(self)
-        menu.addAction(tr("Auto-Backdrops (Shift+B) – um alles, was nah beieinander liegt"), self.auto_backdrops)
+        menu.addAction(keymap.fmt(tr('Auto backdrops ({key:board.auto_backdrops}) – around everything close together')), self.auto_backdrops)
         menu.exec(self.backdrop_button.mapToGlobal(at))
 
     def auto_backdrops(self):
@@ -2675,7 +2729,7 @@ class NoteBoard(QFrame):
         made = []
         for items in groups:
             first = next((i for i in items if isinstance(i, TextBlock)), None)
-            item = BackdropItem(frame(items), board_links.label_of(first, 40) if first is not None else tr("Bilder"))
+            item = BackdropItem(frame(items), board_links.label_of(first, 40) if first is not None else tr("Pictures"))
             self.gscene.addItem(item)
             made.append(item)
         if made:
@@ -2688,7 +2742,7 @@ class NoteBoard(QFrame):
         if self.vp is None or self.note_id is None:
             return None
         if self.is_shots():
-            return self.vp.new_timing_camera(self.vp.scene.note_by_id(self.note_id))
+            return self.vp.new_timing_camera(read.note(self.vp.scene, self.note_id))
         data, view = snapshot(self.vp)
         img = self.add_image(data, ".jpg", self._free_spot(self.view.mapToScene(self.view.viewport().rect().center())),
                              view=view)
@@ -2705,7 +2759,7 @@ class NoteBoard(QFrame):
         if not pix.loadFromData(QByteArray(data)):
             return None
         name = hashlib.sha1(data).hexdigest()[:16] + ext
-        self.vp.scene.assets[name] = bytes(data)
+        _image(self.vp, name, bytes(data))
         img = ImageItem(pix, name, view)
         longest = max(pix.width(), pix.height())
         if longest > IMAGE_MAX:
@@ -2758,7 +2812,7 @@ class NoteBoard(QFrame):
                 data = _download(link)
                 placed = data is not None and self.add_image(data, _ext_of(data), pos) is not None
                 if not placed and self.vp is not None:
-                    self.vp.notify(tr("Bild konnte nicht geladen werden: {0}").format(link[:80]))
+                    self.vp.notify(tr("Picture could not be loaded: {0}").format(link[:80]))
         if not placed and mime.hasText() and mime.text().strip():
             self.add_text(pos, mime.text())
         self.commit()
@@ -2770,7 +2824,7 @@ class NoteBoard(QFrame):
         p = QPainter(pix)
         p.setPen(QPen(INK_DIM, 1, Qt.DashLine))
         p.drawRect(0, 0, 159, 109)
-        p.drawText(pix.rect(), Qt.AlignCenter, tr("Bild fehlt"))
+        p.drawText(pix.rect(), Qt.AlignCenter, tr("Picture missing"))
         p.end()
         return pix
 
@@ -2826,30 +2880,24 @@ def _ext_of(data):
 
 
 def set_hero_prompt(vp, hero, prompt):
-    """Save an approved image prompt on the hero camera with this name (empty: remove) – one undo step.
-    If its board is open, on the image there (otherwise the board would overwrite the note on the next save)."""
-    scene = vp.scene
-    for note in scene.notes + [scene.global_note]:
+    """Save an approved image prompt on the hero camera with this name (empty: remove) – one undo step. What is on
+    the open boards is taken over first (_adopted): a hero image the artist just deleted there is gone – False,
+    nothing is written that the board's next commit would overwrite (review G3)."""
+    commit_open_boards(vp)
+    for note in read.notes(vp.scene) + [read.project_note(vp.scene)]:
         items = note.board.get("items", [])
         k = next((k for k, i in enumerate(items) if i.get("kind") == "image" and i.get("hero")
                   and i.get("hero_name") == hero), None)
         if k is None:
             continue
-        for board in (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None)):
-            if board is not None and board.note_id == note.id:
-                shot = next((i for i in board.gscene.items() if isinstance(i, ImageItem) and i.hero
-                             and i.hero_name == hero), None)
-                if shot is not None:
-                    shot.hero_prompt = prompt
-                    board.commit()
-                    return True
-        scene.checkpoint()
         entry = dict(items[k])
         if prompt:
             entry["hero_prompt"] = prompt
         else:
             entry.pop("hero_prompt", None)
-        note.board = {**note.board, "items": items[:k] + [entry] + items[k + 1:]}
+        _board(vp, note, {**note.board, "items": items[:k] + [entry] + items[k + 1:]})
+        for b in _open_boards(vp, note.id):
+            b._load(read.note(vp.scene, note.id), keep_view=True)
         vp._changed()
         return True
     return False
@@ -2861,13 +2909,13 @@ def set_image_captions(vp, captions, parts=None):
     the image belongs to (hard link image ↔ component); files without an entry keep their parts. Open
     boards show it right away (otherwise the board would overwrite the note on the next save). -> files that are in
     no board."""
-    scene = vp.scene
+    session = vp.scene
     wanted = {f.split("/")[-1]: (t or "").strip() for f, t in captions.items()}
     parts = {f.split("/")[-1]: list(dict.fromkeys(p)) for f, p in (parts or {}).items()}
-    boards = [b for b in (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None))
-              if b is not None and b.note_id is not None]
+    commit_open_boards(vp)  # what the artist did on the boards: steps of their own
+    boards = _open_boards(vp)
     found, changed = set(), []
-    for note in scene.notes + [scene.global_note]:
+    for note in read.notes(session) + [read.project_note(session)]:
         items = note.board.get("items", [])
         hits = [k for k, i in enumerate(items) if i.get("kind") == "image" and i.get("file") in wanted]
         if not hits:
@@ -2900,11 +2948,11 @@ def set_image_captions(vp, captions, parts=None):
             changed.append((note, {**note.board, "items": new}, []))
     changed = [c for c in changed if c[1] != (c[0].board or {})]
     if changed:
-        scene.checkpoint()
         for note, board, open_boards in changed:
-            note.board = board
+            notes.set_values(session.core, note.id, board=board)
             for b in open_boards:
                 b.loaded = board
+        session.core.step()
         vp._changed()
     return sorted(set(wanted) - found)
 
@@ -2913,9 +2961,46 @@ DICTATE_GAP = 80.0  # distance of the dictated text to the image it points to
 
 
 def _open_boards(vp, note_id=None):
-    """Open boards (overlay, panel) – only those of this note, if note_id."""
-    return [b for b in (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None))
-            if b is not None and b.note_id is not None and (note_id is None or b.note_id == note_id)]
+    """Open boards – only those of this note, if note_id. The one list of every board there is: the large board
+    (overlay), the Note panel, the Shots panel. Whoever adopts what the artist did on the boards (saving, export,
+    backup, MCP writers: commit_open_boards) goes through it – a board missing here loses its unadopted edits."""
+    boards = (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None),
+              getattr(vp.ws, "shots_panel", None))
+    return [b for b in boards
+            if b is not None and b.note_id is not None and b.vp is not None and (note_id is None or b.note_id == note_id)]
+
+
+def _adopted(vp, nid):
+    """Whoever writes to the board of a note from outside (MCP, review) first takes over ALL open boards of this
+    note – each is a step of its own by the artist – and then reloads the others: each shows the core. If
+    the same note is open twice (overlay and panel), the changes of the second would otherwise be lost on reload,
+    or the first would overwrite them on the next takeover (review G3). -> the open boards of the note."""
+    boards = _open_boards(vp, nid)
+    for b in boards:
+        b.commit()
+    note = read.note(vp.scene, nid)
+    for b in boards if note is not None else ():
+        # (no longer shows the core: another board has taken over since)
+            b._load(note, keep_view=True)
+    return boards
+
+
+def commit_open_boards(vp):
+    """What the artist did on the open boards into their notes – each its own undo step (before a batch of writes
+    that is one step together, review_notes) – note by note after the rule of _adopted."""
+    for nid in dict.fromkeys(b.note_id for b in _open_boards(vp)):
+        _adopted(vp, nid)
+
+
+def pending_boards(vp):
+    """What the open boards would commit, read only (the backup: never an undo step mid-word, never a rebuild) ->
+    {note id: {"board": …, "title": …}}; of two boards of one note the later wins, as with commit_open_boards."""
+    out = {}
+    for b in _open_boards(vp):
+        values = b.pending()
+        if values is not None:
+            out.setdefault(b.note_id, {}).update(values)
+    return out
 
 
 def open_note_id(vp):
@@ -2924,12 +3009,14 @@ def open_note_id(vp):
     return boards[0].note_id if boards else None
 
 
-def _dictated_entries(gscene, text, links):
+def _dictated_entries(gscene, text, links, avoid=()):
     """Entries for a dictated text on the board in gscene: the text block (next to the first image it
-    points to, otherwise to the right of everything) and per image an arrow from the text to the place uv. links: [(ImageItem, (u, v))]."""
+    points to, otherwise to the right of everything) and per image an arrow from the text to the place uv. links: [(ImageItem, (u, v))].
+    avoid: further rectangles to keep free (text blocks placed just before, not yet in gscene)."""
     block = TextBlock(text)
     size = block.boundingRect().size()
     others = [i.sceneBoundingRect().adjusted(-20, -20, 20, 20) for i in gscene.items() if _top_level(i)]
+    others += [QRectF(r).adjusted(-20, -20, 20, 20) for r in avoid]
     if links:
         r = links[0][0].sceneBoundingRect()
         pos = QPointF(r.right() + DICTATE_GAP, r.top())
@@ -2959,7 +3046,8 @@ def add_dictated_text(vp, note, text, images=()):
     of this board – one undo step. images: [(file as in the brief, with or without "notes/", (u, v) or None =
     image center)]. If the board is open, it lands there (otherwise the board would overwrite the note on the next save).
     -> (number of arrows, [files that are not on this board])."""
-    open_boards = _open_boards(vp, note.id)
+    open_boards = _adopted(vp, note.id)  # what the artist did on the board is a step of its own
+    note = read.note(vp.scene, note.id)
     gscene = open_boards[0].gscene if open_boards else QGraphicsScene()
     if not open_boards:
         _populate(gscene, vp.scene, note.board)
@@ -2975,34 +3063,51 @@ def add_dictated_text(vp, note, text, images=()):
         else:
             u, v = uv if uv else (0.5, 0.5)
             links.append((img, (min(max(float(u), 0.0), 1.0), min(max(float(v), 0.0), 1.0))))
-    entries = _dictated_entries(gscene, text, links)
+    entries = _dictated_entries(gscene, text, links)  # (Ctrl+Z takes only the text)
     if open_boards:
         _populate(gscene, vp.scene, {"items": entries})
         open_boards[0].commit()
         for b in open_boards[1:]:  # the same note open twice (overlay and panel)
-            b._load(note, keep_view=True)
+            b._load(read.note(vp.scene, note.id), keep_view=True)
     else:
         gscene.clear()
-        vp.scene.checkpoint()
-        note.board = {**(note.board or {}), "items": list((note.board or {}).get("items", [])) + entries}
+        _board(vp, note, {**(note.board or {}), "items": list((note.board or {}).get("items", [])) + entries})
         vp._changed()
     return len(links), missing
 
 
-def review_items(scene, gscene, text, shots):
+def _entry_rect(entry):
+    """Rectangle of a text entry (not yet in a gscene)."""
+    block = TextBlock(entry["text"])
+    return QRectF(QPointF(entry["x"], entry["y"]), block.boundingRect().size())
+
+
+def review_items(session, gscene, text, shots, pins=()):
     """Images of a review spot and the text for it as board entries: the images one below the other to the right of the
     content in gscene, the text next to it with one arrow per image to the place that was pointed at. shots: [(JPEG
-    bytes, camera as camera_view or None, (u, v) or None[, caption])]. The images land in
-    scene.assets (name from content and file type). -> (image entries, text entries) – the image entries then already
-    lie in gscene."""
+    bytes, camera as camera_view or None, (u, v) or None[, caption])]. pins: clicks on board pictures during the review
+    [(image bytes, (u, v), caption or None, own text or None)] – each picture only ONCE on the board, however often it
+    was clicked: already on this board it is used where it lies, otherwise it is copied once; every click becomes an
+    arrow to its spot – from its own short text next to the picture, or (no own text) from the main text.
+    An image already on the board (same content) is never added a second time. The images land in the scene
+    (notizen.asset_abgelegt: name from content and file type; in the open undo step, which the caller closes).
+    -> (image entries, text entries) – the image entries then already lie in gscene."""
+    def clamp(uv):
+        u, v = uv
+        return min(max(float(u), 0.0), 1.0), min(max(float(v), 0.0), 1.0)
+
+    on_board = {i.file for i in gscene.items() if isinstance(i, ImageItem)}
     r = gscene.itemsBoundingRect()
     x, y = (r.right() + 60, r.top()) if not r.isEmpty() else (0.0, 0.0)
-    images = []
-    for shot in shots:
-        data, view = shot[0], shot[1]
-        caption = shot[3] if len(shot) > 3 else None
+    images, placed = [], set(on_board)
+
+    def place(data, view=None, caption=None):
+        nonlocal y
         name = hashlib.sha1(data).hexdigest()[:16] + (_ext_of(data) or ".jpg")
-        scene.assets[name] = data
+        notes.asset_stored(session.core, name, data)
+        if name in placed:
+            return name
+        placed.add(name)
         img = QImage.fromData(data)
         scale = min(1.0, IMAGE_MAX / max(img.width(), img.height(), 1))
         entry = {"kind": "image", "x": round(x, 1), "y": round(y, 1), "scale": round(scale, 4), "file": name}
@@ -3012,16 +3117,43 @@ def review_items(scene, gscene, text, shots):
             entry["caption"] = caption
         images.append(entry)
         y += img.height() * scale + (60 if caption else 30)
-    _populate(gscene, scene, {"items": images})
-    by_file = {i.file: i for i in gscene.items(Qt.AscendingOrder) if isinstance(i, ImageItem)}
-    links = []
-    for entry, shot in zip(images, shots):
-        uv = shot[2]
-        if uv is not None and entry["file"] in by_file:
-            u, v = uv
-            links.append((by_file[entry["file"]], (min(max(float(u), 0.0), 1.0), min(max(float(v), 0.0), 1.0))))
+        return name
+
+    shot_names = [place(s[0], s[1], s[3] if len(s) > 3 else None) for s in shots]
+    pin_names = [place(p[0], None, p[2]) for p in pins]
+    _populate(gscene, session, {"items": images})
+    by_file = {}
+    for i in gscene.items(Qt.AscendingOrder):
+        if isinstance(i, ImageItem):
+            by_file.setdefault(i.file, i)
+    links = [(by_file[n], clamp(s[2])) for n, s in zip(shot_names, shots) if s[2] is not None and n in by_file]
+    groups = {}  # same text = one statement: ONE text block, an arrow per (distinct) clicked spot
+    for n, p in zip(pin_names, pins):
+        if n in by_file:
+            groups.setdefault((p[3] or "").strip(), []).append((n, clamp(p[1])))
+    for key, spots in groups.items():
+        groups[key] = _distinct_spots(spots)
+    links += [(by_file[n], uv) for n, uv in groups.pop("", [])]
     texts = _dictated_entries(gscene, text, links) if text.strip() else []
+    rects = [_entry_rect(e) for e in texts if e["kind"] == "text"]
+    for said, spots in groups.items():  # one short text per statement, next to its (first) picture
+        more = _dictated_entries(gscene, said, [(by_file[n], uv) for n, uv in spots], avoid=rects)
+        rects += [_entry_rect(e) for e in more if e["kind"] == "text"]
+        texts += more
     return images, texts
+
+
+PIN_MERGE = 0.08  # clicks on the same picture closer than this (share of the picture) are one spot – one arrow
+
+
+def _distinct_spots(spots):
+    """[(file, (u, v))] without spots right next to an earlier one on the same picture (live clicking „here, here,
+    here“ on one place gives one arrow, not five)."""
+    out = []
+    for n, (u, v) in spots:
+        if not any(m == n and ((u - a) ** 2 + (v - b) ** 2) ** 0.5 < PIN_MERGE for m, (a, b) in out):
+            out.append((n, (u, v)))
+    return out
 
 
 def image_file_bytes(path):
@@ -3038,27 +3170,27 @@ def image_file_bytes(path):
     return None if image.isNull() else _encode(image)[0]
 
 
-def add_review_entries(vp, note, text, shots, checkpoint=True):
+def add_review_entries(vp, note, text, shots, checkpoint=True, pins=()):
     """Review spot into the board of an existing note: images + text with arrows (review_items) – one undo step
-    (checkpoint False: belongs to an already saved step, e.g. all drafts of a review at once).
+    (checkpoint False: into the open step, which the caller closes – all drafts of a review at once; the caller has
+    taken over what the artist did on open boards before, commit_open_boards).
     If the board is open, it lands there (otherwise the board would overwrite the note)."""
-    open_boards = _open_boards(vp, note.id)
+    open_boards = _adopted(vp, note.id) if checkpoint else _open_boards(vp, note.id)  # (the artist's: own steps)
+    note = read.note(vp.scene, note.id)
     if open_boards:
         board = open_boards[0]
-        board.commit()
-        _, texts = review_items(vp.scene, board.gscene, text, shots)
+        _, texts = review_items(vp.scene, board.gscene, text, shots, pins)
         _populate(board.gscene, vp.scene, {"items": texts})
-        board.commit()
+        board.commit(step=checkpoint)
         for b in open_boards[1:]:
-            b._load(note, keep_view=True)
+            b._load(read.note(vp.scene, note.id), keep_view=True)
         return
     gscene = QGraphicsScene()
     _populate(gscene, vp.scene, note.board or {})
-    images, texts = review_items(vp.scene, gscene, text, shots)
+    images, texts = review_items(vp.scene, gscene, text, shots, pins)
     gscene.clear()
-    if checkpoint:
-        vp.scene.checkpoint()
-    note.board = {**(note.board or {}), "items": list((note.board or {}).get("items", [])) + images + texts}
+    _board(vp, note, {**(note.board or {}), "items": list((note.board or {}).get("items", [])) + images + texts},
+           step=checkpoint)
     vp._changed()
 
 
@@ -3068,8 +3200,8 @@ def edit_note_text(vp, note, old, new, title=None):
     heading. One undo step; if the board is open, there (otherwise it would overwrite the note). -> old block text
     or None (heading only). ValueError if old is missing or ambiguous."""
     old = old or ""
-    for b in _open_boards(vp, note.id)[:1]:
-        b.commit()  # whatever is on the board right now counts
+    _adopted(vp, note.id)  # whatever is on the boards right now counts
+    note = read.note(vp.scene, note.id)
     if old:
         texts = [i.get("text", "") for i in (note.board or {}).get("items", []) if i.get("kind") == "text"]
         n = sum(t.count(old) for t in texts)
@@ -3090,9 +3222,8 @@ def edit_note_text(vp, note, old, new, title=None):
             b.title.setText(title.strip())
         b.commit()
         for o in open_boards[1:]:
-            o._load(note, keep_view=True)
+            o._load(read.note(vp.scene, note.id), keep_view=True)
         return before
-    vp.scene.checkpoint()
     before, items = None, []
     for i in (note.board or {}).get("items", []):
         if old and before is None and i.get("kind") == "text" and old in i.get("text", ""):
@@ -3101,9 +3232,9 @@ def edit_note_text(vp, note, old, new, title=None):
             if not i["text"].strip():
                 continue
         items.append(i)
-    note.board = {**(note.board or {}), "items": items}
-    if title is not None and title.strip():
-        note.title = title.strip()
+    notes.set_values(vp.scene.core, note.id, board={**(note.board or {}), "items": items},
+                    **({"title": title.strip()} if title is not None and title.strip() else {}))
+    vp.scene.core.step()
     vp._changed()
     return before
 
@@ -3119,16 +3250,25 @@ def board_for(vp):
 BOARD_MIME = "application/x-mule-board"  # clipboard: board entries (NoteBoard.copy_selection)
 
 
-def _populate(gscene, scene, board):
+def _free_name(name, taken):
+    """name, or name_1, name_2 … – the first one not yet in taken."""
+    free, n = name, 0
+    while free in taken:
+        n += 1
+        free = f"{name}_{n}"
+    return free
+
+
+def _populate(gscene, session, board):
     """Content of a board (stored entries) into a QGraphicsScene: texts, images, painted strokes."""
     arrows = []
-    _fill(gscene, scene, board, arrows)
+    _fill(gscene, session, board, arrows)
     for a in arrows:  # only when everything is placed: find text and image of the Mule arrows
         a._bind(gscene)
         a.follow()
 
 
-def _fill(gscene, scene, board, arrows):
+def _fill(gscene, session, board, arrows):
     for item in board.get("items", []):
         kind = item.get("kind")
         if kind == "text":
@@ -3138,7 +3278,7 @@ def _fill(gscene, scene, board, arrows):
             block.setPos(float(item["x"]), float(item["y"]))
             gscene.addItem(block)
         elif kind == "image":
-            data = scene.asset_bytes(item["file"])
+            data = read.board_image(session, item["file"])
             pix = QPixmap()
             missing = data is None or not pix.loadFromData(QByteArray(data))
             if missing:
@@ -3171,11 +3311,11 @@ def _fill(gscene, scene, board, arrows):
                                         item.get("title", "")))
 
 
-def render_board(scene, board, max_px=2400):
+def render_board(session, board, max_px=2400):
     """Board as one image (images, painting, text on the board background) – for the brief export, so that the
     AI sees the annotations. None: empty."""
     gscene = QGraphicsScene()
-    _populate(gscene, scene, board)
+    _populate(gscene, session, board)
     rect = gscene.itemsBoundingRect()
     if rect.isEmpty():
         return None
@@ -3217,31 +3357,30 @@ def insert_snapshot(vp, nid):
     for board in (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None)):
         if board is not None and board.note_id == nid and (board.overlay is False or board.isVisible()):
             return board.add_snapshot()
-    note = vp.scene.note_by_id(nid)
+    note = read.note(vp.scene, nid)
     if note is None:
         return None
     data, view = snapshot(vp)
     name = hashlib.sha1(data).hexdigest()[:16] + ".jpg"
-    vp.scene.assets[name] = data
+    _image(vp, name, data)
     img = QImage.fromData(data)
     scale = min(1.0, IMAGE_MAX / max(img.width(), img.height(), 1))
     right, top = _content_right_top(vp.scene, note.board.get("items", []))
-    vp.scene.checkpoint()
-    note.board = {"items": list(note.board.get("items", [])) + [
+    _board(vp, note, {"items": list(note.board.get("items", [])) + [
         {"kind": "image", "x": round(right + 40 if right is not None else 0.0, 1), "y": round(top or 0.0, 1),
-         "scale": round(scale, 4), "file": name, "view": view}]}
+         "scale": round(scale, 4), "file": name, "view": view}]})
     vp.ws.active_note = nid
     vp._changed()
     return name
 
 
-def _content_right_top(scene, items):
+def _content_right_top(session, items):
     """Right edge and top edge of the content of a board (from the stored entries) – or (None, None)."""
     right = top = None
     for it in items:
         x, y = float(it.get("x", 0)), float(it.get("y", 0))
         if it.get("kind") == "image":
-            data = scene.asset_bytes(it["file"])
+            data = read.board_image(session, it["file"])
             size = QImage.fromData(data).size() if data else QSize(160, 110)
             w = size.width() * float(it.get("scale", 1.0))
         elif it.get("kind") == "stroke":
@@ -3257,37 +3396,33 @@ def _content_right_top(scene, items):
 
 def open_boards(vp, nid):
     """Boards currently showing this note (Note panel, Shots panel, maximized board)."""
-    boards = (getattr(vp.window(), "_note_board", None), getattr(vp.ws, "note_panel", None),
-              getattr(vp.ws, "shots_panel", None))
-    return [b for b in boards if b is not None and b.note_id == nid and b.vp is not None]
+    return _open_boards(vp, nid) if nid is not None else []
 
 
 def shot_edit(vp, nid, fn, checkpoint=True):
     """Shots: change the board of a shot note from outside (new camera, pose, image) – fn(entries) changes the list of
-    board entries (dicts) and the camera data in the process. Open boards adopt their state beforehand and show the new
-    one afterwards; one undo step (checkpoint=False: the caller has already set it)."""
+    board entries (dicts); what it changes about the cameras it writes into the core itself, into the same open undo
+    step. Open boards adopt their state beforehand and show the new one afterwards; one undo step (checkpoint=False:
+    the caller closes it)."""
     boards = open_boards(vp, nid)
     for b in boards:
         b.commit()
-    note = vp.scene.note_by_id(nid)
+    note = read.note(vp.scene, nid)
     if note is None:
         return None
-    if checkpoint:
-        vp.scene.checkpoint()
     items = [dict(i) for i in note.board.get("items", [])]
     result = fn(items)
-    note.board = {**note.board, "items": items} if items else {}
-    timing.sync_boards(vp.scene.timing)
+    _board(vp, note, {**note.board, "items": items} if items else {}, step=checkpoint)
     for b in boards:
-        b._load(note, keep_view=True)
+        b._load(read.note(vp.scene, nid), keep_view=True)
     return result
 
 
 def shot_image(vp, cam, pose):
-    """(File name, width, height) of a fresh image through the camera at its pose – in scene.assets."""
+    """(File name, width, height) of a fresh image through the camera at its pose – stored in the scene."""
     data = vp.camera_jpeg(cam, pose.frame, pose=pose)
     name = hashlib.sha1(data).hexdigest()[:16] + ".jpg"
-    vp.scene.assets[name] = data
+    _image(vp, name, data)
     img = QImage.fromData(data)
     return name, img.width(), img.height()
 
@@ -3297,3 +3432,17 @@ def open_board(vp, nid):
         if panel is not None and panel.note_id == nid:
             panel.commit()  # changed in the panel first into the note
     board_for(vp).open(vp, nid)
+
+
+def _image(vp, name, data):
+    """Put a picture of a board into the scene (core/notes.asset_stored) – into the open undo step, which the
+    commit of the board closes."""
+    notes.asset_stored(vp.scene.core, name, data)
+
+
+def _board(vp, note, board, step=True):
+    """Replace the board of a note (core/notes.set_values) – one undo step (step=False: the caller closes it, e.g.
+    all drafts of a review together)."""
+    notes.set_values(vp.scene.core, note.id, board=board)
+    if step:
+        vp.scene.core.step()

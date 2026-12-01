@@ -67,8 +67,8 @@ def rail_points(points, direction, view, fixed=()):
         before = measure - measure[np.clip(idx - m, 0, n - 1)]
         after = measure[np.clip(idx + m, 0, n - 1)] - measure
         valid = (idx >= m) & (idx < n - m)
-    knick = np.where(valid, _angle(before, after), 0.0)
-    corners = _peaks(knick >= CORNER_DEG, knick, closed)
+    kink = np.where(valid, _angle(before, after), 0.0)
+    corners = _peaks(kink >= CORNER_DEG, kink, closed)
     pinned = {}
     for f in fixed:
         i = int(np.argmin(np.linalg.norm(even - f, axis=1)))
@@ -106,7 +106,7 @@ def rail_points(points, direction, view, fixed=()):
         # the strongest corner and at fixed joints
         expected = max(int(round(float(raw_turn.sum()) / SMOOTH_STEP_DEG)), 3)
         if len(set(picks)) < expected and not pinned:
-            start = max(corners, key=lambda c: knick[c])
+            start = max(corners, key=lambda c: kink[c])
             order = list(range(start, n)) + list(range(0, start))
             cum = np.cumsum(raw_turn[order]) - raw_turn[order][0]
             total = float(raw_turn.sum())
@@ -218,19 +218,3 @@ def _near_polyline(pts, p):
     t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18), 0, 1)
     return float(np.min(np.linalg.norm(a + ab * t[:, None] - p, axis=1)))
 
-
-def reseat(points, widths, start):
-    """Reorder a closed line so that it starts and ends at start (a point on it) -
-    the seam then lies on a connecting line instead of creating an extra piece."""
-    pts, wid = np.asarray(points, float)[:-1], np.asarray(widths, float)[:-1]  # last point = first
-    ring = np.vstack([pts, pts[:1]])
-    a, b = ring[:-1], ring[1:]
-    ab = b - a
-    t = np.clip(np.einsum("ij,ij->i", start - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18), 0, 1)
-    i = int(np.argmin(np.linalg.norm(a + ab * t[:, None] - start, axis=1)))
-    w = wid[i] + (wid[(i + 1) % len(wid)] - wid[i]) * t[i]
-    order = [(i + 1 + k) % len(pts) for k in range(len(pts))]
-    new_pts = np.vstack([start, pts[order], start])
-    new_wid = np.concatenate([[w], wid[order], [w]])
-    keep = np.concatenate([[True], np.linalg.norm(np.diff(new_pts, axis=0), axis=1) > 1e-12])  # duplicate points
-    return new_pts[keep], new_wid[keep]

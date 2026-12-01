@@ -1,6 +1,7 @@
 """Pictures for AI_HANDBOOK.md: the real program (English UI, light theme) set up step by step like a user would,
 screenshot of the whole window, red marks with numbers on what matters, a caption bar at the bottom.
-Written to docs/handbook/*.png; rerun after UI changes.
+Written to docs/handbook/*.png (MULE_HANDBOOK_OUT: another folder, e.g. for a trial run); rerun after UI changes.
+The scenes are built on the core (sketch_machine/core) with the helpers of the tests (tests/core_build.py).
 
 Call in the repo root:  .venv/Scripts/python.exe packaging/handbook_images.py [name …]   (no name: all)
 """
@@ -11,14 +12,16 @@ import sys
 os.environ["MULE_LANG"] = "en"
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
-OUT = os.path.join(ROOT, "docs", "handbook")
+OUT = os.environ.get("MULE_HANDBOOK_OUT") or os.path.join(ROOT, "docs", "handbook")
 
 import numpy as np  # noqa: E402
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF  # noqa: E402
 from PySide6.QtWidgets import QDockWidget, QToolBar  # noqa: E402
 
+from tests import core_build as ka  # noqa: E402
 from tests.harness import H, line  # noqa: E402  (redirects the settings: the real ones stay untouched)
+from sketch_machine.core import read  # noqa: E402
 
 RED = QColor(220, 30, 40)
 SIZE = (1500, 940)
@@ -258,6 +261,21 @@ def _status_rect(s):
     return s.widget_rect(s.h.w.statusBar(), pad=-1)
 
 
+def _object(h, name):
+    """Line object of the scene with this name."""
+    return next(o for o in read.line_objects(h.sc.core) if o.name == name)
+
+
+def _world_points(o):
+    """World points of all lines of object o, stacked."""
+    return np.vstack([read.points(o, ln) for ln in o.geo.lines])
+
+
+def _all_lines(h):
+    """(object, line id) of all lines of the scene."""
+    return [(o.id, ln.id) for o in read.line_objects(h.sc.core) for ln in o.geo.lines]
+
+
 def _dock(h, title):
     return next(d for d in h.w.findChildren(QDockWidget) if d.windowTitle() == title and d.isVisible())
 
@@ -268,8 +286,12 @@ def _toolbar(h, area):
 
 def overview(h, s):
     """The window: modes and display buttons on top, tools on the left, viewport, outliner, status line."""
-    h.load("tests/scenes/teacup.sketch.json")
+    h.load("tests/scenes/teacup.mule")
     h.draw_mode()
+    h.pump(0.2)
+    h.w.statusBar().clearMessage()  # (a note from loading would hide the status line the legend explains)
+    h.v.ws.notice = None
+    h.v.emit_status()
     top = s.widget_rect(_toolbar(h, Qt.TopToolBarArea), pad=-2)
     s.box(top, 1, at=QPointF(top.left() + 330, top.center().y()))
     s.box(s.widget_rect(_toolbar(h, Qt.LeftToolBarArea), pad=-2), 2, at=QPointF(24, 800))
@@ -289,7 +311,11 @@ def overview(h, s):
         "timing. Any question about Mule: give the file AI_HANDBOOK.md to your AI and ask it.")
 
 
-README_SCENE = os.environ.get("MULE_README_SCENE", "")  # the Alpaca Monowheel scene (.mule) – not in the repository
+# the Alpaca Monowheel scene (.mule) – not in the repository: MULE_README_SCENE, or the unzipped example scene under
+# dist/example/ of this checkout or of the main checkout (a worktree lies in .claude/worktrees/<name>)
+_EXAMPLE = os.path.join("dist", "example", "Example_Alpaca_Monowheel", "Alpaca_Monowheel.mule")
+README_SCENE = os.environ.get("MULE_README_SCENE") or next(
+    (p for p in (os.path.join(ROOT, _EXAMPLE), os.path.join(ROOT, "..", "..", "..", _EXAMPLE)) if os.path.isfile(p)), "")
 
 
 def readme_overview(h, s):
@@ -298,13 +324,30 @@ def readme_overview(h, s):
     if not os.path.isfile(README_SCENE):
         raise FileNotFoundError("set MULE_README_SCENE to the Alpaca Monowheel scene (the example scene's .mule)")
     h.load(README_SCENE)
-    for o in (*h.sc.nulls, *h.sc.strokes, *h.sc.surfaces):  # public pictures are English (the file stays as it is)
-        o.name = o.name.replace("Alpaka", "Alpaca")
-    h.w.outliner.rebuild()
+    core = h.sc.core
+    for o in list(core.objects.values()):  # public pictures are English (the file stays as it is)
+        if "Alpaka" in o.name:
+            core.write(o.id, name=o.name.replace("Alpaka", "Alpaca"))
+        for fl in o.surfaces:
+            if "Alpaka" in fl.name:
+                from dataclasses import replace
+                core.write(o.id, surfaces=tuple(replace(f, name=f.name.replace("Alpaka", "Alpaca")) if f.id == fl.id else f
+                                                   for f in core.objects[o.id].surfaces))
+    ka.done(h)
     h.draw_mode()
     h.w.notes_visible_action.setChecked(False)
     h.w.planes_action.setChecked(False)
+    # the saved camera shows the sketch and both built models far away: frame the sketch (its top group), seen from
+    # the saved direction; the Outliner as narrow as in the other pictures
+    top = next(o for o in core.objects.values() if o.kind == "null" and o.name == "Alpaca_Single_Wheel")
+    boxes = [b for b in (h.v._extent(core.objects[i]) for i in core.below(top.id)) if b is not None]
+    lo, hi = np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0)
+    h.camera((lo + hi) / 2, 1.25 * float(np.linalg.norm(hi - lo)), h.v.cam.back.copy())
+    h.w.resizeDocks([_dock(h, "Outliner")], [215], Qt.Horizontal)
     h.pump(0.3)
+    h.w.statusBar().clearMessage()  # (the note about the converted scene would hide the status line)
+    h.v.ws.notice = None
+    h.v.emit_status()
     h.grab()
     top = s.widget_rect(_toolbar(h, Qt.TopToolBarArea), pad=-2)
     s.box(top, 1, at=QPointF(top.left() + 330, top.center().y()))
@@ -326,24 +369,21 @@ def readme_overview(h, s):
 
 
 def _rect_scene(h):
-    """Rectangle of four connected lines on the ground, seen from the front at an angle."""
-    sc = h.new_scene()
-    sc.new_stroke()
+    """Rectangle of four connected lines on the ground, seen from the front at an angle. -> (object, line ids)"""
+    h.new_scene()
+    oid = ka.object(h)
     c = [[0, 0, 0], [2, 0, 0], [2, 0, 1.4], [0, 0, 1.4]]
-    for a, b in zip(c, c[1:] + c[:1]):
-        sc.add_curve(line(a, b, 20), sc.planes[0].id)
-    from sketch_machine import network
-    network.sync(sc)
-    h.v._changed()
+    lids = [ka.line(h, oid, line(a, b, 20), plane=GROUND) for a, b in zip(c, c[1:] + c[:1])]
+    ka.done(h)
     h.camera([1.0, 0.45, 0.7], 5.2, [0.55, 0.55, 0.65])
-    return sc
+    return oid, lids
 
 
 def extrude(h, s):
     """Two steps: lines selected in edge mode – X pressed and the mouse moved up, the walls follow."""
-    sc = _rect_scene(h)
+    oid, lids = _rect_scene(h)
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.owner_of(cv).id, cv.id) for cv in sc.curves]
+    h.v.edge_selection = [("line", oid, i) for i in lids]
     h.v._changed()
     h.grab()
     crop = QRect(0, 26, 1060, SIZE[1] - 26)
@@ -381,6 +421,7 @@ CROP = QRect(0, 26, 1060, SIZE[1] - 26)  # left bar and most of the viewport
 WIDE = QRect(0, 26, 1240, SIZE[1] - 26)  # left bar and the whole viewport
 FULL = QRect(0, 26, SIZE[0], SIZE[1] - 26)  # everything below the menu bar
 BLUE = (0.13, 0.33, 0.72)
+GROUND = 1  # the ground plane (XZ) of a new scene
 ORANGE = (0.85, 0.42, 0.15)
 
 
@@ -440,16 +481,13 @@ def _wave(x0, x1, z, amp=0.25, n=24):
 
 
 def _sync(h):
-    from sketch_machine import network
-    network.sync(h.sc)
-    h.v._changed()
+    ka.done(h)
     h.grab()
 
 
-def _square(sc, x0, z0=0.0, w=1.6, d=1.2):
+def _square(h, oid, x0, z0=0.0, w=1.6, d=1.2):
     c = [[x0, 0, z0], [x0 + w, 0, z0], [x0 + w, 0, z0 + d], [x0, 0, z0 + d]]
-    for a, b in zip(c, c[1:] + c[:1]):
-        sc.add_curve(line(a, b, 16), sc.planes[0].id)
+    return [ka.line(h, oid, line(a, b, 16), plane=GROUND) for a, b in zip(c, c[1:] + c[:1])]
 
 
 def pen_brush(h, s):
@@ -498,7 +536,7 @@ def paint_mode(h, s):
     s.snap("Paint mode (S) · paint", crop)
     h.w.paint_mode_action.trigger()
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", h.sc.owner_of(c).id, c.id) for c in h.sc.curves if not c.paint]
+    h.v.edge_selection = [("line", oid, lid) for oid, lid in _all_lines(h)]  # (paint is no line)
     h.v._changed()
     h.grab()
     s.label(s.view_point([1.4, 0, -0.75]), "line: selected", "l")
@@ -508,17 +546,17 @@ def paint_mode(h, s):
            [(1, "Paint mode (S): pen and brush lay down paint instead of lines"),
             (None, "Lines: editable – they snap, weld and build surfaces"),
             (None, "Paint: flat on the surface, like colour – not selectable, only the eraser cuts it"),
-            (None, "Paint follows its surface (lofts, fill surfaces); S again: back to lines")],
+            (None, "Paint belongs to the surface under the brush and follows it; S again: back to lines")],
            "In Draw mode pen and brush make lines – the construction. In Paint mode they lay colour flat onto the "
            "surface – for look and shading, never for the shape.")
 
 
 def free_mode(h, s):
     """Free mode (Q): draw without a plane, facing the camera; start docked on a line, the end docks too."""
-    sc = _ground(h, (0, 0.8, 0), 6.5, (0.45, 0.42, 0.79))
-    sc.new_stroke()
+    _ground(h, (0, 0.8, 0), 6.5, (0.45, 0.42, 0.79))
+    oid = ka.object(h)
     for x in (-1.5, 1.5):
-        sc.add_curve(line([x, 0, 0], [x, 1.5, 0], 16), sc.planes[0].id)
+        ka.line(h, oid, line([x, 0, 0], [x, 1.5, 0], 16), plane=GROUND)
     _sync(h)
     h.w.free_action.trigger()
     h.grab()
@@ -586,10 +624,9 @@ def _space_key(h, key):
 
 def new_plane(h, s):
     """Space+N on the cup handle: a new plane there – seen from the side it stands in space; then draw on it."""
-    h.load("tests/scenes/teacup.sketch.json")
-    handle = next(st for st in h.sc.strokes if st.name == "Handle")
-    pts = np.vstack([c.points for c in handle.curves])
-    allp = np.vstack([c.points for st in h.sc.strokes for c in st.curves])
+    h.load("tests/scenes/teacup.mule")
+    pts = _world_points(_object(h, "Handle"))
+    allp = np.vstack([_world_points(o) for o in read.line_objects(h.sc.core) if len(o.geo.lines)])
     centre = (allp.min(0) + allp.max(0)) / 2
     size = float(np.linalg.norm(np.ptp(allp, axis=0)))
     h.camera(centre, size * 1.5, [0.15, 0.35, 0.92])
@@ -602,7 +639,7 @@ def new_plane(h, s):
     h.camera(centre, size * 1.6, [0.85, 0.35, 0.4])
     s.label(s.view_point(target), "new plane at the handle", "t")
     s.snap("Step 2 · orbit: the plane stands in space", CROP)
-    plane = h.sc.active_plane
+    plane = read.drawing_plane(h.sc.core.objects[h.sc.active_plane])
     o, u, v = plane.origin, plane.axis_u, plane.axis_v
     k = size * 0.12
     h.stroke_world([o + k * (math.cos(t) * u + 0.6 * math.sin(t) * v) for t in np.linspace(0, 1.7 * math.pi, 22)])
@@ -611,7 +648,7 @@ def new_plane(h, s):
     s.save("06_new_plane", "Own planes: Space+N",
            [(1, "Point at a line or surface and press Space+N: a new plane through that point"),
             (None, "The plane faces the camera; orbit to see where it stands in space"),
-            (None, "Draw on it like on paper; wheel or [ ]: move it along its normal"),
+            (None, "Draw on it like on paper; [ ] or Shift+wheel: move it along its normal"),
             (None, "X / Y / Z: back to a ground plane; click a plane to make it the target")],
            "You always draw onto a plane or surface. Space+N creates a new plane exactly where the cursor points – "
            "for example at the handle of the cup – so you can draw details there.")
@@ -620,9 +657,10 @@ def new_plane(h, s):
 def draw_on_surface(h, s):
     """Click a surface: it is the target. A line drawn across it becomes a control line (net line) – moving it shapes
     the surface. Paint (S) on the same surface only colours it."""
-    from sketch_machine import components, network
-    sc = _ground(h, (0, 0.3, 0), 6.0, (0.25, 0.6, 0.76))
-    sc.new_stroke()
+    from sketch_machine.core import move, model
+    from sketch_machine.core import tool as wz
+    _ground(h, (0, 0.3, 0), 6.0, (0.25, 0.6, 0.76))
+    oid = ka.object(h)
     size = 1.6
 
     def arc(a, b, lift, n=31):
@@ -631,15 +669,9 @@ def draw_on_surface(h, s):
         p[:, 1] += lift * np.sin(np.pi * t[:, 0])
         return p
     corners = [[-size, 0, -size], [size, 0, -size], [size, 0, size], [-size, 0, size]]
-    border = []
-    for k, (a, b) in enumerate(zip(corners, corners[1:] + corners[:1])):
-        sc.add_curve(arc(a, b, 0.35 if k % 2 == 0 else 0.0), None)
-        border.append(sc.curves[-1])
-    network.sync(sc)
-    for a, b in zip(border, border[1:] + border[:1]):
-        network.join(sc, a, len(a.points) - 1, b, 0)
-    surf = sc.create_patch(border)
-    sc.sync_lofts()
+    # (the ends lie exactly on each other: one point each, the border is closed)
+    border = [ka.line(h, oid, arc(a, b, 0.35 if k % 2 == 0 else 0.0)) for k, (a, b) in enumerate(zip(corners, corners[1:] + corners[:1]))]
+    fid = ka.curve_surface(h, oid, border)
     _sync(h)
     crop = QRect(0, 60, 1060, 780)
     centre = np.array([0.0, 0.25, 0.0])
@@ -649,19 +681,24 @@ def draw_on_surface(h, s):
     s.ring(s.view_point(centre), 1, 26, at="r")
     s.label(s.view_point([size, 0.0, size]), "active surface: tinted, with grid", "r")
     s.snap("Step 1 · click a surface: you draw on it", crop)
+    before = set(_all_lines(h))
     h.stroke_world([[x, 0.3, 0.3] for x in np.linspace(-size * 1.1, size * 1.1, 30)])
-    new = h.sc.curves[-1]
-    s.ring(s.view_point(new.points[len(new.points) // 3]), 2, 18, at="t")
-    s.label(s.view_point(new.points[-1]), "new control line, border to border", "r")
+    (noid, new), = set(_all_lines(h)) - before
+    core = h.sc.core
+    world = lambda: read.points(core.objects[noid], core.objects[noid].geo.line(new))
+    s.ring(s.view_point(world()[len(world()) // 3]), 2, 18, at="t")
+    s.label(s.view_point(world()[-1]), "new control line, border to border", "r")
     s.snap("Step 2 · draw a line across it", crop)
-    k = network.knot_at(new, new.points[len(new.points) // 2])
-    components.ComponentGroup(h.sc, [(new, k)], []).translate(np.array([0.0, 0.7, 0.0]))
-    h.sc.sync_lofts()
+    geo = core.objects[noid].geo
+    geo, k = wz.node_inserted(geo, new, len(geo.line(new).idx) // 2, 0.0)  # (a point there becomes the knot)
+    geo = move.points_dragged(geo, [(new, k)], push=core.objects[noid].transform.inv @ np.array([0.0, 0.7, 0.0]))
+    core.write(noid, geo=geo)
+    ka.done(h)
     h.edit_mode("point")
-    h.v.point_selection = [("line", h.sc.owner_of(new).id, new.id, k)]
+    h.v.point_selection = [("pt", noid, new, k)]
     _sync(h)
-    s.ring(s.view_point(new.points[k]), 3, 18, at="r")
-    s.label(s.view_point(new.points[-1]), "the surface follows the line", "r")
+    s.ring(s.view_point(world()[k]), 3, 18, at="r")
+    s.label(s.view_point(world()[-1]), "the surface follows the line", "r")
     s.snap("Step 3 · move a point of the line", crop)
     h.v.point_selection = []
     h.draw_mode()
@@ -669,14 +706,15 @@ def draw_on_surface(h, s):
     h.w._use_color((0.62, 0.18, 0.55), remember=True)  # not orange: orange is the selection colour
     h.v.ws.pen_world = 0.16
     h.v.set_draw_tool("brush")
-    g = surf.grid()
+    o = core.objects[oid]
+    g = o.transform.world(np.asarray(model.grid(o.surface(fid), o.geo), float))
     rows = g if g.shape[0] >= g.shape[1] else g.transpose(1, 0, 2)
     for r in np.linspace(0.3, 0.7, 3):
         row = rows[int(r * (len(rows) - 1))]
         h.stroke([h.scrf(p) for p in row[int(0.15 * len(row)):int(0.85 * len(row))]])
     h.grab()
     s.box(_action_rect(s, _rail(h), h.w.paint_mode_action), 4, at="r")
-    s.label(s.view_point(new.points[-1]), "paint: colour only, the shape stays", "r")
+    s.label(s.view_point(world()[-1]), "paint: colour only, the shape stays", "r")
     s.snap("Paint mode (S) · colour the surface", crop)
     h.w.paint_mode_action.trigger()
     s.save("07_draw_on_surface", "Drawing on surfaces: lines shape, paint colours",
@@ -691,10 +729,10 @@ def draw_on_surface(h, s):
 
 def edit_gizmo(h, s):
     """Edit mode: select an object, T shows the move gizmo."""
-    h.load("tests/scenes/teacup.sketch.json")
-    cup = next(st for st in h.sc.strokes if st.name == "Saucer")
+    h.load("tests/scenes/teacup.mule")
+    cup = _object(h, "Saucer")
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", cup.id, c.id) for c in cup.curves]
+    h.v.edge_selection = [("line", cup.id, ln.id) for ln in cup.geo.lines]
     h.v._changed()
     h.grab()
     h.v.setFocus()
@@ -703,22 +741,23 @@ def edit_gizmo(h, s):
     rail = _rail(h)
     for k, tool in enumerate(("translate", "rotate", "scale"), 1):
         s.box(_action_rect(s, rail, h.w.transform_actions[tool]), k, at="r")
-    pts = np.vstack([c.points for c in cup.curves])
+    pts = _world_points(cup)
     s.ring(s.view_point((pts.min(0) + pts.max(0)) / 2), 4, 34, at="r")
     s.snap("", FULL)
     h.v.set_transform_tool(None)
     s.save("08_edit_gizmo", "Edit mode (Tab): select and transform",
            [(1, "Move (T)"), (2, "Rotate (R)"), (3, "Scale (E) – past the pivot: mirror"),
             (4, "The gizmo sits on the selection: drag an arrow, ring or square"),
+            (None, "Whole objects scale at their position: line width, surfaces and paint grow along"),
             (None, "Click selects, Shift adds, Ctrl removes; Ctrl while dragging snaps"),
             (None, "Points (1) · edges (2) · surfaces (3) choose what you select")],
            "Tab switches to Edit mode. Select what you want to change, then T, R or E shows the gizmo to move, "
            "rotate or scale it.")
 
 
-def _select_lines(h, curves):
+def _select_lines(h, oid, lids):
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", h.sc.owner_of(c).id, c.id) for c in curves]
+    h.v.edge_selection = [("line", oid, i) for i in lids]
     h.v._changed()
     h.grab()
 
@@ -726,15 +765,13 @@ def _select_lines(h, curves):
 def loft(h, s):
     """Loft (Shift+F): cross-sections selected in order become one curved surface."""
     from tests.harness import circle
-    sc = _ground(h, (0, 1.2, 0), 6.5, (0.55, 0.5, 0.67))
-    sc.new_stroke()
-    lines = []
-    for pts in (circle([0, 0.0, 0], 0.9, 41), circle([0, 1.2, 0], 0.55, 41), circle([0, 2.4, 0], 1.0, 41)):
-        sc.add_curve(np.asarray(pts, float), None)
-        lines.append(sc.curves[-1])
+    _ground(h, (0, 1.2, 0), 6.5, (0.55, 0.5, 0.67))
+    oid = ka.object(h)
+    lines = [ka.line(h, oid, np.asarray(pts, float))
+             for pts in (circle([0, 0.0, 0], 0.9, 41), circle([0, 1.2, 0], 0.55, 41), circle([0, 2.4, 0], 1.0, 41))]
     _sync(h)
-    _select_lines(h, lines)
-    h.v._pick_rank = {c.id: k for k, c in enumerate(lines)}
+    _select_lines(h, oid, lines)
+    h.v._pick_rank = {lid: k for k, lid in enumerate(lines)}
     for k, y in enumerate((0.0, 1.2, 2.4), 1):
         s.ring(s.view_point([0.95 if k != 2 else 0.6, y, 0]), k, 18, at="r")
     s.snap("Step 1 · select the cross-sections in order", CROP)
@@ -755,15 +792,12 @@ def loft(h, s):
 
 def fill(h, s):
     """F: lines that close an outline become a surface."""
-    sc = _ground(h, (0, 0, 0.2), 5.0)
-    sc.new_stroke()
+    _ground(h, (0, 0, 0.2), 5.0)
+    oid = ka.object(h)
     c = [[-1.4, 0, -0.6], [1.2, 0, -0.9], [1.5, 0, 0.8], [-0.9, 0, 1.0]]
-    lines = []
-    for a, b in zip(c, c[1:] + c[:1]):
-        sc.add_curve(line(a, b, 16), sc.planes[0].id)
-        lines.append(sc.curves[-1])
+    lines = [ka.line(h, oid, line(a, b, 16), plane=GROUND) for a, b in zip(c, c[1:] + c[:1])]
     _sync(h)
-    _select_lines(h, lines)
+    _select_lines(h, oid, lines)
     s.label(s.view_point([1.5, 0, 0.8]), "closed outline, selected", "r")
     s.snap("Step 1 · select the outline", CROP)
     h.key(Qt.Key_F)
@@ -779,11 +813,10 @@ def fill(h, s):
 
 def _polyline(h):
     sc = _ground(h, (0, 0, 0), 3.6)
-    st = sc.new_stroke()
+    oid = ka.object(h)
     pts = [[-1.4, 0, 0.35], [-0.45, 0, -0.45], [0.45, 0, 0.45], [1.4, 0, -0.35]]
     dense = np.vstack([line(a, b, 14)[:-1] for a, b in zip(pts[:-1], pts[1:])] + [np.array([pts[-1]])])
-    sc.add_curve(dense, sc.planes[0].id)
-    sc.active_stroke = st
+    ka.line(h, oid, dense, plane=GROUND, node=(0, 13, 26, 39))  # (corners and ends are knots)
     _sync(h)
     h.edit_mode("point")
     h.click(h.scr([-0.9, 0, -0.05]))  # a click on the line makes its object active: its points show
@@ -847,14 +880,13 @@ def delete_point(h, s):
 
 
 def symmetry(h, s):
-    """Objects → Symmetry: the objects under it are mirrored live."""
-    sc = _ground(h, (0, 0.9, 0), 5.5, (0.2, 0.45, 0.87))
-    st = sc.new_stroke()
-    st.name = "Half"
+    """Object → Symmetry: the objects under it are mirrored live."""
+    _ground(h, (0, 0.9, 0), 5.5, (0.2, 0.45, 0.87))
+    oid = ka.object(h, name="Half")
     prof = [[0.0, 1.8, 0], [0.9, 1.6, 0], [1.3, 0.9, 0], [0.9, 0.2, 0], [0.0, 0.0, 0]]
-    sc.add_curve(np.vstack([line(a, b, 10)[:-1] for a, b in zip(prof[:-1], prof[1:])] + [np.array([prof[-1]])]), None)
+    ka.line(h, oid, np.vstack([line(a, b, 10)[:-1] for a, b in zip(prof[:-1], prof[1:])] + [np.array([prof[-1]])]))
     _sync(h)
-    h.v.ws.selection = [st.id]
+    h.v.ws.selection = [oid]
     h.v.create_null("symmetry")
     h.v.ws.selection = []
     h.v._changed()
@@ -866,23 +898,29 @@ def symmetry(h, s):
     s.box(QRect(out.left(), out.top() + 145, out.width(), 100), 1, at="l")
     s.snap("", FULL)
     s.save("14_symmetry", "Groups and generators: Symmetry",
-           [(1, "Objects → Symmetry: a generator null; the selected objects go under it"),
+           [(1, "Object → Symmetry: a generator null; the selected objects go under it"),
             (None, "Draw one half – the other half appears live and updates while you draw"),
-            (None, "Alt+G: plain group (null); Objects → Array: copies on a circle, line or path"),
+            (None, "Alt+G: plain group (null); Object → Array: copies on a circle, line or path"),
             (None, "Alt+C (Convert): turns the generator into real lines")],
            "Generators work like in Cinema 4D: put objects under a Symmetry or Array null and Mule shows the copies "
            "live.")
 
 
-def _reload_board(h, note, change=None):
+def _reload_board(h, nid, change=None):
     """The note panel loads a board when the active note changes. Leaving the note first stores the panel's own state
-    into the note; change(board) edits the board after that, then the note is shown again."""
+    into the note; change(board) edits a copy of the board after that (written into the core as one step), then the
+    note is shown again."""
+    import copy
+    from sketch_machine.core import notes
     h.v.ws.active_note = None
     h.w._sync_note_panel()
     h.pump(0.1)
     if change is not None:
-        change(note.board)
-    h.v.ws.active_note = note.id
+        board = copy.deepcopy(dict(read.note(h.sc, nid).board))
+        change(board)
+        notes.set_values(h.sc.core, nid, board=board)
+        ka.done(h)
+    h.v.ws.active_note = nid
     h.w._sync_note_panel()
     h.v._changed()
     h.pump(0.3)
@@ -893,10 +931,8 @@ def note_board(h, s):
     sc = _ground(h, (0.0, 0.3, 0.6), 7.0, (0.0, 0.8, 0.6))
     seats = []
     for k, x0 in enumerate((-3.2, -0.8, 1.6), 1):
-        st = sc.new_stroke()
-        st.name = f"Seat {k}"
-        _square(sc, x0)
-        seats.append(st)
+        seats.append(ka.object(h, name=f"Seat {k}"))
+        _square(h, seats[-1], x0)
     _sync(h)
     h.v.set_notes_mode(True)
     h.pump(0.1)
@@ -912,7 +948,7 @@ def note_board(h, s):
         QTest.keyClicks(editor[0], "Seat")
         h.v.notes_tool.finish_edit()
     h.pump(0.1)
-    note = sc.notes[-1]
+    note = read.notes(sc)[-1]
     h.v.ws.active_note = note.id
     h.v._changed()
     h.grab()
@@ -924,15 +960,15 @@ def note_board(h, s):
     s.ring(QPointF(h.v.mapTo(h.w, QPoint(0, 0))) + QPointF(cam), 2, 16, at="t")
     h.click(cam)
     h.pump(0.3)
-    _reload_board(h, note)
+    _reload_board(h, note.id)
     s.box(s.widget_rect(h.w.note_dock, pad=-2), 3, at="l")
     s.snap("Step 2 · camera button: the view goes onto the board", FULL)
-    _reload_board(h, note, lambda board: board.setdefault("items", []).append(
+    _reload_board(h, note.id, lambda board: board.setdefault("items", []).append(
         {"kind": "text", "x": 0, "y": -230, "w": 360, "scale": 2.6,
          "text": "This is a seat: soft cushion, rounded front edge"}))
     s.box(s.widget_rect(h.w.note_dock, pad=-2), 4, at="l")
     s.snap("Step 3 · write into the board", FULL)
-    h.v.ws.selection = [seats[1].id, seats[2].id]
+    h.v.ws.selection = [seats[1], seats[2]]
     h.v.notes_tool.add_selection(note.id, 0)
     h.v.ws.selection = []
     h.v._changed()
@@ -953,20 +989,19 @@ def note_board(h, s):
 
 def hero_camera(h, s):
     """A screenshot on the note board (bottom right) marked as hero camera: tick, then name."""
+    from sketch_machine.core import notes
     from sketch_machine.note_board import ImageItem
-    from sketch_machine.scene import Note
     sc = _ground(h, (0, 0.4, 0.3), 5.5, (0.35, 0.6, 0.72))
-    sc.new_stroke()
-    _square(sc, -1.0, 0.0, 2.0, 1.2)
+    _square(h, ka.object(h), -1.0, 0.0, 2.0, 1.2)
+    nid = notes.created(sc.core, "Seat", np.array([0.6, 1.0, 0.2]))
     _sync(h)
-    note = Note("Seat", np.array([0.6, 1.0, 0.2]))
-    sc.notes.append(note)
+    note = read.note(sc, nid)
     h.v.set_notes_mode(True)
     h.v.ws.active_note = note.id
     h.v._changed()
     h.grab()
     h.click(h.v.notes_tool._screen[note.id]["icons"]["cam"])
-    _reload_board(h, note)
+    _reload_board(h, note.id)
     view = h.w.note_panel.view
     item = next(it for it in view.scene().items() if isinstance(it, ImageItem))
     view.scene().clearSelection()
@@ -1016,7 +1051,7 @@ def brief_dialog(h, s):
     h.pump(0.3)
     s.box(s.widget_rect(dlg.task, pad=4, base=dlg), 1, at="l")
     s.box(s.widget_rect(dlg.notes, pad=4, base=dlg), 2, at="l")
-    s.box(s.widget_rect(dlg.discuss, pad=4, base=dlg), 3, at="l")
+    s.box(s.widget_rect(dlg.based_on_row, pad=4, base=dlg), 3, at="l")
     s.box(s.widget_rect(dlg.recipe_row, pad=4, base=dlg), 4, at="l")
     s.box(s.widget_rect(dlg.copy_prompt, pad=4, base=dlg), 5, at="l")
     s.snap("", widget=dlg)
@@ -1024,10 +1059,11 @@ def brief_dialog(h, s):
     s.save("17_brief_dialog", "Export Sketch Brief (Ctrl+E)",
            [(1, "The task in one sentence"),
             (2, "Hints that apply only to this export"),
-            (3, "Discuss only – nothing gets built"),
-            (4, "Brief recipe: the way of working – Mule Default or your own (…)"),
-            (5, "Autoprompt: a ready sentence for the AI chat lands on the clipboard"),
-            (None, "Then choose a folder; start Claude Code or Codex in that brief folder")],
+            (3, "Builds on: a review round for a chat that is already working"),
+            (4, "Brief recipe with one line on what the brief is – Mule Default, Mule Image (look pictures "
+                "first) or your own (…)"),
+            (5, "Autoprompt: a ready sentence for the AI chat lands on the clipboard (its text folded below)"),
+            (None, "Then choose a folder; start your AI assistant (Claude Code, Codex …) in that brief folder")],
            "The Sketch Brief is the hand-over to the AI: a folder with pictures, notes, the scene as USD and working "
            "rules. The dialog asks only for what the AI cannot read from the scene.")
 
@@ -1054,11 +1090,12 @@ def review_mark(h, s):
     old = review.reviews_dir, review.AudioWriter
     review.reviews_dir, review.AudioWriter = (lambda: base), Silent
     try:
-        h.load("tests/scenes/teacup.sketch.json")
+        h.load("tests/scenes/teacup.mule")
         h.v.set_notes_mode(True)
         session = h.w.review
-        cup = next(st for st in h.sc.strokes if st.name == "Handle")
-        target = cup.curves[0].points[len(cup.curves[0].points) // 2]
+        cup = _object(h, "Handle")
+        first = read.points(cup, cup.geo.lines[0])
+        target = first[len(first) // 2]
         on = h.scr(target)
         session.cursor = lambda: h.v.mapToGlobal(on)
         session.start()
@@ -1077,7 +1114,7 @@ def review_mark(h, s):
     s.save("18_review_mark", "Review: talk your feedback",
            [(1, "While recording, a click sets a numbered marker exactly there"),
             (2, "Mark tool (on at the start) – off: work normally, the recording goes on"),
-            (None, "Review → Start Review: voice, camera and pointer are recorded"),
+            (None, "Brief → Start Review: voice, camera and pointer are recorded"),
             (None, "Send Review: transcribes and puts a sentence on the clipboard"),
             (None, "Paste it into the AI chat yourself (Ctrl+V) – nothing is sent automatically"),
             (None, "The AI then writes draft notes at the marked parts; you accept them")],
@@ -1087,7 +1124,7 @@ def review_mark(h, s):
 
 def shots(h, s):
     """Shots: flipbook layer with drawings per frame, onion skin, shot note with camera."""
-    from sketch_machine.scene import Note
+    from sketch_machine.core import notes, shots as shots_k
     h.new_scene()
     h.camera((0, 0, 0), 7.0, (0.15, 0.25, 0.95))
     h.v.set_timing_mode(True)
@@ -1095,7 +1132,7 @@ def shots(h, s):
     h.w._use_color(ORANGE, remember=True)
     h.v.ws.pen_world = 0.12
     h.v.new_plane()
-    plane = h.sc.active_plane
+    plane = read.drawing_plane(h.sc.core.objects[h.sc.active_plane])
     o, u, v = plane.origin, plane.axis_u, plane.axis_v
 
     def ring_at(r, n=40):
@@ -1106,22 +1143,24 @@ def shots(h, s):
     s.box(s.widget_rect(h.w.timeline_dock, pad=-2), 1, at="t")
     s.snap("Step 1 · Space+N: flipbook layer, draw at frame 1001", FULL)
     h.v.set_frame(1012)
-    h.sc.timing.onion = True
+    shots_k.set_values(h.sc.core, onion=True)
+    ka.done(h)
     h.stroke_world(ring_at(1.6, 40))
     h.v._changed()
     s.label(s.view_point(o + 0.6 * u), "onion skin: frame 1001", "b")
     s.snap("Step 2 · frame 1012: draw the next state", FULL)
-    note = Note("Shot 1", o + np.array([0, 2.4, 0]),
-                board={"items": [{"kind": "text", "x": 0.0, "y": 0.0, "w": 340.0,
-                                  "text": "Explosion grows fast, then slows down"}]})
-    h.sc.timing.notes.append(note)
-    h.v.ws.active_note = note.id
-    h.v.new_timing_camera(note)
+    nid = notes.created(h.sc.core, "Shot 1", o + np.array([0, 2.4, 0]), shot=True,
+                           board={"items": [{"kind": "text", "x": 0.0, "y": 0.0, "w": 340.0,
+                                             "text": "Explosion grows fast, then slows down"}]})
+    ka.done(h)
+    h.v.ws.active_note = nid
+    h.v.new_timing_camera(read.note(h.sc, nid))
     h.v._changed()
     h.pump(0.2)
     s.box(s.widget_rect(h.w.timing_dock, pad=-2), 2, at="l")
     s.snap("Step 3 · shot note with camera: what happens in between", FULL)
-    h.sc.timing.onion = False
+    shots_k.set_values(h.sc.core, onion=False)
+    ka.done(h)
     h.v.set_timing_mode(False)
     s.save("19_shots", "Shots: what happens when",
            [(1, "Timeline: one row per flipbook layer; a drawing holds until the next one"),

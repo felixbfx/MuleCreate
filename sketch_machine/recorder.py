@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit, QTextEdit
 
 from . import paths
@@ -103,11 +103,11 @@ class ObsLink(QObject):
     def connect_obs(self):
         conf = obs_config()
         if conf is None:
-            self.state.emit("fehler", tr("OBS-WebSocket nicht gefunden (OBS ab Version 28 nötig)"))
+            self.state.emit("fehler", tr("OBS WebSocket not found (needs OBS 28 or later)"))
             return False
         port, self._password, enabled = conf
         if not enabled:
-            self.state.emit("fehler", tr("In OBS den WebSocket-Server einschalten: Werkzeuge → WebSocket-Servereinstellungen"))
+            self.state.emit("fehler", tr("Turn on the WebSocket server in OBS: Tools → WebSocket Server Settings"))
             return False
         self.ws.open(QUrl(f"ws://127.0.0.1:{port}"))
         return True
@@ -322,7 +322,9 @@ class Recorder(QObject):
             return False
         try:
             t = e.type()
-            if t in _KEYS and obj.isWidgetType() and obj is QApplication.focusWidget() and not e.isAutoRepeat():
+            # a key counts once, at the widget that has the focus in its window (an unaccepted key travels on to the
+            # parents; asking the window, not the application: an inactive window has no application focus widget)
+            if t in _KEYS and obj.isWidgetType() and obj is obj.window().focusWidget() and not e.isAutoRepeat():
                 self._on_key(obj, e)
             elif t in _MOUSE and obj.isWidgetType() and self._first(e):
                 self._on_mouse(obj, e, _MOUSE[t])
@@ -347,7 +349,16 @@ class Recorder(QObject):
                 self.write("tippen", ziel=_widget_path(obj))
                 return
         name = QKeySequence(e.keyCombination()).toString() or e.text()
-        self._timed("taste", taste=name, ziel=_widget_path(obj), modus=self._mode_name())
+        extra = {}
+        try:  # which keymap action the key stands for right now (helps evaluating a recording after rebinding)
+            from . import keymap
+            vp = self.window.viewport
+            found = keymap.matches(e, vp.key_mode(), space=bool(getattr(vp, "_space", False)))
+            if found:
+                extra["aktion"] = ",".join(found)
+        except Exception:  # noqa: BLE001 – recording never gets in the way
+            pass
+        self._timed("taste", taste=name, ziel=_widget_path(obj), modus=self._mode_name(), **extra)
 
     def _on_mouse(self, obj, e, typ):
         p, g = e.position(), e.globalPosition()
@@ -451,8 +462,10 @@ def _screen_info(window):
 
 
 def saved_obs_choice():
-    return QSettings("SketchMachine", "SketchMachine").value("recorder_obs", True, type=bool)
+    from . import prefs
+    return prefs.get("recorder_obs")
 
 
 def save_obs_choice(on):
-    QSettings("SketchMachine", "SketchMachine").setValue("recorder_obs", bool(on))
+    from . import prefs
+    prefs.put("recorder_obs", bool(on))

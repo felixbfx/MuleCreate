@@ -11,18 +11,19 @@ import numpy as np
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtTest import QTest
 
+from tests import core_build as ka
 from tests.harness import H, ROOT
 from sketch_machine import brief
 from sketch_machine.note_board import ImageItem, StrokeItem, TextBlock, VideoItem, board_for
-from sketch_machine.scene import Note, Scene
+from sketch_machine.core import file as _file, read as _read, notes as _notes
 
 CLIP = os.path.join(ROOT, "tests", "assets", "clip.mp4")
 
 
 def _board(h: H):
     h.new_scene()
-    note = Note("Motion", np.array([0.0, 0.0, 0.0]))
-    h.sc.notes.append(note)
+    from tests.test_notes import _new_note
+    note = _new_note(h, "Motion", [0.0, 0.0, 0.0])
     h.v.set_notes_mode(True)
     h.v.ws.active_note = note.id
     board = board_for(h.v)
@@ -66,7 +67,7 @@ def test_dropping_a_video_becomes_a_picture_with_preview(h: H):
     assert item.pixmap().width() == 320, "preview at original size (smaller than FRAME_MAX)"
     entry = note.board["items"][0]
     assert entry["kind"] == "image" and entry["video"]["path"] == os.path.abspath(CLIP)
-    assert h.sc.asset_bytes(entry["file"]), "preview lies in the scene like a picture"
+    assert _read.board_image(h.sc, entry["file"]), "preview lies in the scene like a picture"
 
 
 def test_play_pause_and_scrub(h: H):
@@ -131,23 +132,20 @@ def test_saving_copies_next_to_the_scene_and_relative(h: H):
     folder = tempfile.mkdtemp()
     path = os.path.join(folder, "scene.sketch.json")
     board.commit()
-    h.sc.save(path)
+    rev, undo = h.sc.core.rev, len(h.sc.core._undo)
+    _file.save(h.sc, path)
     copy = os.path.join(folder, "videos", "clip.mp4")
     assert os.path.getsize(copy) == os.path.getsize(CLIP)
-    with open(path, encoding="utf-8") as f:
-        saved = json.load(f)
-    assert saved["notes"][0]["board"]["items"][0]["video"]["path"] == "videos/clip.mp4"
-    assert note.board["items"][0]["video"]["path"] == copy, "absolute in memory"
-    h.sc.dirty = False
-    board.commit()
-    assert item.path == copy, "open board takes over the copy"
-    assert not h.sc.dirty, "no undo step from saving"
-    h.sc.save(path)  # second save: no second copy
+    from sketch_machine import scenefile
+    saved = next(d for d in scenefile.read(path)["objects"] if d["kind"] == "note")
+    assert saved["settings"]["board"]["items"][0]["video"]["path"] == "videos/clip.mp4", "the file names the copy"
+    assert (h.sc.core.rev, len(h.sc.core._undo)) == (rev, undo) and not h.sc.dirty, "saving writes nothing into the core"
+    _file.save(h.sc, path)  # second save: no second copy
     assert os.listdir(os.path.join(folder, "videos")) == ["clip.mp4"]
     moved = tempfile.mkdtemp()  # folder passed on together with the scene
     shutil.copytree(folder, os.path.join(moved, "x"))
-    scene, _ = Scene.load(os.path.join(moved, "x", "scene.sketch.json"))
-    assert os.path.isfile(scene.notes[0].board["items"][0]["video"]["path"])
+    scene, _ = _file.open_scene(os.path.join(moved, "x", "scene.sketch.json"))
+    assert os.path.isfile(_read.notes(scene)[0].board["items"][0]["video"]["path"])
 
 
 def test_same_name_different_file_overwrites_nothing(h: H):
@@ -176,13 +174,19 @@ def test_brief_copies_video_and_asks_instead_of_splitting(h: H):
     with open(os.path.join(target, "brief.md"), encoding="utf-8") as f:
         md = f.read()
     with open(os.path.join(target, "project.md"), encoding="utf-8") as f:
-        project = f.read()   # build brief (package v4): first round in the project document
-    assert "**Videos** (1)" in project and "Do not cut a video into frames" in project
+        project = f.read()   # Mule Default (light brief): pictures to open in the project document
+    assert "**Videos** (1)" in project and "Ask which videos need a closer look before you cut frames" in project
     assert "`videos/clip.mp4`" in md and "`videos/clip_overview.jpg`" in md
     with open(os.path.join(target, "brief.json"), encoding="utf-8") as f:
         entry = json.load(f)["notes"][0]["videos"][0]
     assert entry["file"] == "videos/clip.mp4" and entry["poster"].startswith("notes/") and entry["seconds"] > 2
     assert entry["poster"] in json.load(open(os.path.join(target, "brief.json"), encoding="utf-8"))["notes"][0]["uncaptioned"]
+    ka.task(h.sc, {"recipe": "default"})  # Mule Legacy keeps its own wording
+    brief.export(h.sc, h.v, target, "video")
+    with open(os.path.join(target, "project.md"), encoding="utf-8") as f:
+        legacy = f.read()
+    assert "**Videos** (1)" in legacy and "Do not cut a video into frames" in legacy
+    ka.task(h.sc, {})
 
 
 def test_without_video_no_video_step_in_the_brief(h: H):
@@ -203,7 +207,7 @@ def test_missing_file_stays_a_preview_and_is_named_in_the_brief(h: H):
     os.remove(gone)
     assert item.absent and item.control_at(item._button()[0]) is None
     folder = tempfile.mkdtemp()
-    h.sc.save(os.path.join(folder, "s.sketch.json"))  # saving does not fail
+    _file.save(h.sc, os.path.join(folder, "s.sketch.json"))  # saving does not fail
     target = os.path.join(tempfile.mkdtemp(), "brief")
     brief.export(h.sc, h.v, target, "missing")
     with open(os.path.join(target, "brief.md"), encoding="utf-8") as f:
@@ -243,8 +247,8 @@ def test_switching_board_stops_the_video(h: H):
     item = _drop(h, board)
     board.toggle_video(item)
     board.commit()
-    second = Note("Other", np.array([1.0, 0.0, 0.0]))
-    h.sc.notes.append(second)
+    from tests.test_notes import _new_note
+    second = _new_note(h, "Other", [1.0, 0.0, 0.0])
     board.open(h.v, second.id)
     h.pump(0.1)
     assert board.video_item is None and board._player is None

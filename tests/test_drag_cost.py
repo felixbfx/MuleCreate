@@ -1,60 +1,15 @@
-"""What a gizmo drag must not cost (artist's recording of 12.11.: 300-650 ms per frame, Ctrl+Z 1.8-2.5 s): uninvolved
-surfaces do not count as changed afterwards, and the shadow ribbons of all strokes are built in one go - with the same
-result as line by line."""
+"""What a gizmo drag must not cost (artist's recording of 12.11.: 300-650 ms per frame, Ctrl+Z 1.8-2.5 s): the shadow
+ribbons of all strokes are built in one go - with the same result as line by line. (That uninvolved surfaces do not
+count as changed after a drag was a test of the old scene model; on the core a drag writes only the transform -
+tests/test_core_transform.py.)"""
 import numpy as np
 
-import sketch_machine.scene as S
-from sketch_machine import network, renderer
+from sketch_machine import renderer
 
 LEVEL = "core"
 
 
-def _flaeche(sc, x0):
-    st = sc.new_stroke()
-    st.parent = None
-    q = [[x0, 0, 0], [x0 + 2, 0, 0], [x0 + 2, 0, 2], [x0, 0, 2]]
-    for i in range(4):
-        sc.add_curve(np.linspace(q[i], q[(i + 1) % 4], 8), None)
-    network.sync(sc)
-    patch = sc.create_patch(list(st.curves))
-    assert patch is not None
-    return st, patch
-
-
-def test_uninvolved_surface_does_not_count_as_changed_after_rigid_drag(h=None):
-    """In a rigid drag every surface of the scene is held. The marker attributes for that must be gone afterwards:
-    otherwise every surface differs from its undo image and is copied in full at every step."""
-    sc = S.Scene()
-    a, pa = _flaeche(sc, 0.0)
-    _b, pb = _flaeche(sc, 10.0)
-    for _ in range(4):
-        sc.sync_lofts()
-    sc.checkpoint()
-    sc.checkpoint()  # (the first step copies everything; from the second on every surface has an image of the state before)
-    vorher = set(pb.__dict__)
-    t = S.TransformSet([a], scene=sc)
-    t.in_drag = True
-    for _ in range(3):
-        t.translate(np.array([0.0, 0.5, 0.0]))
-        sc.sync_lofts()
-    assert pb.__dict__.get("_carried"), "precondition of the test: the uninvolved surface is held during the drag"
-    t.in_drag = False
-    t.end_rigid()
-    for _ in range(3):
-        sc.sync_lofts()
-    neu = {k for k in set(pb.__dict__) - vorher if k.startswith("_carr") or k == "_idle_hold"}
-    assert not neu, f"the drag left marker attributes on the uninvolved surface: {sorted(neu)}"
-    memo, _keep = sc._twin_memo()
-    assert id(pb) in memo, "the uninvolved surface counts as changed for undo (would be copied in full)"
-    assert id(pa) not in memo, "the moved surface counts as unchanged"
-    form = np.array(pb.fill_mesh()[0], float)
-    sc.undo()
-    pb2 = next(f for f in sc.surfaces if f.id == pb.id)
-    assert pb2 is pb, "the uninvolved surface was replaced on restore"
-    assert np.allclose(np.array(pb2.fill_mesh()[0], float), form)
-
-
-def _baender_einzeln(lines, sun, min_w, r):
+def _ribbons_single(lines, sun, min_w, r):
     """The computation line by line (version up to v0.99.198) as a comparison."""
     sun = np.asarray(sun, float)
     tris = []
@@ -80,9 +35,9 @@ def test_shadow_ribbons_in_one_go_like_individually(h=None):
     lines.append((np.array([[0, 0, 0], [0, 0, 0], [1, 0, 0]], float), 0.1))  # segment without length
     sun = np.array([0.3, 0.8, 0.5])
     sun /= np.linalg.norm(sun)
-    quer = np.array([1.0, 0.0, 0.0])
-    alle = renderer.shadow_ribbons(lines, sun, 0.02, quer)
-    assert np.array_equal(alle, _baender_einzeln(lines, sun, 0.02, quer)), "shadow ribbons differ from the individual computation"
-    mit_kurzer = lines[:2] + [(np.zeros((1, 3)), 0.1)] + lines[2:]  # a line made of one point casts no shadow
-    assert np.array_equal(renderer.shadow_ribbons(mit_kurzer, sun, 0.02, quer), alle)
-    assert renderer.shadow_ribbons([], sun, 0.02, quer).shape == (0, 3)
+    across = np.array([1.0, 0.0, 0.0])
+    all_items = renderer.shadow_ribbons(lines, sun, 0.02, across)
+    assert np.array_equal(all_items, _ribbons_single(lines, sun, 0.02, across)), "shadow ribbons differ from the individual computation"
+    with_short = lines[:2] + [(np.zeros((1, 3)), 0.1)] + lines[2:]  # a line made of one point casts no shadow
+    assert np.array_equal(renderer.shadow_ribbons(with_short, sun, 0.02, across), all_items)
+    assert renderer.shadow_ribbons([], sun, 0.02, across).shape == (0, 3)

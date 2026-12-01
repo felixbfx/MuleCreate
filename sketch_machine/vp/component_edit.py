@@ -1,6 +1,10 @@
-"""Edit mode points/edges: find components, insert, convert, bevel."""
+"""Edit mode points/edges: find components, insert, convert. Points are (line id, place) of the core: a point
+reference ("pt", object id, line id, place) names the row ln.idx[place] of the object's point table."""
 from .common import *  # noqa: F401,F403
+from .. import keymap
 from ..i18n import tr
+from ..core import selection, read
+from ..core.tool import node as node_from
 
 
 class ComponentEditMixin:
@@ -13,42 +17,67 @@ class ComponentEditMixin:
         self._convert_selection(comp)
         self.ws.component = comp
         self._select_hover = None
-        self.notify(tr("Edit: {0} (1 Punkte · 2 Kanten · 3 Flächen)").format(COMPONENT_NAMES[comp]))
+        self.notify(tr("Edit: {0} (1 points · 2 edges · 3 surfaces)").format(COMPONENT_NAMES[comp]))
         self.toggles_changed.emit()
         self._changed()
 
+    def set_knot_mode(self, mode):
+        """Drag points: auto (as the line bends at the point), soft (always soft) or hard (always hard)."""
+        self.ws.knot_mode = mode
+        self.ws.target_cache = (None, None)  # rebuild transform target
+        self.toggles_changed.emit()
+        self.notify({"auto": tr("Drag points: automatic – soft on curves, hard at corners"),
+                     "soft": tr("Drag points: always soft"), "hard": tr("Drag points: always hard")}[mode])
+
     def _line_of(self, ref):
-        return edges.ref_to_curve(self.scene, ("line", ref[1], ref[2]))
+        """(line object, line) of a reference ("line" / "pt" / "seg", object id, line id, …) in the core, otherwise
+        None. Painting strokes are no lines: they have no points."""
+        o = self.scene.core.objects.get(ref[1])
+        ln = o.geo.line(ref[2]) if o is not None and o.kind == "lines" else None
+        return None if ln is None else (o, ln)
 
     def _valid_points(self):
+        """[(reference, (object, line))] of the selected points that still exist (at a knot of their line)."""
         out = []
         for r in self.point_selection:
-            c = self._line_of(r)
-            if c is not None and not c.paint and r[3] in components.knots(c):
-                out.append((r, c))
+            hit = self._line_of(r)
+            if hit is not None and r[3] in node_from(hit[1]):
+                out.append((r, hit))
         return out
 
     def _valid_segs(self):
+        """[(reference, (object, line))] of the selected sub-edges that still exist (between two neighbouring knots)."""
         out = []
         for r in self.seg_selection:
-            c = self._line_of(r)
-            if c is not None and not c.paint and (r[3], r[4]) in components.segments(c):
-                out.append((r, c))
+            hit = self._line_of(r)
+            if hit is not None:
+                ks = node_from(hit[1])
+                if any((r[3], r[4]) == (a, b) for a, b in zip(ks[:-1], ks[1:])):
+                    out.append((r, hit))
         return out
 
+    def _point_row(self, ref):
+        """(object id, row of its point table) of a point reference, otherwise None - one point, however many lines
+        name it."""
+        hit = self._line_of(ref)
+        if hit is None or not 0 <= ref[3] < len(hit[1].idx):
+            return None
+        return ref[1], int(hit[1].idx[ref[3]])
+
     def _point_pos(self, ref):
-        c = self._line_of(ref)
-        return c.points[ref[3]] if c is not None and ref[3] < len(c.points) else None
+        """World position of a point reference, otherwise None."""
+        row = self._point_row(ref)
+        return None if row is None else self.scene.core.objects[row[0]].world()[row[1]]
 
     def _unique_points(self, refs):
-        """Point references without duplicates (welded points at the same place count once)."""
-        out, seen = [], []
+        """Point references without duplicates: a point that several lines name (the same row) counts once."""
+        out, seen = [], set()
         for r in dict.fromkeys(refs):
-            q = self._point_pos(r)
-            if q is None or any(np.linalg.norm(q - s) < components.WELD_TOL for s in seen):
+            row = self._point_row(r)
+            if row is None or row in seen:
                 continue
             out.append(r)
-            seen.append(q)
+            seen.add(row)
         return out
 
     def _active_strokes(self):
@@ -59,12 +88,14 @@ class ComponentEditMixin:
         (new set), the active object no longer belongs to it or edit mode is left (harbor test 10.11.: after
         the first point only the points of the most recently active object were selectable)."""
         sc = self.scene
-        active = {sc.active_stroke.id} if sc.active_stroke is not None and sc.active_stroke in sc.strokes else set()
+        core = sc.core
+        live = {o.id for o in read.line_objects(core)}
+        active = {sc.active_object} & live
         chosen = set()
         for i in self.selection:
-            obj = sc.object_by_id(i)
-            found = sc.descendants(obj) if isinstance(obj, NullObject) else [obj]
-            chosen |= {o.id for o in found if isinstance(o, StrokeObject) and not isinstance(o, SurfaceObject)}
+            o = core.objects.get(i)
+            if o is not None:
+                chosen |= {i, *(core.below(i) if o.kind == "null" else ())} & live
         kept = getattr(self.ws, "edit_set", frozenset())
         if chosen:
             kept = self.ws.edit_set = frozenset(chosen | active)
@@ -73,58 +104,26 @@ class ComponentEditMixin:
         out = active | chosen | kept
         # objects of selected points, sub-edges and edges: their points never vanish from under the selection
         out |= {r[1] for r in (*self.point_selection, *self.seg_selection, *self.edge_selection)} if out else set()
-        live = {st.id for st in sc.strokes}
-        return frozenset(i for i in out if i in live)
-
-    def _knot_list(self):
-        """[(ref, line, node)] of all points (line ends, corners, inserted points)."""
-        active = self._active_strokes()
-        key = (id(self.scene), self.scene.revision, len(self.scene.curves), tuple(self.ws.layers_visible.values()),
-               id(getattr(self.scene, "_net_sync", None)), active)  # curve net reconciled anew: nodes may be new
-        if self._knot_cache is None or self._knot_cache[0] != key:
-            out = []
-            for st in self.scene.strokes:
-                if active and st.id not in active:  # only the points of the active object (clear, structures the scene)
-                    continue
-                for c in st.curves:
-                    if len(c.points) >= 2 and not c.paint and self._curve_shown(st, c):  # painting: no points
-                        ks = components.knots(c)
-                        if components.is_closed(c.points):
-                            ks = ks[:-1]  # seam only once
-                        out += [(("pt", st.id, c.id, k), c, k) for k in ks]
-            self._knot_cache = (key, out)
-        return self._knot_cache[1]
+        return frozenset(out & live)
 
     def _point_under(self, pos, tolerance=POINT_PX):
-        """Point reference under the cursor (not clearly behind a drawing surface), otherwise None."""
-        entries = self._knot_list()
-        if not entries:
-            return None
-        pts = np.array([c.points[k] for _, c, k in entries])
-        screen, ok = self.project(pts)
-        d = np.hypot(screen[:, 0] - pos.x(), screen[:, 1] - pos.y())
-        d[~ok | np.isnan(d)] = np.inf
-        near = np.flatnonzero(d < tolerance)
-        if not len(near):
-            return None
-        behind = self._behind_surface(pos)(pts[near])
-        near = near[~behind] if (~behind).any() else near
-        return entries[int(near[np.argmin(d[near])])][0]
+        """Point reference under the cursor (not clearly behind a drawing surface), otherwise None. The search is in
+                the point table of the core (core/selection.py) - among the points of the edited objects."""
+        tr = selection.point_under(self._vis(), self._cam_projection(), pos.x(), pos.y(), tolerance,
+                                 only=self._active_strokes() or None)
+        return None if tr is None else ("pt", tr.object, tr.part, tr.position)
 
     def _edge_component_under(self, pos):
         """Edge under the cursor: the whole line or - if it has corners - the piece between two points."""
         hit = self._edge_under(pos, visible=True)
         if hit is None:
             return None
-        c = edges.ref_to_curve(self.scene, hit[0])
-        if c is None:
-            return None
-        parts = components.segments(c)
-        if len(parts) <= 1:
-            return hit[0]
-        _, i, _ = self.scene._closest_on(c, hit[2])
-        a, b = components.segment_of(c, i)
-        return ("seg", hit[0][1], hit[0][2], a, b)
+        ref, piece = hit[0], hit[1]
+        ks = node_from(self.scene.core.objects[ref[1]].geo.line(ref[2]))
+        if len(ks) <= 2:
+            return ref
+        k = max(0, min(int(np.searchsorted(ks, piece, side="right")) - 1, len(ks) - 2))
+        return ("seg", ref[1], ref[2], ks[k], ks[k + 1])
 
     def _component_hover(self, pos):
         comp = self.ws.component
@@ -138,8 +137,8 @@ class ComponentEditMixin:
 
     def _aid_under(self, pos):
         """Plane or mesh under the cursor (drawing surfaces belong in surface mode)."""
-        obj = self._surface_under(pos)[0]
-        return None if isinstance(obj, SurfaceObject) else obj
+        id = self._surface_under(pos)[0]
+        return id if read.kind(self.scene.core, id) in ("plane", "mesh") else None
 
     def _component_click(self, pos, how):
         comp = self.ws.component
@@ -152,88 +151,98 @@ class ComponentEditMixin:
                 return self._insert_point(pos)  # Ctrl + click on a line: insert point
             if ref is not None:
                 return self._apply_selection((), (), how, pts=[ref])
+            if how == "add" and self._take_along(pos):
+                return
             return self._select_click(self._instance_line_under(pos) or self._aid_under(pos), how)
         if comp == "edge":
             ref = self._edge_component_under(pos)
+            editing = self._active_strokes()  # (empty means "all": then there is no backdrop)
+            if how == "add" and editing and (ref is None or ref[1] not in editing) and self._take_along(pos):
+                return  # Shift-click on a line of the backdrop: its object is edited along
             if ref is not None and ref[0] == "seg":
                 return self._apply_selection((), (), how, segs=[ref])
             if ref is not None:
                 return self._select_edge_click(ref, how)
+            if how == "add" and self._take_along(pos):
+                return
             return self._select_click(self._instance_line_under(pos) or self._aid_under(pos), how)
         # Surfaces: drawing surfaces, planes, meshes; a copy in front (symmetry, array) selects its generator
         self._select_click(self._instance_surface_under(pos) or self._instance_line_under(pos)
                            or self._surface_under(pos)[0], how)
 
+    def _take_along(self, pos):
+        """Shift-click in point/edge mode on a line of the backdrop: its object is edited along (like
+                Shift+double-click). Only on an exact hit on the line - own points and lines take precedence, they have
+                already been checked before (PLAN.md, decision 5)."""
+        hit = self._edge_under(pos, tolerance=LINE_EXACT_PX, visible=True)
+        if hit is None:
+            return False
+        owner = self.scene.core.objects.get(hit[0][1])
+        editing = self._active_strokes()
+        if owner is None or owner.kind != "lines" or not editing or owner.id in editing:
+            return False
+        # "add": what has been edited so far stays - also the merely active object that is not in the selection
+        keep = [i for i in sorted(editing) if i not in self.selection]
+        if keep:
+            self.selection = list(self.selection) + keep
+        return bool(self.jump_to_object(pos, "add"))
+
     def _insert_point(self, pos):
         """Ctrl + click in point mode: insert a point on the line under the cursor (and select it)."""
+        from ..core import tool as wz
         hit = self._edge_under(pos)
-        c = edges.ref_to_curve(self.scene, hit[0]) if hit else None
-        if c is None:
+        core = self.scene.core
+        o = core.objects.get(hit[0][1]) if hit else None
+        ln = o.geo.line(hit[0][2]) if o is not None and o.kind == "lines" else None
+        if ln is None:
             return
-        self.scene.checkpoint()
-        _, i, t = self.scene._closest_on(c, hit[2])
-        k = components.insert_point(c, i, t)
+        _, i, t = wz.next_position(o.geo.points(ln), o.transform.local(hit[2]))
+        geo, k = wz.node_inserted(o.geo, ln.id, i, t)  # (as components.insert_point)
+        core.write(o.id, geo=geo)
+        core.step()
+        self._changed()
         # remembered pivot no longer applies: the point numbers have shifted, the new point often has the same
         # number as the previously selected one - the gizmo then stayed there (harbor test 09.11.)
         self.ws.selection_pivot = None
         self.ws.target_cache = (None, None)
         self._apply_selection((), (), "replace", pts=[("pt", hit[0][1], hit[0][2], k)])
-        self.notify(tr("Punkt eingefügt – verschieben, abrunden (Strg+B) …"))
+        self.notify(keymap.fmt(tr('Point inserted – move, round ({key:surface.bevel}) …')))
 
     def _points_in_rect(self, rect):
         """Visible points in the selection rectangle (occluded ones only in X-ray mode)."""
-        entries = self._knot_list()
-        if not entries:
-            return []
-        pts = np.array([c.points[k] for _, c, k in entries])
-        screen, ok = self.project(pts)
-        inside = ok & (screen[:, 0] >= rect.left()) & (screen[:, 0] <= rect.right()) & \
-            (screen[:, 1] >= rect.top()) & (screen[:, 1] <= rect.bottom())
-        idx = np.flatnonzero(inside)
-        if not len(idx):
-            return []
-        if not self.xray:
-            positions = [QPointF(*screen[i]) for i in idx]
-            keep = []
-            for i, q, (mesh, _, m_dist) in zip(idx, positions, self._mesh_samples(positions, exact=False)):
-                origin, d = self.ray(q)
-                if mesh is None or m_dist >= (pts[i] - origin) @ d - OCCLUDE_TOL * self.cam.dist:
-                    keep.append(i)
-            idx = keep
-        return [entries[i][0] for i in idx]
+        found = selection.points_in_frame(self._vis(), self._cam_projection(), (rect.left(), rect.top(), rect.right(), rect.bottom()),
+                                         only=self._active_strokes() or None, through=self.xray,
+                                         visible=lambda xy, pts: self._rect_visible(rect)(xy, pts))
+        return [("pt", oid, lid, k) for oid, lid, k in found]
 
     def _convert_selection(self, comp):
-        """Convert the selection to another mode (see set_component)."""
-        # frozen helper surfaces stay selected as a whole (without their lines)
-        surfaces = [o for o in self.selected_objects if isinstance(o, SurfaceObject) and o.frozen is None]
+        """Convert the selection to another mode (see set_component). Points and edges are rows and lines of the core:
+        an edge counts as chosen from points when the rows at both its ends are chosen."""
+        core = self.scene.core
+        surfaces = [k for k in self.selection if read.kind(core, k) == "surface"]
         if comp == "face":  # points drop out; lines, edges and surfaces stay
             self.point_selection = []
             # ... and every surface whose describing lines are ALL selected is added (recording 10.11. 22:10:
             # select all lines of an object, go to surface mode - the surfaces should come along for duplicating)
-            chosen = {r[2] for r in self.edge_selection if r[0] == "line"}
+            chosen = {(r[1], r[2]) for r in self.edge_selection if r[0] == "line"}
             if chosen:
-                have, more = set(self.selection), []
-                for f in self.scene.surfaces:
-                    if f.id in have or f.frozen is not None or f.aid or self.scene.is_hidden(f):
-                        continue
-                    ids = self.scene.defining_line_ids(f)
-                    if ids and all(i in chosen for i in ids):
-                        more.append(f.id)
+                have = set(self.selection)
+                more = [fl.id for o in read.line_objects(core) for fl in o.surfaces
+                        if fl.id not in have and read.shown(core, fl.id)
+                        and (ids := read.border_lines(fl)) and all((o.id, i) in chosen for i in ids)]
                 if more:
                     self.selection = list(self.selection) + more
             return
-        lines = [edges.ref_to_curve(self.scene, r) for r in self.edge_selection]
-        refs = [r for r, c in zip(self.edge_selection, lines) if c is not None]
-        for s in surfaces:  # surface -> its lines
-            refs += [r for r in (edges.curve_to_ref(self.scene, c) for c in self._lines_on_surface(s)) if r is not None]
+        refs = [r for r in self.edge_selection if self._line_of(r) is not None]
+        for k in surfaces:  # surface -> its lines
+            o, fl = read.find(core, k)
+            refs += self._lines_on_surface(o, fl)
         refs = list(dict.fromkeys(refs))
-        self.selection = [i for i in self.selection if not any(i == s.id for s in surfaces)]
+        self.selection = [i for i in self.selection if i not in surfaces]
         if comp == "point":
             pts = list(self.point_selection)
             for r in refs:
-                c = edges.ref_to_curve(self.scene, r)
-                if c is not None and not c.paint:  # painting has no points
-                    pts += [("pt", r[1], r[2], k) for k in components.knots(c)]
+                pts += [("pt", r[1], r[2], k) for k in node_from(self._line_of(r)[1])]
             pts += [("pt", r[1], r[2], k) for r, _ in self._valid_segs() for k in (r[3], r[4])]
             self.point_selection = self._unique_points(pts)
             self.edge_selection, self.seg_selection = [], []
@@ -241,173 +250,55 @@ class ComponentEditMixin:
         # -> edges: from points the edges whose two ends are both selected
         segs = list(self.seg_selection)
         if self.point_selection:
-            index = components.KnotIndex(self.scene)
-            chosen = set()
-            for r in self.point_selection:
-                q = self._point_pos(r)
-                if q is not None:
-                    chosen |= {(id(c), k) for _, c, k in index.at(q)}
-            for st in self.scene.strokes:
-                for c in st.curves:
-                    if len(c.points) < 2 or c.paint:
+            chosen = {row for row in map(self._point_row, self.point_selection) if row is not None}
+            for o in read.line_objects(core):
+                for ln in o.geo.lines:
+                    if len(ln.idx) < 2:
                         continue
-                    n = len(c.points)
-                    closed = components.is_closed(c.points)
-                    has = lambda k: (id(c), k) in chosen or closed and k in (0, n - 1) and \
-                        ((id(c), 0) in chosen or (id(c), n - 1) in chosen)
-                    parts = components.segments(c)
-                    hit = [(a, b) for a, b in parts if has(a) and has(b)]
+                    ks = node_from(ln)
+                    parts = list(zip(ks[:-1], ks[1:]))
+                    hit = [(a, b) for a, b in parts
+                           if (o.id, int(ln.idx[a])) in chosen and (o.id, int(ln.idx[b])) in chosen]
                     if hit and len(hit) == len(parts):
-                        refs.append(("line", st.id, c.id))
+                        refs.append(("line", o.id, ln.id))
                     else:
-                        segs += [("seg", st.id, c.id, a, b) for a, b in hit]
+                        segs += [("seg", o.id, ln.id, a, b) for a, b in hit]
         self.edge_selection = list(dict.fromkeys(refs))
         self.seg_selection = list(dict.fromkeys(segs))
         self.point_selection = []
 
     def _materialize_segments(self):
-        """Line operations (X, F, delete, copy ...) on sub-edges: split the line there at its points,
-        so the operation gets real lines (one undo step together with the operation)."""
+        """Line commands (X, F, copy, group ...) on partial edges: the line is split at the ends of the chosen pieces
+                so that the command gets real lines - written into the core (core/delete.pieces_as_lines),
+                in the undo step of the command; the command closes it (if it aborts, _cancelled takes everything back)."""
+        from ..core import delete
         segs = self._valid_segs()
-        if not segs:
-            self.seg_selection = []
-            return False
-        self.scene.checkpoint()
-        self.scene.merge_next()
-        by_curve = {}
-        for r, c in segs:
-            by_curve.setdefault(id(c), (r, c, []))[2].append((r[3], r[4]))
-        new_refs = []
-        for r, c, ranges in by_curve.values():
-            owner = next((st for st in self.scene.strokes if st.id == r[1]), None)
-            if owner is None:
-                continue
-            n = len(c.points)
-            cuts = sorted({i for a, b in ranges for i in (a, b)} - {0, n - 1})
-            pieces = components.split_at(c, cuts)
-            k = next(j for j, cc in enumerate(owner.curves) if cc is c)
-            owner.curves[k:k + 1] = [piece for piece, _, _ in pieces]
-            self.scene.split_map[c.id] = [piece.id for piece, _, _ in pieces]
-            for piece, s, e in pieces:
-                if any(a <= s and e <= b for a, b in ranges):
-                    new_refs.append(("line", owner.id, piece.id))
         self.seg_selection = []
-        self.edge_selection = list(dict.fromkeys(self.edge_selection + new_refs))
+        if not segs:
+            return False
+        lines = delete.pieces_as_lines(self.scene.core, [(r[1], r[2], r[3], r[4]) for r, _hit in segs])
+        self.edge_selection = list(dict.fromkeys(self.edge_selection + [("line", oid, lid) for oid, lid in lines]))
         self._changed()
         return True
-
-    # --- Rounding (Ctrl+B) ---
-    def start_bevel(self):
-        """Ctrl+B in selection mode: round off selected points (or the corners of selected edges). Mouse away from the
-        start point = size, Ctrl snaps, click confirms, Esc/right-click cancels."""
-        if not self.select_mode or self._mode in ("bevel", "extrude", "transform"):
-            return
-        if self.seg_selection:
-            self._materialize_segments()  # sub-edges become real lines (edge bevel needs them)
-        points = [q for q in (self._point_pos(r) for r in self.point_selection) if q is not None]
-        curves = [c for c in (edges.ref_to_curve(self.scene, r) for r in self.edge_selection) if c is not None and not c.paint]
-        if not points and not curves:
-            return self.notify(tr("Abrunden: erst Punkte (1) oder Kanten (2) wählen"))
-        # edges at three-way corners (box) and three-way corners: edge bevel; otherwise corners of two lines as before
-        edge_op = components.EdgeBevel(self.scene, curves, points)
-        done = {id(job["curve"]) for job in edge_op.edges}
-        corner_pts = [q for q, _, _ in edge_op.corners]
-        positions = [q for q in points if not any(np.linalg.norm(q - c) < components.WELD_TOL for c in corner_pts)]
-        for c in curves:
-            if id(c) not in done:
-                positions += [c.points[k] for k in components.knots(c)]
-        self.scene.checkpoint()
-        op = components.BevelSet([components.Bevel(self.scene, positions), edge_op])
-        if not op.count:
-            self.scene.undo()
-            self.scene._redo.clear()
-            return self.notify(tr("Abrunden: keine Ecke in der Auswahl (Linienenden ohne Partner zählen nicht)"))
-        pos = self._last_pos if self._last_pos is not None else QPointF(self.width() / 2, self.height() / 2)
-        center = np.mean(positions + points + [c.points[0] for c in curves], axis=0)
-        depth = max((center - self.cam.eye) @ -self.cam.back, NEAR)
-        self._bevel = dict(op=op, start=QPointF(pos), depth=depth, size=0.0,
-                           sel=(list(self.point_selection), list(self.edge_selection), list(self.seg_selection)))
-        self._mode = "bevel"
-        self.emit_status()
-        self.update()
-
-    def _bevel_update(self, pos):
-        b = self._bevel
-        size = math.hypot(pos.x() - b["start"].x(), pos.y() - b["start"].y()) * float(self._world_per_px(b["depth"]))
-        snap = self._snap_step()
-        if snap:
-            step = self.ws.snap_move * 0.1 * snap
-            size = round(size / step) * step
-        b["size"] = size
-        b["op"].apply(size)
-        self._changed()
-
-    def _finish_bevel(self, ok):
-        b, self._bevel = self._bevel, None
-        self._mode = "consumed"
-        if b is None:
-            return
-        if ok and b["size"] > 1e-9:
-            made = b["op"].finish()  # rehang adjoining surfaces, create rounding surfaces
-            self.point_selection, self.seg_selection = [], []
-            self.edge_selection = [r for r in self.edge_selection if edges.ref_to_curve(self.scene, r) is not None]
-            if self.ws.component == "edge" and self.edge_selection:  # new arcs belong to the selected shape
-                self.edge_selection += [("line", owner.id, arc.id) for owner, arc in b["op"].arcs]
-            self.notify(tr("{0} Ecke(n)/Kante(n) {1} – Größe {2:.3g}").format(b['op'].count, 'gefast' if b['op'].flat else 'abgerundet', b['size'])
-                        + (tr(" · {0} Zeichenfläche(n) auf der Rundung").format(made) if made else ""))
-        else:
-            b["op"].restore()
-            self.scene.undo()
-            self.scene._redo.clear()
-            self.point_selection, self.edge_selection, self.seg_selection = b["sel"]
-        self._changed()
 
     def _net_marks(self):
         """Connection display: ([connected points], [open line ends], [other points]). Connected is every point
         where it continues: shared points of several lines and points in the middle of a line (corners, inserted ones,
         e.g. with Ctrl+click on a border line) - only free line ends are open. The third list stays empty.
-        In a gizmo drag it stays remembered which point is connected and which is open; only their position is read anew: a
-        drag changes no connection (except with Alt, then it is computed as usual), but looking up reconciled the whole curve net
-        in every frame (harbor scene 12.11.: ~240 ms per frame in edge and point mode)."""
-        held = self._mode == "transform" and self.gizmo.dragging and not self._free_move
-        memo = getattr(self, "_marks_memo", None)
-        if held and memo is not None and memo[0] is self.scene and memo[1] == self.scene.revision \
-                and all(k < len(c.points) for c, k, _ in memo[2]):
-            kinds = memo[2]
-            fast = ([c.points[k] for c, k, tied in kinds if tied], [c.points[k] for c, k, tied in kinds if not tied], [])
-            if self.VERIFY_LISTS:
-                slow = self._net_marks_now()[0]
-                assert all(len(a) == len(b) and (not len(a) or np.allclose(np.array(a), np.array(b)))
-                           for a, b in zip(fast[:2], slow[:2])), "remembered point marks differ from fresh ones during the drag"
-            return fast
-        marks, kinds = self._net_marks_now()
-        self._marks_memo = (self.scene, self.scene.revision, kinds)
-        return marks
-
-    def _net_marks_now(self):
-        """(_net_marks freshly computed, [(line, node, connected?)] in the same order per list)"""
-        entries = self._knot_list()
-        if not entries:
-            return ([], [], []), []
-        refs = network.refs_by_pid(self.scene)  # also lines of other objects: connected there means no open end
-        count = {pid: len(at) for pid, at in refs.items()}
-        shared, free, plain, seen, kinds = [], [], [], set(), []
-        for _, c, k in entries:
-            pid = network.pid_of(c, k)
-            n = count.get(pid, 1)
-            if n > 1:
-                if pid not in seen:
-                    seen.add(pid)
-                    shared.append(c.points[k])
-                    kinds.append((c, k, True))
-            elif k in (0, len(c.points) - 1) and not components.is_closed(c.points):
-                free.append(c.points[k])
-                kinds.append((c, k, False))
-            elif pid not in seen:  # in the middle of the line: connected (filled like a shared point)
-                seen.add(pid)
-                shared.append(c.points[k])
-                kinds.append((c, k, True))
-        return (shared, free, plain), kinds
+        Which points these are is derived in the core at the lines of an object (selection.marks); where they stand,
+        its point table says - a drag asks nothing anew, it only reads the places."""
+        si, sw = self._vis(), self._switches()
+        active = self._active_strokes()
+        shared, free = [], []
+        for o in self.scene.core.objects.values():
+            if o.kind != "lines" or (active and o.id not in active) or not si.shows(o.id):
+                continue
+            fixed_, unfixed = selection.marks(o, sw)
+            if len(fixed_) or len(unfixed):
+                world = o.world()
+                shared += list(world[fixed_])
+                free += list(world[unfixed])
+        return shared, free, []
 
     MARK_CROWD_MIN = 0.3  # point marks shrink at most this far when they are dense (fraction of their size)
 
@@ -475,37 +366,34 @@ class ComponentEditMixin:
 
     def _draw_hardness(self, p):
         """Hardness tool (K) on: a square around every angular point (the lines kink there), the stronger the harder.
-        The hardness is read from the shape, not stored."""
+        The hardness is read from the shape (core/shapes.hard_points), not stored."""
         if self.ws.value_tool != "hardness":
             return
-        refs = network.refs_by_pid(self.scene)
-        key = getattr(self.scene, "_net_sync", (None,))[0]
-        cached = getattr(self, "_hard_marks", None)
-        if cached is None or cached[0] is not key or self._mode == "value":
-            marks = []
-            for pid, at in refs.items():
-                h = components.point_sharpness(at)
-                if h > 0.02:
-                    marks.append((at[0][0].points[at[0][1]], h))
-            cached = self._hard_marks = (key, marks)
-        marks = cached[1]
-        if not marks:
+        from ..core import shapes
+        si, active = self._vis(), self._active_strokes()
+        pts, hard = [], []
+        for o in self.scene.core.objects.values():
+            if o.kind != "lines" or (active and o.id not in active) or not si.shows(o.id):
+                continue
+            rows, h = shapes.hard_points(o.geo)
+            if len(rows):
+                pts.append(o.world()[rows])
+                hard.append(h)
+        if not pts:
             return
-        screen, ok = self.project(np.array([q for q, _ in marks]))
+        screen, ok = self.project(np.vstack(pts))
         p.setBrush(Qt.NoBrush)
-        for (x, y), visible, (_, h) in zip(screen, ok, marks):
+        for (x, y), visible, h in zip(screen, ok, np.concatenate(hard)):
             if not visible:
                 continue
             color = QColor(theme.GRAPHITE)
-            color.setAlphaF(0.3 + 0.7 * h)
-            p.setPen(QPen(color, 0.8 + 1.0 * h))
+            color.setAlphaF(0.3 + 0.7 * float(h))
+            p.setPen(QPen(color, 0.8 + 1.0 * float(h)))
             p.drawRect(QRectF(x - 6.0, y - 6.0, 12.0, 12.0))
 
     def _draw_points(self, p):
         """Point mode: shared points filled, open ends as a ring; selected ones terracotta, the one under the cursor with
-        a green ring."""
-        if not self._knot_list():
-            return
+        a green ring; with the hardness tool (K) a square at every angular point."""
         chosen = [q for q in (self._point_pos(r) for r in self.point_selection) if q is not None]
         self._draw_net_marks(p)
         self._draw_hardness(p)

@@ -1,6 +1,6 @@
 <img src="sketch_machine/assets/mule_icon.png" alt="Mule Create logo" width="72" align="right">
 
-# Mule Create – Tester Guide (Alpha 1)
+# Mule Create – Tester Guide (Alpha 2)
 
 Mule Create is a program for sketching in 3D space with lines. You draw on planes that you set up in space, add
 notes and reference pictures, and export a **Sketch Brief**: a folder with pictures and text from which an AI
@@ -27,9 +27,15 @@ No Python and no installation needed.
 Linux has hardly been tested so far.
 
 Mule needs a graphics card with OpenGL 3.3. Traces outside its folder: settings in the registry
-(`HKCU\Software\SketchMachine`), log and recordings in `%APPDATA%\Mule` (on Linux in the home folder).
+(`HKCU\Software\SketchMachine`), log, recordings and your own keyboard presets in `%APPDATA%\Mule` (on Linux in
+the home folder).
 
-**Language:** menu View → Sprache / Language, then restart.
+**Language:** menu Edit → Preferences… → Interface → Language, then restart.
+
+**Coming from Alpha 1?** Your scenes open directly; Mule converts them once while opening (a large scene takes
+noticeably longer the first time). Save then asks for a new name and suggests `<name>_kern.mule` – the old file is
+never overwritten. Alpha 1 cannot open scenes saved by Alpha 2, so keep the old files as long as you might go back.
+More under "Known limits".
 
 **Example scene:** [Example_Alpaca_Monowheel.zip](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.255/Example_Alpaca_Monowheel.zip) – a finished project to look at: the sketch and
 the model an AI built from it (USD, with and without cargo). Unzip, keep the folder together, open
@@ -41,36 +47,60 @@ The manual inside the program (**F1**) explains everything in more detail; every
 `AI_HANDBOOK.md` – written for AI assistants: give it to your AI and ask your question.
 
 **Drawing.** Draw on the active plane with the left mouse button. Camera: Alt (or Space) + left / middle / right
-mouse button. Holding still at the end of a stroke makes a straight line or a recognised shape (circle,
-rectangle …). **X / Y / Z** picks the ground plane, **Space + N** creates a new plane from the camera view, **Q**
-draws freely without a plane. In **Edit** mode move, rotate and scale (**T / R / E**). Undo: Ctrl + Z.
+mouse button; the **mouse wheel zooms** (moving the active plane with the wheel is an option under Preferences →
+Input & Navigation; otherwise `[` `]` or Shift + wheel move it). Holding still at the end of a stroke makes a
+straight line or a recognised shape (circle, rectangle …). **X / Y / Z** picks the ground plane, **Space + N**
+creates a new plane from the camera view, **Q** draws freely without a plane. In **Edit** mode move, rotate and
+scale (**T / R / E**). Undo: Ctrl + Z.
+
+**Objects.** Every object is a unit of its own with one position. Lines connect only inside their object; the
+objects you are not editing are the **backdrop**: you see them, you can draw on their surfaces, but nothing of
+yours connects to them. A line drawn on a backdrop surface belongs to the object you are editing (the surface is
+tinted red while you draw) and does not follow that surface. Paint is different: it always belongs to the surface
+under the brush and moves with it. **Double-click** another object to edit it (also while drawing). Moving,
+rotating and scaling a whole object or group only changes its position – scaling makes line widths, surfaces and
+paint grow along. Ctrl + D on whole objects in the Outliner makes an **instance** (same geometry, own position);
+Alt + C makes it independent. Right-click on the axis button: axis to the centre, to the bottom centre or to the
+selection.
+
+**Menus, settings and keys.** The menu bar is File · Edit · Object · View · Brief · Window · Help.
+**Edit → Preferences…** (Ctrl + ,) has eight pages with a search over all of them; changes apply at once. Every
+shortcut can be changed under Preferences → Keymap; your own presets are saved as small files and can be exported and
+imported. Help → Keyboard Shortcuts … opens the same page.
 
 **Notes and reference pictures.** In Notes mode attach notes to parts of the drawing. Every note has a note board:
 drag in pictures and videos, write by hand or with the keyboard, draw arrows onto picture details, take
 screenshots of the scene. Ticking “hero camera” on a screenshot turns it into a camera the AI will later look
 through.
 
-**Sketch Brief.** File → Export Sketch Brief: first the task in one sentence, then choose a folder. Mule puts
-pictures, notes and working rules for the AI there. Open that folder in Claude Code or Codex and let the AI work
-from it. In the first round the AI asks about whatever the notes leave open.
+**Sketch Brief.** Brief → Export Sketch Brief: first the task in one sentence, then choose a folder. Mule puts
+pictures, notes and a short contract for the AI there (`START_HERE.md` leads to it): the brief says what is built,
+the AI proposes how and what this round should reach, and you confirm. This light brief is **Mule Default**. Open
+that folder with your AI assistant (Claude Code, Codex, Gemini or another agent) and let it work from there. In the
+first round the AI asks about whatever the notes leave open; the dialog shows how many such open points there are
+(fold-out list). The earlier package with rules, roles and hooks is still there as "Mule Legacy" under Brief
+recipe.
 
 **Review mode.** Walk through the scene and talk your feedback, like in a review session.
-- **Review → Start review** starts the recording (Stop review or Send Review ends it). Mule records the microphone
-  and remembers camera, cursor and selection (no video).
+- **Brief → Start Review** (or the Review button) starts the recording (Stop review or Send Review ends it). Mule
+  records the microphone and remembers camera, cursor and selection (no video).
 - During the review the **Mark** tool is on (button next to “Review”): every click in the view sets a marker at
   exactly that spot, a click on a picture on a board remembers that picture (“the tank should look like this”) –
   the AI then puts it on the note of that part. Navigate with Alt or Space as always; **Ctrl + Z** removes the last
   marker. Button off: keep working normally, the recording goes on. Saying “here” or “there” while the cursor rests
   also counts as pointing.
 - **Send Review** (button next to “Review”) stops the recording, writes the transcript and puts a sentence on the
-  clipboard. Tell the AI in your chat “the review is ready”: it creates draft notes in the open scene (dashed).
+  clipboard. Tell your AI assistant in the chat “the review is ready”: it creates draft notes in the open scene
+  (dashed).
   Every draft shows your original sentence, **▶ Listen** plays the moment, **✓ Accept** turns it into a normal
   note. Nothing is saved until you save.
 - The transcript needs Whisper (see below). Without Whisper the review is recorded but not transcribed.
 
 **AI connection (MCP).** While Mule is running it offers an MCP server on this computer:
 `http://127.0.0.1:8770/mcp` (local only, no login). Through it the AI sees the open scene, can render pictures
-from the hero cameras, take dictated notes, export the brief and work through reviews.
+from the hero cameras, take dictated notes, export the brief and work through reviews. **Brief → AI Assistant
+Connection …** shows the address (with a copy button) and whether the server is on; switch it off or change the
+port under Preferences → Brief & AI.
 
 - **Claude Code:** create a file `.mcp.json` in your project folder:
   ```json
@@ -87,8 +117,8 @@ from the hero cameras, take dictated notes, export the brief and work through re
 ## Whisper (optional, for review transcripts)
 
 Speech recognition is not part of the package: it is large and runs in a Python of its own. Mule sets it up
-itself: on your first review Mule asks (**Set Up …** / Later / Don't ask again), or at any time via the Review menu →
-**“Set Up Transcription …”**.
+itself: on your first review Mule asks (**Set Up …** / Later / Don't ask again), or at any time via the menu of the
+Review button → **“Set Up Transcription …”**.
 
 - This needs, once, a **Python 3.10–3.13** from [python.org](https://www.python.org/downloads/). In the installer
   tick **“Add python.exe to PATH”** at the bottom. If Mule finds no Python, the dialog explains this.
@@ -111,11 +141,12 @@ all of it on your machine, with sizes, and opens the data folder.
 | The program | the folder you unzipped | delete it to remove Mule |
 | Your data | `%APPDATA%\Mule` (`C:\Users\<you>\AppData\Roaming\Mule`) | kept across updates |
 | – `recipes\` | | brief recipes you made or imported |
+| – `keymaps\` | | your own keyboard presets (only the keys you changed) |
 | – `Reviews\` | | spoken feedback |
 | – `Aufnahmen\` | | click logs of the recorder, only when you switch it on |
 | – `whisper_venv\` | | speech recognition, only when you set it up (2–4 GB) |
 | – `bible\`, `mule.log` | | your copy of the workflow bible, log of the last start |
-| Settings | registry `HKEY_CURRENT_USER\Software\SketchMachine` | window, colours, language, pen pressure |
+| Preferences | registry `HKEY_CURRENT_USER\Software\SketchMachine` | window, colours, language, pen pressure |
 | Backups | `backups\` next to each saved scene; unsaved scenes in `Documents\Mule\backups` | |
 | Briefs | where you export them, with `work_<name>` next to each | |
 
@@ -127,14 +158,22 @@ file there (the overview names it).
 
 ## Known limits
 
-- Alpha: scene files may change between versions; older scenes are not always supported further.
-  Copy important scenes first.
+- **Scene files changed with Alpha 2.** `.mule` files are now binary. Scenes from Alpha 1 (and older) open
+  directly and are converted once; saving writes a new file (suggested name `<name>_kern.mule`) and never
+  overwrites the old one. Alpha 1 cannot open the new files. Automatic backups of old scenes are never cleaned up.
+  Copy important scenes first: the format can still change between alpha versions.
 - Only Windows is tested in the package. Linux runs from source and is hardly tested; macOS not at all.
 - The program is not signed (SmartScreen warning, see above).
-- Whisper is not in the package (see above). For the AI connection you need your own Claude or Codex account.
-- The interface and the manual (F1) exist in English and German (View → Sprache / Language).
+- Whisper is not in the package (see above). For the AI side you need your own AI assistant (Claude Code, Codex,
+  Gemini or another agent) and its account.
+- The interface and the manual (F1) exist in English and German (Edit → Preferences… → Interface → Language).
 - Internally, package, settings, scene format and MCP server are still called “Sketch Machine”.
-- Large scenes can get slow while drawing.
+- **Speed with large scenes.** Measured on the developer's largest test scene (about 9,000 lines, 944 surfaces,
+  one Windows machine that was busy with other work at the time): moving objects and groups, dragging points and
+  edges, drawing a stroke and Ctrl + Z each take roughly 20–90 ms per step; switching between point, edge and
+  surface mode about 130–150 ms; opening the saved scene 12–16 s. Rounding many corners at once (Ctrl + B) is still
+  slow (about 120–250 ms per mouse movement). Opening an Alpha 1 scene the first time takes longer because it is
+  converted. Other machines and other scenes were not measured.
 - Videos on the note board play without sound.
 - The MCP server has no password: it only listens on this computer (127.0.0.1), but any program running on this
   computer could read the open scene and write notes while Mule is open.
@@ -144,7 +183,7 @@ file there (the overview names it).
 There is no built-in “Report a problem” function yet. Please open an issue on GitHub (see `CONTRIBUTING.md`) with:
 
 1. what you did, what you expected and what happened,
-2. the version (in the release name, e.g. “Mule Create Alpha 1 (v0.99.229)”),
+2. the version (in the release name, e.g. “Mule Create Alpha 2 (v0.99.…)”; also under Help → About Mule),
 3. the file `mule.log` from `%APPDATA%\Mule` (Windows: `Win + R`, type `%APPDATA%\Mule`),
 4. if possible the scene (the `.mule` file; if it has videos, also the `videos/` folder next to it) and a screenshot.
 

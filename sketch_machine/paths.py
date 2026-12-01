@@ -15,7 +15,7 @@ LOG_NAME = "mule.log"
 
 
 REFERENCE_DIR = os.path.join(ROOT, "sketch_machine", "assets", "reference")  # reference objects (person, car, house)
-REFERENCES = (("person_1m80", "Mensch 1,80 m"), ("car", "Auto 4,5 m"), ("house", "Einfamilienhaus, zwei Stockwerke"))
+REFERENCES = (("person_1m80", "Person 1.80 m"), ("car", "Car 4.5 m"), ("house", "Detached house, two storeys"))
 
 
 def reference_path(path):

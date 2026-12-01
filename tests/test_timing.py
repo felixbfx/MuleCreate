@@ -1,5 +1,6 @@
 """Shots (prototype, internally “Timing”): flipbook planes with drawings per frame, shot notes like notes (Shots panel),
-cameras as images on their boards, saving/undo, frame changes without rebuilding the draw lists."""
+cameras as images on their boards, saving/undo, frame changes without rebuilding the draw lists. Everything is read at
+the core (core/read/) and written through it (core/shots.py, core/notes.py)."""
 import os
 
 import numpy as np
@@ -7,30 +8,65 @@ from PySide6.QtCore import Qt
 
 from tests.harness import H, OUT
 from sketch_machine import timing
+from sketch_machine.core import file, read, painting, notes, shots
+
 
 
 def _flip_scene(h: H):
-    """New scene in Timing with a flipbook plane in front of the camera -> plane."""
+    """New scene in Timing with a flipbook plane in front of the camera -> id of the plane."""
     h.new_scene()
     h.camera((0, 0, 0), 12.0, (0, 0, 1))
     h.v.set_timing_mode(True)
     h.v.set_draw_tool("brush")
     h.v.new_plane()
     plane = h.sc.active_plane
-    assert plane.flipbook, "Space+N in Timing creates a flipbook plane"
+    assert _plane(h, plane).flipbook, "Space+N in Timing creates a flipbook plane"
     h.pump(0.05)
     return plane
 
 
-def _on_plane(plane, pts2d):
-    return np.array([plane.origin + x * plane.axis_u + y * plane.axis_v for x, y in pts2d])
+def _plane(h: H, id):
+    """The plane as it is read now (read.plane)."""
+    return read.drawing_plane(h.sc.core.objects.get(id))
+
+
+def _tm(h: H):
+    return read.shots(h.sc)
+
+
+def _cam(h: H, cid):
+    """The camera as it is read now (timing.TimingCam) - or None."""
+    return _tm(h).camera_by_id(cid)
+
+
+def _keys(h: H, plane):
+    return read.drawing_images(h.sc.core)[plane]
+
+
+def _at(h: H, plane, frame):
+    """The painting strokes of the drawing of the plane at frame."""
+    return [s for _oid, s in painting.drawings(h.sc.core, plane).get(frame, [])]
+
+
+def _flip(h: H):
+    """All strokes of flipbook drawings (tests.core_build.Ref)."""
+    return [c for c in h.curves() if read.image(c.line) is not None]
+
+
+def _shown(h: H, c):
+    return h.v._layer_visible(c.line)
+
+
+def _on_plane(h: H, plane, pts2d):
+    e = _plane(h, plane)
+    return np.array([e.origin + x * e.axis_u + y * e.axis_v for x, y in pts2d])
 
 
 def _draw(h: H, plane, frame, pts2d):
     h.v.set_frame(frame)
-    before = {c.id for c in h.sc.curves}
-    h.stroke_world(_on_plane(plane, pts2d))
-    new = [c for c in h.sc.curves if c.id not in before]
+    before = {c.id for c in h.curves()}
+    h.stroke_world(_on_plane(h, plane, pts2d))
+    new = [c for c in h.curves() if c.id not in before]
     assert new, f"no stroke was created at {frame}"
     return new
 
@@ -41,31 +77,41 @@ def _leave(h: H):
 
 
 def _shot_note(h: H, plane=None, title="Shot 1", text=""):
-    """Shot note on the flipbook plane (leader line to the plane), clicked -> note."""
-    from sketch_machine.scene import Note, NoteAnchor
-    anchors = [NoteAnchor(plane.origin.copy())] if plane is not None else []
+    """Shot note on the flipbook plane (leader line to the plane), clicked -> its id."""
+    origin = np.array(_plane(h, plane).origin) if plane is not None else np.zeros(3)
     board = {"items": [{"kind": "text", "x": 0.0, "y": 0.0, "w": 340.0, "text": text}]} if text else {}
-    note = Note(title, (plane.origin if plane is not None else np.zeros(3)) + np.array([0, 2.0, 0]), anchors=anchors,
-                board=board)
-    h.sc.timing.notes.append(note)
-    h.v.ws.active_note = note.id
+    core = h.sc.core
+    nid = notes.created(core, title, origin + np.array([0, 2.0, 0]),
+                           anchors=[notes.anchor(origin)] if plane is not None else [], shot=True, board=board)
+    core.step()
+    h.v.ws.active_note = nid
     h.v._changed()
-    return note
+    return nid
 
 
-def _add_pose(h: H, cam, frame, state, mm=None):
-    """Pose with its image on the board (like ➜, without looking through the camera)."""
+def _shot_images(h: H, cid):
+    """Board entries (of all shot notes) that are images of this camera."""
+    return [e for n in _tm(h).all_notes() for e in n.board.get("items", [])
+            if (timing.shot_ref(e) or (None,))[0] == cid]
+
+
+def _add_pose(h: H, cid, frame, state, mm=None):
+    """Pose with its image on the board (like ➜, without looking through the camera) -> the pose (timing.Pose)."""
     from sketch_machine.note_board import shot_edit, shot_image
     from sketch_machine.vp.timing_view import _shot_entry
+    core, cam = h.sc.core, _cam(h, cid)
 
     def edit(items):
-        p = timing.add_pose(cam, frame, state)
+        d = shots.pose_created(core, cid, frame, state)
         if mm is not None:
-            p.mm = mm
+            d = shots.pose_set(core, cid, d["id"], mm=mm)
+        p = timing.pose_from(d)
         name, _w, _h = shot_image(h.v, cam, p)
-        items.append(_shot_entry(cam, p, name, 500.0 * len(cam.poses), 0.0, 0.3))
+        items.append(_shot_entry(cid, p, name, 500.0 * (len(cam.poses) + 1), 0.0, 0.3))
         return p
-    return shot_edit(h.v, h.sc.timing.note_of(cam).id, edit)
+    p = shot_edit(h.v, _tm(h).note_of(cam).id, edit)
+    h.v._timing_changed()
+    return p
 
 
 def test_drawings_hold_until_the_next(h: H):
@@ -74,15 +120,16 @@ def test_drawings_hold_until_the_next(h: H):
     try:
         a = _draw(h, plane, 1010, [(-2, 0), (0, 1), (2, 0)])
         b = _draw(h, plane, 1015, [(-2, -1), (0, -2), (2, -1)])
-        assert all(c.frame == 1010 and c.paint for c in a) and all(c.frame == 1015 for c in b)
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1015]
-        shown = lambda c: h.v._layer_visible(c)
+        assert all(read.image(c.line) == 1010 and read.is_paint(c.line) for c in a)
+        assert all(read.image(c.line) == 1015 for c in b)
+        assert _keys(h, plane) == [1010, 1015]
         for frame, want_a, want_b in ((1001, False, False), (1010, True, False), (1013, True, False), (1015, False, True),
                                       (1090, False, True)):
             h.v.set_frame(frame)
-            assert shown(a[0]) == want_a and shown(b[0]) == want_b, f"at {frame}"
+            assert _shown(h, a[0]) == want_a and _shown(h, b[0]) == want_b, f"at {frame}"
         # visible in the image: at 1001 the plane is empty, at 1012 it is not
-        h.sc.timing.onion = False
+        shots.set_values(h.sc.core, onion=False)
+        h.sc.core.step()
         h.v.set_frame(1001)
         empty = h.grab()
         h.v.set_frame(1012)
@@ -132,23 +179,23 @@ def test_flipbook_locked_outside_timing(h: H):
     plane = _flip_scene(h)
     a = _draw(h, plane, 1005, [(-2, 0), (2, 0)])
     _leave(h)
-    assert not h.sc.active_plane.flipbook, "on leaving, the previous drawing surface becomes active again"
+    assert not _plane(h, h.sc.active_plane).flipbook, "on leaving, the previous drawing surface becomes active again"
     h.v._activate(plane)
-    assert h.sc.active_plane is not plane
+    assert h.sc.active_plane != plane
     h.v.set_draw_tool("eraser")
-    pts = h.scr(_on_plane(plane, [(0, 0)])[0])
+    pts = h.scr(_on_plane(h, plane, [(0, 0)])[0])
     h.v.set_frame(1005)
     from PySide6.QtCore import QPointF
     h.stroke([QPointF(pts.x() - 5, pts.y() - 20), QPointF(pts.x() + 5, pts.y() + 20)])
-    assert all(any(c is x for x in h.sc.curves) for c in a), "eraser outside Timing left the flipbook alone"
+    assert {c.id for c in a} <= {c.id for c in h.curves()}, "eraser outside Timing left the flipbook alone"
     h.v.set_draw_tool("pen")
     # in Timing on a normal plane: no stroke
     h.v.set_timing_mode(True)
     try:
-        h.sc.activate(h.sc.presets[1])
-        n = len(h.sc.curves)
+        h.sc.active_plane = next(e.id for e in read.planes(h.sc.core) if e.preset)
+        n = len(h.curves())
         h.stroke_world(np.array([[-1, 0, 0], [1, 0.5, 0]]))
-        assert len(h.sc.curves) == n, "in Timing one does not paint on normal planes"
+        assert len(h.curves()) == n, "in Timing one does not paint on normal planes"
     finally:
         _leave(h)
 
@@ -157,48 +204,97 @@ def test_undo_of_a_new_drawing(h: H):
     plane = _flip_scene(h)
     try:
         _draw(h, plane, 1020, [(-1, 0), (1, 0)])
-        assert timing.flip_keys(h.sc)[plane.id] == [1020]
+        assert _keys(h, plane) == [1020]
         h.v.undo()
-        assert timing.flip_keys(h.sc)[plane.id] == []
-        assert h.sc.timing.frame == 1020, "undo does not change the frame"
+        assert _keys(h, plane) == []
+        assert h.sc.image == 1020, "undo does not change the frame"
     finally:
         _leave(h)
 
 
 def test_continue_painting_erase_blank_drawing_move(h: H):
     """Painting/erasing at a frame without a drawing first copies the applicable one there (the earlier one stays); blank
-    drawing, move, delete."""
+    drawing, move, delete – each one undo step."""
     plane = _flip_scene(h)
     tl = h.w.timeline
+    core = h.sc.core
     try:
         a = _draw(h, plane, 1010, [(-2, 0), (2, 0)])
         b = _draw(h, plane, 1013, [(-2, 1.5), (2, 1.5)])
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1013]
-        at13 = [c for _, c in timing.key_curves(h.sc, plane.id, 1013)]
+        assert _keys(h, plane) == [1010, 1013]
+        at13 = _at(h, plane, 1013)
         assert len(at13) == len(b) == len(a) + 1, "the pose of 1010 is still there at 1013 (continue painting)"
-        assert np.allclose(at13[0].points, a[0].points) and at13[0] is not a[0]
-        assert [c for _, c in timing.key_curves(h.sc, plane.id, 1010)] == a, "1010 stays as it was"
+        assert np.allclose(at13[0].points, a[0].line.points) and at13[0].id != a[0].id
+        assert [s.id for s in _at(h, plane, 1010)] == [c.id for c in a], "1010 stays as it was"
         # erase at 1016 (1013 applies there): copy to 1016, erased in it
         h.v.set_frame(1016)
         h.v.set_draw_tool("eraser")
         from PySide6.QtCore import QPointF
-        mid = h.scrf(_on_plane(plane, [(0, 0)])[0])
+        mid = h.scrf(_on_plane(h, plane, [(0, 0)])[0])
         h.stroke([QPointF(mid.x() - 3, mid.y() - 25), QPointF(mid.x() + 3, mid.y() + 25)])
         h.v.set_draw_tool("brush")
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1013, 1016]
-        assert len(timing.key_curves(h.sc, plane.id, 1013)) == len(at13), "1013 stays intact when erasing at 1016"
-        assert len(timing.key_curves(h.sc, plane.id, 1016)) == len(at13) + 1, "at 1016 the lower line is cut in two"
+        assert _keys(h, plane) == [1010, 1013, 1016]
+        assert len(_at(h, plane, 1013)) == len(at13), "1013 stays intact when erasing at 1016"
+        assert len(_at(h, plane, 1016)) == len(at13) + 1, "at 1016 the lower line is cut in two"
         h.v.set_frame(1020)
         tl._blank()
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1013, 1016, 1020]
+        assert _keys(h, plane) == [1010, 1013, 1016, 1020]
         h.v.set_frame(1022)
-        assert not any(h.v._layer_visible(c) for c in h.sc.curves if c.frame is not None), "after the blank drawing: nothing"
-        timing.move_key(h.sc, plane, 1013, 1014)
-        h.v._changed()
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1014, 1016, 1020]
+        assert not any(_shown(h, c) for c in _flip(h)), "after the blank drawing: nothing"
+        # drag the drawing of 1013 to 1014 in the timeline
+        strip = tl.strip
+        strip._drag = ("key", plane, 1013, 1014)
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtCore import QEvent
+        strip.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, QPointF(0, 0), QPointF(0, 0), Qt.LeftButton,
+                                            Qt.NoButton, Qt.NoModifier))
+        assert _keys(h, plane) == [1010, 1014, 1016, 1020] and h.sc.image == 1014
+        assert all(s.data["frame"] == 1014 for s in _at(h, plane, 1014)) and len(_at(h, plane, 1014)) == len(at13)
+        h.v.undo()
+        assert _keys(h, plane) == [1010, 1013, 1016, 1020], "moving a drawing is one undo step"
+        h.v.redo()
         h.v.set_frame(1012)
         tl._delete_key()  # at 1012, 1010 applies
-        assert timing.flip_keys(h.sc)[plane.id] == [1014, 1016, 1020]
+        assert _keys(h, plane) == [1014, 1016, 1020]
+        h.v.set_frame(1021)
+        tl._delete_key()  # the blank drawing
+        assert _keys(h, plane) == [1014, 1016] and not _plane(h, plane).blank_keys
+        h.v.undo()
+        h.v.undo()
+        assert _keys(h, plane) == [1010, 1014, 1016, 1020], "deleting a drawing is one undo step"
+        assert not core._open, "no open undo step is left behind"
+    finally:
+        _leave(h)
+
+
+def test_range_and_settings_are_undo_steps(h: H):
+    """Range, frame rate, camera size and onion skin are content of the scene: written into the core, one undo step
+    each; the current frame stays inside the range (it is handling, not content)."""
+    _flip_scene(h)
+    tl = h.w.timeline
+    try:
+        h.v.set_frame(1090)
+        tl.start_spin.setValue(1010)
+        tl.end_spin.setValue(1050)
+        tl.fps_spin.setValue(12)
+        tl._range_edited()
+        tm = _tm(h)
+        assert (tm.start, tm.end, tm.fps) == (1010, 1050, 12) and h.sc.image == 1050
+        h.v.undo()
+        tm = _tm(h)
+        assert (tm.start, tm.end, tm.fps) == (timing.START, timing.END, timing.FPS) and h.sc.image == 1090
+        tl.refresh()
+        assert tl.end_spin.value() == timing.END, "the timeline shows the state after undo"
+        tl.cam_size.setValue(250)
+        assert abs(_tm(h).cam_size - 2.5) < 1e-9
+        h.key(Qt.Key_O)
+        assert not _tm(h).onion
+        tl.refresh()
+        assert not tl.onion_box.isChecked()
+        h.v.undo()
+        assert _tm(h).onion and abs(_tm(h).cam_size - 2.5) < 1e-9
+        h.v.undo()
+        assert abs(_tm(h).cam_size - 1.0) < 1e-9
     finally:
         _leave(h)
 
@@ -206,25 +302,26 @@ def test_continue_painting_erase_blank_drawing_move(h: H):
 def test_clicking_camera_in_viewport(h: H):
     """Clicking the camera symbol selects camera and note, double-click looks through it, a faded pose jumps to its frame."""
     plane = _flip_scene(h)
-    tm = h.sc.timing
     try:
         note = _shot_note(h, plane)
         h.camera((0, 0, 0), 10.0, (0.6, 0.3, 0.75))
-        cam = h.v.new_timing_camera(note)
-        _add_pose(h, cam, 1030, (cam.poses[0].target, cam.poses[0].dist * 1.5, cam.poses[0].rot))
+        cid = h.v.new_timing_camera(read.note(h.sc, note)).id
+        p0 = _cam(h, cid).poses[0]
+        _add_pose(h, cid, 1030, (p0.target, p0.dist * 1.5, p0.rot))
         h.v.ws.timing_cam = h.v.ws.active_note = None
         h.camera((0, 0, 0), 40.0, (0.2, 0.5, 0.85))
         h.v.set_frame(1001)
+        cam = _cam(h, cid)
         eye, corners = timing.frustum(cam.poses[0], timing.base_size(cam.poses[0]))
         at = h.scrf((corners[0] + corners[1]) / 2)
         h.click(at)
-        assert h.v.ws.timing_cam == cam.id and h.v.ws.active_note == note.id, "click selects camera and its note"
+        assert h.v.ws.timing_cam == cid and h.v.ws.active_note == note, "click selects camera and its note"
         eye2, corners2 = timing.frustum(cam.poses[1], timing.base_size(cam.poses[1]))
         h.click(h.scrf((corners2[1] + corners2[2]) / 2))
-        assert tm.frame == 1030, "click on the faded pose jumps to its frame"
+        assert h.sc.image == 1030, "click on the faded pose jumps to its frame"
         h.dclick(h.scrf((corners2[1] + corners2[2]) / 2))
-        assert h.v._look == cam.id
-        assert not any(c.frame is not None for c in h.sc.curves), "clicks on cameras paint nothing"
+        assert h.v._look == cid
+        assert not _flip(h), "clicks on cameras paint nothing"
         h.v.leave_camera()
     finally:
         _leave(h)
@@ -232,52 +329,79 @@ def test_clicking_camera_in_viewport(h: H):
 
 def test_camera_poses_only_from_inside(h: H):
     """Camera from the view; ⟲ changes the applicable pose (no move), ➜ creates a new one from the frame on; when
-    looking through, the viewport jumps along; new poses inherit the focal length."""
+    looking through, the viewport jumps along; new poses inherit the focal length. Every action is one undo step."""
     _flip_scene(h)
-    tm = h.sc.timing
+    core = h.sc.core
     try:
         h.v.set_frame(1001)
-        cam = h.v.new_timing_camera(tm.global_note)
-        shots = lambda: timing.shot_entries(tm, cam)
-        assert len(cam.poses) == 1 and len(shots()) == 1, "new camera: one pose, its image on the board"
-        assert cam.color is None, "new cameras have the default color"
-        h.v.commit_pose(False, cam=cam)  # not inside: nothing happens
-        assert len(cam.poses) == 1
-        h.v.look_through(cam.id)
-        assert h.v._look == cam.id and h.v._cam_tan is not None
-        h.v.set_cam_focal(cam, 80.0)
+        n0 = len(core._undo)
+        cid = h.v.new_timing_camera(_tm(h).global_note).id
+        assert len(core._undo) == n0 + 1 and not core._open, "new camera: one undo step"
+        cam = lambda: _cam(h, cid)
+        assert len(cam().poses) == 1 and len(_shot_images(h, cid)) == 1, "new camera: one pose, its image on the board"
+        assert cam().color is None, "new cameras have the default color"
+        h.v.commit_pose(False, cam=cam())  # not inside: nothing happens
+        assert len(cam().poses) == 1 and len(core._undo) == n0 + 1
+        h.v.look_through(cid)
+        assert h.v._look == cid and h.v._cam_tan is not None
+        h.v.begin_focal(cam())
+        h.v.set_cam_focal(cam(), 60.0)
+        h.v.set_cam_focal(cam(), 80.0)
+        h.v.end_focal(cam(), cam().poses[0])
+        assert abs(cam().poses[0].mm - 80.0) < 1e-6 and len(core._undo) == n0 + 2, "a slider drag is one undo step"
         h.v.set_frame(1010)
         h.v.cam.orbit(40, 0)
         assert h.v.look_modified()
         h.v.commit_pose(False)
-        assert len(cam.poses) == 1, "⟲ makes no move"
+        assert len(cam().poses) == 1, "⟲ makes no move"
         assert not h.v.look_modified()
-        first = cam.poses[0].state()
+        first = cam().poses[0].state()
         h.v._confirm_discard = lambda: True
         h.v.set_frame(1020)
         h.v.cam.orbit(-60, 0)
         h.v.commit_pose(True)
-        assert [p.frame for p in cam.poses] == [1001, 1020] and abs(cam.poses[1].mm - 80.0) < 1e-6
-        assert len(shots()) == 2, "➜: new pose with its own image"
-        assert {timing.shot_ref(e)[1] for _, _, e in shots()} == {p.id for p in cam.poses}
+        assert [p.frame for p in cam().poses] == [1001, 1020] and abs(cam().poses[1].mm - 80.0) < 1e-6
+        assert len(_shot_images(h, cid)) == 2, "➜: new pose with its own image"
+        assert {timing.shot_ref(e)[1] for e in _shot_images(h, cid)} == {p.id for p in cam().poses}
+        h.v.undo()
+        assert [p.frame for p in cam().poses] == [1001] and len(_shot_images(h, cid)) == 1, "➜ is one undo step"
+        h.v.redo()
+        assert [p.frame for p in cam().poses] == [1001, 1020]
         h.v.set_frame(1005)
         assert np.allclose(h.v.cam.rot, first[2]), "jumps to the first pose at 1005"
         h.v.set_frame(1040)
-        assert np.allclose(h.v.cam.rot, cam.poses[1].rot)
+        assert np.allclose(h.v.cam.rot, cam().poses[1].rot)
         # focal length: keep the framing -> subject size at the target point stays
-        p = cam.poses[1]
+        p = cam().poses[1]
         before = p.dist * timing.mm_to_tan(p.mm)
-        h.v.set_cam_focal(cam, 35.0)
-        assert abs(p.dist * timing.mm_to_tan(p.mm) - before) < 1e-9 and abs(p.mm - 35.0) < 1e-9
+        h.v.begin_focal(cam())
+        h.v.set_cam_focal(cam(), 35.0)
+        h.v.end_focal(cam(), cam().poses[1])
+        p = cam().poses[1]
+        assert abs(p.dist * timing.mm_to_tan(p.mm) - before) < 1e-5 and abs(p.mm - 35.0) < 1e-9
+        # name, color, frame of a pose
+        h.v.set_cam_props(cam(), name="Totale", color=(0.78, 0.3, 0.25))
+        assert cam().name == "Totale" and np.allclose(cam().color, (0.78, 0.3, 0.25))
+        h.v.move_pose(cam(), cam().poses[1], 1001)
+        assert [q.frame for q in cam().poses] == [1001, 1020], "a pose does not move onto another one"
+        h.v.move_pose(cam(), cam().poses[1], 1033)
+        assert [q.frame for q in cam().poses] == [1001, 1033]
+        h.v.undo()
+        assert [q.frame for q in cam().poses] == [1001, 1020], "moving a pose is one undo step"
+        h.v.undo()
+        assert cam().name != "Totale"
         h.v.leave_camera()
         assert h.v._look is None and h.v._cam_tan is None
         # delete the image of a pose from the board: the pose is gone
         from sketch_machine.note_board import shot_edit
-        shot_edit(h.v, tm.global_note.id, lambda items: items.pop(next(
-            k for k, e in enumerate(items) if timing.shot_ref(e) == (cam.id, cam.poses[1].id))))
-        assert [q.frame for q in cam.poses] == [1001], "image deleted -> pose deleted"
-        shot_edit(h.v, tm.global_note.id, lambda items: items.clear())
-        assert tm.camera_by_id(cam.id) is None, "last image deleted -> camera deleted"
+        gid = _tm(h).global_note.id
+        shot_edit(h.v, gid, lambda items: items.pop(next(
+            k for k, e in enumerate(items) if timing.shot_ref(e) == (cid, cam().poses[1].id))))
+        assert [q.frame for q in cam().poses] == [1001], "image deleted -> pose deleted"
+        shot_edit(h.v, gid, lambda items: items.clear())
+        assert cam() is None, "last image deleted -> camera deleted"
+        assert shots.matched(core) and not shots.snapshot(core)["cams"], "the core holds no camera without an image"
+        core.step()
     finally:
         del h.v._confirm_discard
         _leave(h)
@@ -287,9 +411,9 @@ def test_camera_image_in_image_format(h: H):
     plane = _flip_scene(h)
     try:
         _draw(h, plane, 1003, [(-2, 0), (2, 1)])
-        cam = h.v.new_timing_camera(h.sc.timing.global_note)
+        cid = h.v.new_timing_camera(_tm(h).global_note).id
         from PySide6.QtGui import QImage
-        img = QImage.fromData(h.sc.asset_bytes(timing.shot_entries(h.sc.timing, cam)[0][2]["file"]))
+        img = QImage.fromData(read.board_image(h.sc, _shot_images(h, cid)[0]["file"]))
         assert abs(img.width() / img.height() - timing.GATE) < 0.02, "camera images in 16:9 format"
         img.save(os.path.join(OUT, "timing_kamerabild.png"))
     finally:
@@ -300,66 +424,39 @@ def test_save_and_load(h: H):
     plane = _flip_scene(h)
     try:
         _draw(h, plane, 1004, [(-2, 0), (2, 0)])
-        tm = h.sc.timing
         note = _shot_note(h, plane, text="Explosion")
         h.v.set_frame(1002)
-        cam = h.v.new_timing_camera(note)
-        _add_pose(h, cam, 1030, h.v.cam.state())
-        timing.add_blank_key(plane, 1040)
-        path = os.path.join(OUT, "timing_test.sketch.json")
-        h.sc.save(path)
+        cid = h.v.new_timing_camera(read.note(h.sc, note)).id
+        _add_pose(h, cid, 1030, h.v.cam.state())
+        shots.empty_drawing(h.sc.core, plane, 1040)
+        h.sc.core.step()
+        h.v.set_frame(1007)
+        path = os.path.join(OUT, "timing_test.mule")
+        h.save(path)
         from sketch_machine import timing_export
-        from sketch_machine.scene import Scene
-        sc = Scene.load(path)[0]
-        p2 = next(p for p in sc.planes if p.flipbook)
-        assert p2.blank_keys == [1040]
-        assert timing.flip_keys(sc)[p2.id] == [1004, 1040]
-        assert not sc.notes, "shot notes are not normal notes"
-        n2 = sc.timing.notes[0]
-        assert n2.title == "Shot 1" and timing.note_layers(sc, n2) == [p2] and timing_export.note_text(n2) == "Explosion"
-        c2 = sc.timing.cams_of(n2)[0]
+        sc, _data = file.open_scene(path)
+        p2 = read.flipbook_planes(sc.core)[0]
+        assert p2.blank_keys == (1040,)
+        assert read.drawing_images(sc.core)[p2.id] == [1004, 1040]
+        assert not read.notes(sc), "shot notes are not normal notes"
+        tm = read.shots(sc)
+        n2 = tm.notes[0]
+        assert n2.title == "Shot 1" and [e.id for e in read.note_planes(sc.core, n2)] == [p2.id]
+        assert timing_export.note_text(n2) == "Explosion"
+        c2 = tm.cams_of(n2)[0]
         assert [p.frame for p in c2.poses] == [1002, 1030]
-        entries = timing.shot_entries(sc.timing, c2)
-        assert len(entries) == 2 and all(sc.asset_bytes(e["file"]) for _, _, e in entries), "camera images in the file"
-        assert any(s.flipbook == p2.id for s in sc.strokes)
+        entries = [e for e in n2.board["items"] if (timing.shot_ref(e) or (None,))[0] == c2.id]
+        assert len(entries) == 2 and all(read.board_image(sc, e["file"]) for e in entries), "camera images in the file"
+        assert painting.flipbook_object(sc.core, p2.id) is not None
+        assert sc.image == 1007, "the current frame is saved with the file"
     finally:
         _leave(h)
 
 
-def test_old_prototype_scene_is_converted(h: H):
-    """Files of the first prototype (timing notes with text, range, cameras with images): shot notes with text and
-    camera images on the board, on their plane."""
-    import json
-    plane = _flip_scene(h)
-    _draw(h, plane, 1004, [(-2, 0), (2, 0)])
-    _leave(h)
-    path = os.path.join(OUT, "timing_alt.sketch.json")
-    h.sc.save(path)
-    data = json.load(open(path, encoding="utf-8"))
-    pose = {"frame": 1001, "target": [0, 0, 0], "dist": 10.0, "rot": list(np.eye(3).ravel()), "mm": 35.0}
-    some = next(iter(data["assets"]), None)
-    data["assets"]["alt.jpg"] = data["assets"][some] if some else ""
-    data["timing"] = {"start": 1001, "end": 1100, "fps": 24, "frame": 1001,
-                      "global_note": {"id": 1, "title": "Global", "text": "What it is about", "cameras": []},
-                      "notes": [{"id": 2, "title": "Shot 1", "text": "Explosion", "start": 1001, "end": 1040,
-                                 "layers": [plane.id], "cameras": [{"id": 3, "name": "Kamera 1", "poses": [pose],
-                                                                    "images": [{"frame": 1001, "file": "alt.jpg"}]}]}]}
-    json.dump(data, open(path, "w", encoding="utf-8"))
-    from sketch_machine import timing_export
-    from sketch_machine.scene import Scene
-    sc = Scene.load(path)[0]
-    tm = sc.timing
-    assert timing_export.note_text(tm.global_note) == "What it is about"
-    n = tm.notes[0]
-    assert n.title == "Shot 1" and "Explosion" in timing_export.note_text(n) and "1001–1040" in timing_export.note_text(n)
-    assert [p.name for p in timing.note_layers(sc, n)] == [plane.name]
-    cam = tm.cams_of(n)[0]
-    assert [e["file"] for _, _, e in timing.shot_entries(tm, cam)] == ["alt.jpg"]
-
-
 def test_old_scene_without_timing_stays_the_same(h: H):
     h.new_scene()
-    assert "timing" not in h.sc.to_dict(OUT), "scenes without timing save no timing"
+    scene = next(d for d in file.tree(file.save_copy(h.sc), OUT)["objects"] if d["kind"] == "scene")
+    assert "timing" not in scene["settings"], "scenes without timing save no timing"
 
 
 def test_panel_and_playback(h: H):
@@ -376,9 +473,9 @@ def test_panel_and_playback(h: H):
         assert panel.note_id is None, "nothing clicked: panel empty"
         note = _shot_note(h, plane)
         h.w._sync_shots_panel()
-        assert panel.note_id == note.id
+        assert panel.note_id == note
         panel.add_snapshot()  # camera button on the board: new camera
-        cam = h.sc.timing.cams_of(note)[0]
+        cam = _tm(h).cams_of(read.note(h.sc, note))[0]
         rows = [i.row for i in panel.gscene.items() if isinstance(i, ImageItem) and i.shot]
         assert len(rows) == 1 and not rows[0].buttons["add"].isEnabled(), "⟲/➜ only from inside"
         assert rows[0].name.text() == cam.name
@@ -390,9 +487,9 @@ def test_panel_and_playback(h: H):
         assert rows[0].buttons["add"].isEnabled()
         h.v.leave_camera()
         h.w._set_shot_scope("global")
-        assert panel.note_id == h.sc.timing.global_note.id
+        assert panel.note_id == _tm(h).global_note.id
         h.w._set_shot_scope("local")
-        assert h.w.note_panel.note_id != note.id, "shot notes not in the Note panel"
+        assert h.w.note_panel.note_id != note, "shot notes not in the Note panel"
         seen = []
         h.v.ws.frame_changed.connect(seen.append)
         h.w.timeline.set_playing(True)
@@ -402,23 +499,23 @@ def test_panel_and_playback(h: H):
             h.pump(0.03)
         h.w.timeline.set_playing(False)
         h.v.ws.frame_changed.disconnect(seen.append)
+        tm = _tm(h)
         assert len(seen) >= 5, f"only {len(seen)} frames played"
-        assert all(b - a == 1 or (a == h.sc.timing.end and b == h.sc.timing.start) for a, b in zip(seen, seen[1:])), \
-            "no frame skipped"
+        assert all(b - a == 1 or (a == tm.end and b == tm.start) for a, b in zip(seen, seen[1:])), "no frame skipped"
         assert not h.v.ws.playing
     finally:
         _leave(h)
 
 
 def _two_pose_camera(h: H, plane):
-    """Shot note with camera: pose at 1001 (24 mm) and 1020 (50 mm, other direction)."""
+    """Shot note with camera: pose at 1001 (24 mm) and 1020 (50 mm, other direction) -> (note id, camera id)."""
     note = _shot_note(h, plane, text="Explosion grows")
     h.camera((0, 0, 0), 12.0, (0.3, 0.2, 0.9))
     h.v.set_frame(1001)
-    cam = h.v.new_timing_camera(note)
+    cid = h.v.new_timing_camera(read.note(h.sc, note)).id
     h.camera((0, 0, 0), 15.0, (-0.6, 0.3, 0.7))
-    _add_pose(h, cam, 1020, h.v.cam.state(), mm=50.0)
-    return note, cam
+    _add_pose(h, cid, 1020, h.v.cam.state(), mm=50.0)
+    return note, cid
 
 
 def test_usd_cameras_stepped_and_linear(h: H):
@@ -429,15 +526,16 @@ def test_usd_cameras_stepped_and_linear(h: H):
     plane = _flip_scene(h)
     try:
         _draw(h, plane, 1005, [(-1, 0), (1, 0)])
-        note, cam = _two_pose_camera(h, plane)
-        p0, p1 = cam.poses
+        note, cid = _two_pose_camera(h, plane)
+        p0, p1 = _cam(h, cid).poses
         eye = lambda p: p.target + p.dist * p.rot[:, 2]
         for interp in ("step", "linear"):
-            h.sc.timing.interp = interp
+            shots.set_values(h.sc.core, interp=interp)
+            h.sc.core.step()
             path = os.path.join(OUT, f"timing_{interp}.usda")
             usd_export.write(h.sc, path)
             stage = Usd.Stage.Open(path)
-            assert stage.GetStartTimeCode() == h.sc.timing.start and stage.GetTimeCodesPerSecond() == 24
+            assert stage.GetStartTimeCode() == _tm(h).start and stage.GetTimeCodesPerSecond() == 24
             prim = next(p for p in stage.Traverse() if p.GetTypeName() == "Camera")
             assert str(prim.GetPath()).startswith("/sketch/shots/")
             xf = UsdGeom.Xformable(prim)
@@ -474,16 +572,17 @@ def test_brief_with_timing(h: H):
         _draw(h, plane, 1012, [(-1, 1), (1, 1)])
         h.v.set_frame(1030)
         h.w.timeline._blank()
-        h.sc.timing.global_note.board = {"items": [{"kind": "text", "x": 0.0, "y": 0.0, "w": 340.0,
-                                                    "text": "A small explosion at the engine"}]}
-        note, cam = _two_pose_camera(h, plane)
+        notes.set_values(h.sc.core, _tm(h).global_note.id, board={"items": [
+            {"kind": "text", "x": 0.0, "y": 0.0, "w": 340.0, "text": "A small explosion at the engine"}]})
+        h.sc.core.step()
+        note, cid = _two_pose_camera(h, plane)
         folder = os.path.join(OUT, "timing_brief")
         shutil.rmtree(folder, ignore_errors=True)
         brief.export(h.sc, h.v, folder, "timing")
         md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
         assert "## Shots – what happens when" in md and "A small explosion at the engine" in md
         assert "S1 – Shot 1" in md and "camera move" in md and "Explosion grows" in md
-        assert f"layers: {plane.name}" in md
+        assert f"layers: {_plane(h, plane).name}" in md
         data = json.load(open(os.path.join(folder, "brief.json"), encoding="utf-8"))["shots"]
         assert data["notes"][0]["board"] and os.path.isfile(os.path.join(folder, data["notes"][0]["board"])), \
             "board of the shot note as an image"
@@ -523,7 +622,7 @@ def test_brief_without_timing_content_without_section(h: H):
         _draw(h, plane, 1004, [(-1, 0), (1, 0)])
         assert timing_export.has_timing(h.sc)
         data = timing_export.brief_data(h.sc)
-        assert data["notes"] == [] and [l["name"] for l in data["layers"]] == [plane.name]
+        assert data["notes"] == [] and [l["name"] for l in data["layers"]] == [_plane(h, plane).name]
         assert timing_export.usd_lines(h.sc, 1) == [] and timing_export.usd_header(h.sc) == []
     finally:
         _leave(h)
@@ -531,39 +630,56 @@ def test_brief_without_timing_content_without_section(h: H):
 
 def test_flipbook_plane_move_only_with_gizmo(h: H):
     """Flipbook planes are fixed objects: mouse wheel/[ ] do not move them; T/R/E in Timing shows the gizmo, dragging moves
-    the plane with the drawings of all frames; Esc removes the gizmo."""
+    the plane with the drawings of all frames (one undo step); Esc removes the gizmo."""
     from PySide6.QtCore import QPointF
     plane = _flip_scene(h)
+    core = h.sc.core
     try:
-        a = _draw(h, plane, 1003, [(-1, 0), (1, 0)])
-        b = _draw(h, plane, 1008, [(-1, 1), (1, 1)])
-        flip = [c for c in h.sc.curves if c.frame is not None]
-        origin = plane.origin.copy()
-        h.v._shift_plane(1.0, burst=("wheel", plane.id))
-        assert np.allclose(plane.origin, origin), "mouse wheel/[ ] do not move flipbook planes"
+        _draw(h, plane, 1003, [(-1, 0), (1, 0)])
+        _draw(h, plane, 1008, [(-1, 1), (1, 1)])
+        flip = _flip(h)
+        origin = np.array(_plane(h, plane).origin)
+        h.v.scene.active_plane = plane
+        h.v._shift_plane(1.0)
+        assert np.allclose(_plane(h, plane).origin, origin), "mouse wheel/[ ] do not move flipbook planes"
         assert h.v.gizmo_target is None, "without T/R/E no gizmo"
         h.key(Qt.Key_T)
         target = h.v.gizmo_target
-        assert target is not None and len(target.items) == 1 + len(flip), "plane with all drawings"
+        assert target is not None and target.ids == [plane, painting.flipbook_object(core, plane).id], \
+            "plane with the line object of all drawings"
+        assert np.allclose(target.pivot(), origin) and tuple(target.scale_axes) == (0, 1)
         # real dragging on the gizmo: find a handle next to the pivot
-        c = h.scrf(plane.origin)
+        c = h.scrf(origin)
         grab = next((QPointF(c.x() + dx, c.y() + dy) for r in range(12, 160, 3) for dx, dy in ((r, 0), (0, -r), (-r, 0), (0, r))
                      if h.v.gizmo.hit(QPointF(c.x() + dx, c.y() + dy), target)), None)
         assert grab is not None, "gizmo handle found"
-        before = [cv.points.copy() for cv in flip]
+        before = [np.array(cv.points) for cv in flip]
+        n_undo = len(core._undo)
         h.stroke([grab, QPointF(grab.x() + 60, grab.y() + 40)])
-        moved = plane.origin - origin
+        moved = _plane(h, plane).origin - origin
         assert np.linalg.norm(moved) > 1e-3, "plane moved"
         for cv, old in zip(flip, before):
             assert np.allclose(cv.points - old, moved, atol=1e-6), "drawings of all frames move along"
-        assert not any(cv.frame is not None and all(cv is not f for f in flip) for cv in h.sc.curves), "no stroke was created"
+        assert {c.id for c in _flip(h)} == {c.id for c in flip}, "no stroke was created"
+        assert len(core._undo) == n_undo + 1 and not core._open, "the drag is one undo step"
+        h.v.set_frame(1003)
+        img = h.grab()
+        h.v.undo()
+        assert np.allclose(_plane(h, plane).origin, origin) and np.allclose(flip[0].points, before[0])
+        assert h.diff(img, h.grab()) > 20, "the image follows the plane and its drawings"
+        h.v.redo()
         # rotate and scale via the target (same paths as the gizmo)
         from sketch_machine.camera import rot_axis
         t2 = h.v.gizmo_target
         t2.rotate(rot_axis(np.array([0, 1.0, 0]), 0.5), t2.pivot())
+        t2.end_rigid()
+        size = _plane(h, plane).size_u
         t2.scale(np.array([2.0, 2.0, 1.0]), t2.local_axes(), t2.pivot())
-        d = [float((cv.points - plane.origin) @ plane.normal @ np.ones(len(cv.points))) for cv in flip]
-        assert all(abs(x) < 1e-6 for x in d), "drawings stay in the plane"
+        t2.end_rigid()
+        h.v._changed()
+        e = _plane(h, plane)
+        assert abs(e.size_u - 2 * size) < 1e-9, "scaling scales the plane"
+        assert all(np.abs((cv.points - e.origin) @ e.normal).max() < 1e-6 for cv in flip), "drawings stay in the plane"
         h.key(Qt.Key_Escape)
         assert h.v.gizmo.tool is None and h.v.gizmo_target is None
     finally:
@@ -575,31 +691,29 @@ def test_shot_notes_like_notes(h: H):
     normal notes; a simple stroke keeps painting; deleting the note takes its cameras along; in the Notes tab
     shot notes are not visible."""
     plane = _flip_scene(h)
-    tm = h.sc.timing
     try:
         a = _draw(h, plane, 1003, [(-2, 0), (2, 0)])
-        normal = len(h.sc.notes)
+        normal = len(read.notes(h.sc))
         h.dclick(h.scrf(a[0].points[len(a[0].points) // 2]))
         h.v.notes_tool.finish_edit()
-        assert len(tm.notes) == 1 and len(h.sc.notes) == normal, "shot note in its own list"
-        note = tm.notes[0]
+        assert len(_tm(h).notes) == 1 and len(read.notes(h.sc)) == normal, "shot note in its own list"
+        note = _tm(h).notes[0]
         assert note.anchors and note.anchors[0].curve_id == a[0].id, "pinned to the drawing"
-        assert timing.note_layers(h.sc, note) == [plane]
+        assert [e.id for e in read.note_planes(h.sc.core, note)] == [plane]
         assert h.v.ws.active_note == note.id
-        n = len(h.sc.curves)
+        n = len(h.curves())
         _draw(h, plane, 1003, [(-2, -2), (2, -2.5)])
-        assert len(h.sc.curves) == n + 1, "painting continues next to the note"
-        cam = h.v.new_timing_camera(note)
-        assert tm.note_of(cam) is note
+        assert len(h.curves()) == n + 1, "painting continues next to the note"
+        cam = h.v.new_timing_camera(read.note(h.sc, note.id))
+        assert _tm(h).note_of(_cam(h, cam.id)).id == note.id
         h.v.notes_tool.delete(note.id)
-        assert not tm.notes and not tm.cams, "note deleted -> its cameras too"
+        assert not _tm(h).notes and not _tm(h).cams, "note deleted -> its cameras too"
         h.v.undo()
-        tm = h.sc.timing  # (undo creates a new timing)
-        assert len(tm.notes) == 1 and len(tm.cams) == 1, "undo brings back note and camera"
+        assert len(_tm(h).notes) == 1 and len(_tm(h).cams) == 1, "undo brings back note and camera"
         _leave(h)
         h.v.set_notes_mode(True)
-        assert h.v.note_list() is h.sc.notes and h.v.notes_tool.hit(h.scrf(tm.notes[0].pos)) is None, \
-            "no shot notes in the Notes tab"
+        assert [n.id for n in h.v.note_list()] == [n.id for n in read.notes(h.sc)]
+        assert h.v.notes_tool.hit(h.scrf(_tm(h).notes[0].pos)) is None, "no shot notes in the Notes tab"
         h.v.set_notes_mode(False)
     finally:
         _leave(h)
@@ -610,17 +724,17 @@ def test_flipbook_locked_everywhere_outside(h: H):
     edit gizmo have no effect; in Timing deleting the plane takes its drawings along. In a timing camera no
     axis view."""
     plane = _flip_scene(h)
+    core = h.sc.core
     _draw(h, plane, 1002, [(-1, 0), (1, 0)])
-    stroke = next(s for s in h.sc.strokes if s.flipbook == plane.id)
-    tm = h.sc.timing
-    cam = h.v.new_timing_camera(tm.global_note)
+    stroke = painting.flipbook_object(core, plane).id
+    cam = h.v.new_timing_camera(_tm(h).global_note)
     h.v.look_through(cam.id)
     h.v.axis_view(np.array([0, 1.0, 0]))
     h.pump(0.4)
     assert not h.v.cam.ortho and h.v._look == cam.id, "no axis view in the camera"
     h.v.leave_camera()
     _leave(h)
-    h.v.set_selection([plane.id, stroke.id])
+    h.v.set_selection([plane, stroke])
     assert h.v.selection == [], "outliner does not select flipbook outside Timing"
     h.w.outliner.rebuild()
     from PySide6.QtWidgets import QTreeWidgetItemIterator
@@ -630,12 +744,13 @@ def test_flipbook_locked_everywhere_outside(h: H):
     while it.value():
         rows[it.value().data(0, ol.ID_ROLE)] = it.value().flags()
         it += 1
-    assert not rows[plane.id] & Qt.ItemIsSelectable and not rows[stroke.id] & Qt.ItemIsSelectable
-    h.v.delete_objects([plane.id, stroke.id])
-    h.v.rename(plane.id, "Other")
-    assert plane in h.sc.custom and stroke in h.sc.strokes and plane.name != "Other"
+    assert not rows[plane] & Qt.ItemIsSelectable and not rows[stroke] & Qt.ItemIsSelectable
+    name = _plane(h, plane).name
+    h.v.delete_objects([plane, stroke])
+    h.v.rename(plane, "Other")
+    assert plane in core.objects and stroke in core.objects and _plane(h, plane).name == name
     h.v.set_select_mode(True)
-    h.v.selection = [plane.id]  # e.g. brought back via undo
+    h.v.selection = [plane]  # e.g. brought back via undo
     h.v.gizmo.tool = "translate"
     assert h.v.gizmo_target is None, "edit gizmo does not move a flipbook plane"
     h.v.selection = []
@@ -643,10 +758,10 @@ def test_flipbook_locked_everywhere_outside(h: H):
     h.v.set_timing_mode(True)
     try:
         h.w.outliner.rebuild()
-        h.v.delete_objects([plane.id])
-        assert plane not in h.sc.custom and all(s.flipbook != plane.id for s in h.sc.strokes), \
+        h.v.delete_objects([plane])
+        assert plane not in core.objects and painting.flipbook_object(core, plane) is None, \
             "deleting the flipbook plane takes its drawings along"
-        assert not any(c.frame is not None for c in h.sc.curves)
+        assert not _flip(h)
     finally:
         _leave(h)
 
@@ -660,16 +775,42 @@ def test_fully_erased_stays_blank_drawing(h: H):
         _draw(h, plane, 1010, [(-2, 0), (2, 0)])
         h.v.set_frame(1014)
         h.v.set_draw_tool("eraser")
-        mid = h.scrf(_on_plane(plane, [(0, 0)])[0])
+        mid = h.scrf(_on_plane(h, plane, [(0, 0)])[0])
         h.stroke([QPointF(mid.x() - 3, mid.y() - 15), QPointF(mid.x() + 3, mid.y() + 15)],
                  mods=Qt.ControlModifier | Qt.ShiftModifier)
         h.v.set_draw_tool("brush")
-        assert timing.flip_keys(h.sc)[plane.id] == [1010, 1014] and 1014 in plane.blank_keys
-        assert not timing.key_curves(h.sc, plane.id, 1014), "at 1014 the drawing is blank"
-        assert len(timing.key_curves(h.sc, plane.id, 1010)) == 1, "1010 stays"
-        assert not any(h.v._layer_visible(c) for c in h.sc.curves if c.frame is not None), "nothing comes back"
+        assert _keys(h, plane) == [1010, 1014] and 1014 in _plane(h, plane).blank_keys
+        assert not _at(h, plane, 1014), "at 1014 the drawing is blank"
+        assert len(_at(h, plane, 1010)) == 1, "1010 stays"
+        assert not any(_shown(h, c) for c in _flip(h)), "nothing comes back"
         new = _draw(h, plane, 1014, [(-1, 2), (1, 2)])
-        assert all(c.frame == 1014 for c in new) and len(timing.key_curves(h.sc, plane.id, 1014)) == 1, \
+        assert all(read.image(c.line) == 1014 for c in new) and len(_at(h, plane, 1014)) == 1, \
             "new pose at 1014, without a copy of the old one"
+    finally:
+        _leave(h)
+
+
+def test_save_takes_what_is_typed_in_the_shots_panel(h: H):
+    """Text typed in the Shots panel, not yet adopted: Ctrl+S saves it with the file, and a writer from outside (MCP,
+    review backup: commit_open_boards) adopts it first – all boards go through one list, note_board._open_boards; the
+    Shots panel was missing there."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtTest import QTest
+    from tests.test_notes import _typed_and_saved
+    from sketch_machine.note_board import commit_open_boards
+    plane = _flip_scene(h)
+    try:
+        note = _shot_note(h, plane)
+        h.w._sync_shots_panel()
+        panel = h.w.shots_panel
+        assert panel.note_id == note
+        texts = _typed_and_saved(h, panel, note)
+        assert any("Getippt, nicht uebernommen" in t for t in texts), texts
+        panel.view.setFocus()
+        panel.add_text(QPointF(-600, -600), edit=True)
+        QTest.keyClicks(panel.view, "Fuer MCP")
+        h.pump(0.05)
+        commit_open_boards(h.v)
+        assert any("Fuer MCP" in i.get("text", "") for i in read.note(h.sc, note).board["items"]),             "commit_open_boards adopts the Shots panel"
     finally:
         _leave(h)

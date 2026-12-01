@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 
-from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QVBoxLayout,
                                QWidget)
@@ -41,7 +41,7 @@ class IntroWindow(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
-        self.setWindowTitle(tr("Mule Create – Einführung in Bildern"))
+        self.setWindowTitle(tr("Mule Create – Introduction in pictures"))
         self.setStyleSheet(f"""
             QWidget {{ background: {ui.BG}; color: {ui.TEXT}; }}
             QLabel#title {{ color: {ui.ACCENT}; font-size: 18px; font-weight: 600; }}
@@ -62,7 +62,7 @@ class IntroWindow(QWidget):
         self.next = QPushButton("→")
         self.prev.clicked.connect(self.previous_picture)  # bound methods, no lambda holding self: no cycle
         self.next.clicked.connect(self.next_picture)
-        ask = QPushButton(tr("Mit der eigenen KI fragen (AI_HANDBOOK.md)"))
+        ask = QPushButton(tr("Ask your own AI (AI_HANDBOOK.md)"))
         ask.clicked.connect(self._ask_ai)
         bar.addWidget(self.title, 1)
         bar.addWidget(ask)
@@ -76,7 +76,7 @@ class IntroWindow(QWidget):
         self.image.setMinimumSize(400, 300)
         lay.addWidget(self.image, 1)
         if not self.items:
-            self.image.setText(tr("Die Bilder der Einführung fehlen in diesem Ordner – online: {0}").format(
+            self.image.setText(tr("The introduction pictures are missing in this folder – online: {0}").format(
                 GITHUB + "/blob/main/docs/INTRODUCTION.md"))
             self.image.setWordWrap(True)
             self.image.setTextInteractionFlags(Qt.TextBrowserInteraction)
@@ -141,12 +141,12 @@ def show_ai_handbook(parent):
     path = paths.doc_path("AI_HANDBOOK.md")
     exists = os.path.isfile(path)
     box = QMessageBox(parent)
-    box.setWindowTitle(tr("Mit der eigenen KI fragen"))
-    box.setText(tr("AI_HANDBOOK.md beschreibt alle Funktionen, Kürzel und Abläufe von Mule – geschrieben für KIs.\n\n"
-                   "Gib die Datei deiner KI (Claude, ChatGPT, Codex …): in den Chat ziehen oder anhängen, dann "
-                   "einfach fragen, z. B. „Wie mache ich in Mule eine Röhre?“"))
-    show = box.addButton(tr("Datei zeigen") if exists else tr("Online öffnen"), QMessageBox.AcceptRole)
-    box.addButton(tr("Schließen"), QMessageBox.RejectRole)
+    box.setWindowTitle(tr("Ask your own AI"))
+    box.setText(tr("AI_HANDBOOK.md describes every function, shortcut and workflow of Mule – written for "
+                   "AIs.\n\nGive the file to your AI (Claude, ChatGPT, Codex …): drag it into the chat or attach it, "
+                   "then just ask, e.g. “How do I make a tube in Mule?”"))
+    show = box.addButton(tr("Show the file") if exists else tr("Open online"), QMessageBox.AcceptRole)
+    box.addButton(tr("Close"), QMessageBox.RejectRole)
     box.exec()
     if box.clickedButton() is not show:
         return
@@ -162,20 +162,20 @@ def show_ai_handbook(parent):
 
 def ask_at_first_start(parent):
     """Once: offer the introduction (Yes / Later / Don't ask again). Later asks again at the next start."""
-    settings = QSettings("SketchMachine", "SketchMachine")
-    if settings.value(ASKED_KEY, False, type=bool) or not pictures():
+    from . import prefs
+    if prefs.get(ASKED_KEY) or not pictures():
         return
     box = QMessageBox(parent)
-    box.setWindowTitle(tr("Willkommen bei Mule Create"))
-    box.setText(tr("Möchtest du die Einführung in Bildern ansehen? {n} Bilder zu den wichtigsten Funktionen, "
-                   "etwa zwei Minuten.\n\nSpäter jederzeit: Hilfe → Einführung in Bildern.").format(n=len(pictures())))
-    yes = box.addButton(tr("Ansehen"), QMessageBox.AcceptRole)
-    later = box.addButton(tr("Später"), QMessageBox.RejectRole)
-    box.addButton(tr("Nicht mehr fragen"), QMessageBox.DestructiveRole)
+    box.setWindowTitle(tr("Welcome to Mule Create"))
+    box.setText(tr("Would you like to see the introduction in pictures? {n} pictures of the main functions, about "
+                   "two minutes.\n\nAny time later: Help → Introduction in Pictures.").format(n=len(pictures())))
+    yes = box.addButton(tr("View"), QMessageBox.AcceptRole)
+    later = box.addButton(tr("Later"), QMessageBox.RejectRole)
+    box.addButton(tr("Don't ask again"), QMessageBox.DestructiveRole)
     box.setDefaultButton(yes)
     box.exec()
     if box.clickedButton() is later:
         return
-    settings.setValue(ASKED_KEY, True)
+    prefs.put(ASKED_KEY, True)
     if box.clickedButton() is yes:
         show_intro(parent)

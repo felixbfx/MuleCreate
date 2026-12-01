@@ -1,0 +1,569 @@
+{
+ "verts": 512,
+ "faces": 480,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 16,
+  "4": 416,
+  "5": 16,
+  "b3": 64
+ },
+ "poles": 32,
+ "poles_by_valence": {
+  "3": 16,
+  "5": 16
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 481,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    -0.3348,
+    1.1842
+   ]
+  },
+  {
+   "v": 484,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    -1.0741,
+    0.6006
+   ]
+  },
+  {
+   "v": 487,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    -1.1842,
+    -0.3348
+   ]
+  },
+  {
+   "v": 490,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    -0.6006,
+    -1.0741
+   ]
+  },
+  {
+   "v": 493,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    0.3348,
+    -1.1842
+   ]
+  },
+  {
+   "v": 496,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    1.0741,
+    -0.6006
+   ]
+  },
+  {
+   "v": 499,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    1.1842,
+    0.3348
+   ]
+  },
+  {
+   "v": 502,
+   "valence": 3,
+   "boundary": false,
+   "bend": 17.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.6042,
+    0.6006,
+    1.0741
+   ]
+  },
+  {
+   "v": 482,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    -0.6064,
+    1.051
+   ]
+  },
+  {
+   "v": 485,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    -1.172,
+    0.3144
+   ]
+  },
+  {
+   "v": 488,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    -1.051,
+    -0.6064
+   ]
+  },
+  {
+   "v": 491,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    -0.3144,
+    -1.172
+   ]
+  },
+  {
+   "v": 494,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    0.6064,
+    -1.051
+   ]
+  },
+  {
+   "v": 497,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    1.172,
+    -0.3144
+   ]
+  },
+  {
+   "v": 500,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    1.051,
+    0.6064
+   ]
+  },
+  {
+   "v": 503,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.4,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5793,
+    0.3144,
+    1.172
+   ]
+  },
+  {
+   "v": 480,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    -0.0007,
+    1.2118
+   ]
+  },
+  {
+   "v": 483,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    -0.8573,
+    0.8564
+   ]
+  },
+  {
+   "v": 486,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    -1.2118,
+    -0.0007
+   ]
+  },
+  {
+   "v": 489,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    -0.8564,
+    -0.8573
+   ]
+  },
+  {
+   "v": 492,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    0.0007,
+    -1.2118
+   ]
+  },
+  {
+   "v": 495,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    0.8573,
+    -0.8564
+   ]
+  },
+  {
+   "v": 498,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    1.2118,
+    0.0007
+   ]
+  },
+  {
+   "v": 501,
+   "valence": 5,
+   "boundary": false,
+   "bend": 14.3,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.5796,
+    0.8564,
+    0.8573
+   ]
+  },
+  {
+   "v": 442,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    -0.3575,
+    1.1556
+   ]
+  },
+  {
+   "v": 447,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    -1.07,
+    0.5644
+   ]
+  },
+  {
+   "v": 452,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    -1.1556,
+    -0.3575
+   ]
+  },
+  {
+   "v": 457,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    -0.5644,
+    -1.07
+   ]
+  },
+  {
+   "v": 462,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    0.3575,
+    -1.1556
+   ]
+  },
+  {
+   "v": 467,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    1.07,
+    -0.5644
+   ]
+  },
+  {
+   "v": 472,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    1.1556,
+    0.3575
+   ]
+  },
+  {
+   "v": 477,
+   "valence": 3,
+   "boundary": false,
+   "bend": 10.7,
+   "hops": 99,
+   "tags": [
+    "step"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3917,
+    0.5644,
+    1.07
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "density step T2: 40 -> 24 round"
+}

@@ -266,4 +266,4 @@ def polylines(shape):
     return [_arc_points(shape["start"], shape["end"], shape["bulge"])]
 
 
-NAMES = {"circle": tr("Kreis"), "rect": tr("Rechteck"), "arc": tr("Bogen")}
+NAMES = {"circle": tr("Circle"), "rect": tr("Rectangle"), "arc": tr("Arc")}

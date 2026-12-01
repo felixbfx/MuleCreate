@@ -2,6 +2,7 @@
 from .common import *  # noqa: F401,F403
 from .. import ui
 from ..i18n import tr
+from ..core import hierarchy, read, draw
 
 
 class OverlayMixin:
@@ -59,9 +60,9 @@ class OverlayMixin:
         """Drawing plane under the pen tip: a small circle of its grid lights up – one sees spatially
         where one is drawing. Clearer outside the plane's rectangle (at infinity)."""
         if (self.select_mode or self.notes_mode or self.erase_mode or self._free_pen() or self._last_pos is None
-                or self.multi_mode or self.scene.active_mesh is not None or not self.planes_visible):
+                or self.multi_mode or self._draw_surface() is not None or not self.planes_visible):
             return
-        plane = self.scene.active_plane
+        plane = self._draw_plane()
         if plane.preset or self._mode != "draw":  # own planes only and only while painting (not while hovering)
             return
         pos = self._tip if self._tip is not None else self._last_pos
@@ -108,15 +109,24 @@ class OverlayMixin:
             return
         color = QColor(theme.SEA)
         color.setAlpha(150)
-        p.setPen(QPen(color, 1.2))
         p.setBrush(Qt.NoBrush)
-        for s in self._drawing_surfaces():
-            if isinstance(s, Plane):
-                c = s.corners()
+        core = self.scene.core
+        editing = self._active_strokes()
+        for k in self._drawing_surfaces():
+            # Backdrop ("Heads up"): the surface belongs to an object that is not being edited right now - lines float
+            # there (painting and coloring follow the surface anyway). Red, bolder outline instead of the fine one.
+            # In paint mode the stroke lands on the surface's own object anyway: no warning there.
+            if not self.ws.paint_mode and draw.backdrop(core, k, editing):
+                p.setPen(QPen(QColor(230, 60, 50, 220), 2.4))
+            else:
+                p.setPen(QPen(color, 1.2))
+            o, fl = read.find(core, k)
+            if fl is not None:
+                for line in read.outline(fl, o.geo):
+                    self.draw_polyline(p, o.transform.world(line))
+            elif o.kind == "plane":
+                c = read.drawing_plane(o).corners()
                 self.draw_polyline(p, np.vstack([c, c[:1]]))
-            elif isinstance(s, SurfaceObject):
-                for line in s.outlines():
-                    self.draw_polyline(p, np.asarray(line, float))
 
     def _draw_pivot(self, p, target):
         """Own axis as a yellow diamond; always in axis mode, otherwise only if one is set."""
@@ -126,10 +136,9 @@ class OverlayMixin:
         if not ok[0]:
             return
         c = QPointF(*screen[0])
-        snapped = isinstance(target, PivotHandle) and target.snap is not None
-        r = 9 if snapped else 7
+        r = 7
         p.setPen(QPen(PIVOT_COLOR, 2))
-        p.setBrush(QColor(PIVOT_COLOR.red(), PIVOT_COLOR.green(), PIVOT_COLOR.blue(), 90 if snapped else 30))
+        p.setBrush(QColor(PIVOT_COLOR.red(), PIVOT_COLOR.green(), PIVOT_COLOR.blue(), 30))
         p.drawPolygon(QPolygonF([c + QPointF(0, -r), c + QPointF(r, 0), c + QPointF(0, r), c + QPointF(-r, 0)]))
 
     def view_name(self):
@@ -179,13 +188,13 @@ class OverlayMixin:
         self.ws.light_on = bool(on)
         if not on:
             self.ws.sun_edit = False
-        self.notify(tr("Licht an: eine Sonne – Sonne bearbeiten mit dem Knopf darunter") if on else tr("Licht aus"))
+        self.notify(tr("Light on: one sun – edit the sun with the button below") if on else tr("Light off"))
         self.toggles_changed.emit()
         self.update()
 
     def show_light_bands(self, global_pos):
         """Slider of the light steps (right-click on the light icon, View → Light steps …): left 3 steps,
-        middle 10, far right smooth. Saved with the scene."""
+        middle 10, far right smooth. One undo step per visit of the menu (set_light_bands)."""
         menu = QMenu(self)
         box = QWidget()
         lay = QHBoxLayout(box)
@@ -195,31 +204,39 @@ class OverlayMixin:
         slider = QSlider(Qt.Horizontal)
         slider.setRange(0, 100)
         slider.setFixedWidth(160)
-        slider.setValue(light_mod.slider_from_bands(self.scene.light_bands))
-        slider.setToolTip(tr("Licht in Stufen (Cel-Shading): links 3, Mitte 10, ganz rechts fließend"))
+        slider.setValue(light_mod.slider_from_bands(read.light_steps(self.scene.core)))
+        slider.setToolTip(tr("Light in steps (cel shading): left 3, middle 10, far right smooth"))
 
         def show(bands):
-            value.setText(tr("{0} Stufen").format(bands) if bands else tr("fließend"))
+            value.setText(tr("{0} steps").format(bands) if bands else tr("smooth"))
 
         def changed(v):
             bands = light_mod.bands_from_slider(v)
-            self.scene.light_bands = bands
-            self.scene.dirty = True
+            self.set_light_bands(bands, drag=True)
             show(bands)
-            if not self.ws.light_on:
-                self.set_light(True)
-            for vp in self.ws.viewports:
-                vp.update()
 
-        show(self.scene.light_bands)
+        show(read.light_steps(self.scene.core))
         slider.valueChanged.connect(changed)
-        lay.addWidget(QLabel(tr("Licht-Stufen")))
+        lay.addWidget(QLabel(tr("Light steps")))
         lay.addWidget(slider)
         lay.addWidget(value)
         holder = QWidgetAction(menu)
         holder.setDefaultWidget(box)
         menu.addAction(holder)
         menu.exec(global_pos)
+        self.drag_end()
+
+    def set_light_bands(self, bands, drag=False):
+        """Light steps of the scene (cel shading; 0: smooth) - a setting of the scene (object 0), one undo step; drag:
+        from a slider being dragged (the step stays open until drag_end). Turns the light on."""
+        core = self.scene.core
+        hierarchy.settings_set(core, 0, light_bands=int(bands))
+        if not drag:
+            core.step()
+        if not self.ws.light_on:
+            self.set_light(True)
+        for vp in self.ws.viewports:
+            vp.update()
 
     def set_sun_edit(self, on):
         if on and not self.ws.light_on:
@@ -229,11 +246,13 @@ class OverlayMixin:
         self.update()
 
     def _sun_from_disc(self, pos):
+        """Dragging on the sky disc: the sun of the scene (object 0) stands where the cursor is - written into the open
+        step of the core; the drag ends with drag_end (one undo step)."""
         c, r = self._sun_disc()
         az, el = light_mod.from_disc((pos.x() - c.x()) / r, (pos.y() - c.y()) / r)
-        self.scene.sun = (az, el)
-        self.scene.dirty = True
-        self.status_changed.emit(tr("Sonne: Höhe {0:.0f}°, Richtung {1:.0f}°  |  Mitte = senkrecht von oben, Rand = Horizont").format(el, az))
+        hierarchy.settings_set(self.scene.core, 0, sun=[float(az), float(el)])
+        self.status_changed.emit(tr("Sun: height {0:.0f}°, direction {1:.0f}°  |  center = straight above, edge = "
+        "horizon").format(el, az))
         self.update()
 
     def _paint_light_strip(self, p, part):
@@ -258,7 +277,7 @@ class OverlayMixin:
             else:  # sky disc with sun point
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(c, 7, 7)
-                dx, dy = light_mod.to_disc(self.scene.sun)
+                dx, dy = light_mod.to_disc(read.sun(self.scene.core))
                 p.setBrush(ring)
                 p.drawEllipse(c + QPointF(dx * 7, dy * 7), 2.4, 2.4)
         if part != "disc" or not self.ws.sun_edit:
@@ -280,15 +299,16 @@ class OverlayMixin:
         for text, off in (("+X", QPointF(r + 5, 4)), ("-X", QPointF(-r - 18, 4)), ("+Z", QPointF(-7, r + 13)),
                           ("-Z", QPointF(-6, -r - 5))):
             self._text(p, c + off, None, text)
-        dx, dy = light_mod.to_disc(self.scene.sun)
-        col = light_mod.color(self.scene.sun)
+        sun = read.sun(self.scene.core)
+        dx, dy = light_mod.to_disc(sun)
+        col = light_mod.color(sun)
         sun_q = QColor.fromRgbF(*col)
         p.setPen(QPen(QColor(theme.TERRACOTTA), 2))
         p.setBrush(sun_q)
         p.drawEllipse(c + QPointF(dx * r, dy * r), 7, 7)
         p.setPen(QColor(theme.LABEL_COLOR))
         self._text(p, QRectF(c.x() - r - 20, c.y() + r + 17, 2 * r + 40, 16), Qt.AlignCenter,
-                   tr("Höhe {0:.0f}°  ·  {1:.0f}°").format(self.scene.sun[1], self.scene.sun[0]))
+                   tr("Height {0:.0f}°  ·  {1:.0f}°").format(sun[1], sun[0]))
 
     def _close_rect(self):
         """X at top right to close – only if there is more than one viewport."""
@@ -368,10 +388,10 @@ class OverlayMixin:
         p.drawEllipse(pos, max(px / 2, 1.0), max(px / 2, 1.0))
 
     def _drawing_surfaces(self):
-        """Surfaces being drawn on: in multi mode all selected ones, otherwise the active one."""
+        """ids of the surfaces being drawn on: in multi mode the whole set, otherwise the active one."""
         if self._free_pen() or self.select_mode or self.notes_mode:  # free: view plane; selection/notes: no drawing target
             return []
-        return self._multi_surfaces() if self.multi_mode else [self.scene.active_surface]
+        return self._multi_surfaces() if self.multi_mode else [self._draw_target()]
 
     def draw_polyline(self, p, pts):
         screen, ok = self.project(pts)
@@ -479,9 +499,7 @@ class OverlayMixin:
             return ["note"]
         if self.select_mode:
             out = []  # the tool first (highlighted), then the selection mode
-            if ws.value_tool:
-                out.append({"hardness": "knot_hard", "smooth": "smooth"}[ws.value_tool])
-            elif self.gizmo.tool:
+            if self.gizmo.tool:
                 out.append(self.gizmo.tool)
             out.append({"point": "point", "edge": "edge", "face": "face"}[ws.component])
             if ws.axis_mode:

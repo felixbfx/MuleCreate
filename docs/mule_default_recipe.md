@@ -1,6 +1,11 @@
 # Mule Default – how the recipe works
 
-*Describes Mule Default **v5.1**.*
+*Describes Mule Default **v5.5.1**.*
+
+> **Since v0.99.305 this recipe is called Mule Legacy** (id `default`, still choosable in the brief dialog, and the
+> recipe of every brief made with it before). Mule Default is now the light brief in
+> `sketch_machine/brief_recipes/mule_light/`: a short contract instead of rules, roles and hooks – see
+> [Brief recipes](recipes.md). Below, "Mule Default" means the package described here.
 
 Mule Default is the way of working that comes with every build brief unless you choose another
 [brief recipe](recipes.md). This page explains its logic: what each part does, how the parts work together, and why
@@ -25,7 +30,7 @@ artist ── talks to ──► conductor (main chat: plans, decides, never bui
        builder ──► referee (rules) ──► QC (pictures) ──► engineer (how it was made)
           │                                                      │
           └──── files in review/ = the run's memory ◄────────────┘
-hooks: guard every step · tools: vis_map, sketch_overlay · level: scout / study / final
+hooks: guard every step · tools: vis_map, sketch_overlay, subd_topology · level: scout / study / final
 ```
 
 ## What goes where
@@ -83,14 +88,15 @@ earlier runs when it was only text.
 - **10 – Read marks by kind.** Form binds, construction is free. Precise lines: within about 3 % of the line's own
   length, direction about 10°, curves stay curves. Gestures: about 10 %. Route lines (hoses, cables): start, end,
   order. Design is free and bold only where the artist hands it over ("a monster from this stick figure").
-- **9 – Function plus one chosen photo per part.** Generated images give density and ideas, never a target.
+- **9 – Two sources, two questions.** Sketch and blockout decide where and what shape; a look picture the artist approved decides how it looks and how it is made – by kind and density, never as a parts list and never for form. Photos show how real things work.
 
 **Where effort goes**
 - **7 – Detail follows visibility.** The visibility map sorts every piece into tiers: **A** seen in a hero camera →
   full detail; **B** only in hero-like cameras → main structure; **C** only in control cameras → clean form; **S**
   seen but too small to read → simple; **D** never seen → blockout. Detail in C, S or D is waste.
 - **8 – Purpose, origin and carrier for every element**, so nothing looks random – where it shows.
-- **12 – Choose the method per part type** (hard surface, organic, curves, terrain, scatter …) before building.
+- **12 – Choose the method per part type** (hard surface, organic, curves, terrain, scatter …) before building. A
+  method or quality the artist names binds every part it covers; another way is a `BREAK` at the top of the artist's list.
 
 **How it is judged**
 - **11 – Judge on pictures; numbers only sort.** Compare with the previous version: what was lost, not only what was
@@ -98,8 +104,14 @@ earlier runs when it was only text.
 - **13 – No categorical errors in front of the artist, and talk in pictures.** Every question comes with a picture
   where the part is marked.
 - **15 – At most two QC rounds per gate**, then the open points go to the artist; a failure against the artist's
-  words is never closed as done.
-- **16 – Report in four groups:** done and checked · done, not checkable · open · announced but not built.
+  words is never closed as done. A criterion of the round's goal is never moved on quietly: it is served again with a
+  changed approach or parked, and the goal is then not reached.
+- **16 – One goal per round, and every run serves it.** Every round (the first and every review round) writes its goal
+  as checkable criteria in `review/goal_<round>.md` – the artist's words, priorities, units, „fails if …“ – confirmed
+  by the artist. The hooks refuse builders without a confirmed goal, without `SERVES: G<n>`, or on a lower priority
+  while a higher one of the unit is open; every QC judges the goal criteria; the round's own round QC judges every
+  criterion in every unit, and the round report opens with `GOAL REACHED` or `GOAL NOT REACHED`. Then the report in
+  four groups: done and checked · done, not checkable · open · announced but not built.
 
 **Depth**
 - **2 – Work at the level the artist set**, never above or below it.
@@ -215,6 +227,9 @@ When the hooks do not run (no `GATE STATUS` in the first message), the main chat
   (`vis_blender.py`) or Houdini + Blender.
 - **`tools/sketch_overlay`** – lays the artist's strokes from `scene.usd` over the build in the hero cameras and three
   orthographic views and measures every line against its tolerance (rule 10). Red and orange lines are departures.
+- **`tools/subd_topology`** – coded subdivision cages for hard surfaces (rule 12): lofted hulls and tested patches for
+  seams, holes, bosses, hatches, T-junctions and density steps; topology check and zebra proof renders. Also a Claude
+  Code skill (`.claude/skills/subd-topology`) that points builders to it.
 - **`tools/quiet.sh`** – runs a chatty command, keeps the full log in `review/logs/`, prints a short summary. Every
   later step of an agent re-reads its context, so long output costs again and again.
 - **Status line** – writes the plan usage for the budget gate, no model turn.
@@ -230,6 +245,7 @@ Every mechanism answers a failure seen in a real run:
 | Harbour (8 h) | 45 % of agent time in map runs, detail built where nobody could see it, main chat up to 966 k tokens | map by content inside the build run; component views; enforced hand-over |
 | Alpaca | builders bent frame and tank to meet fit numbers ("values over appearance") | rule 4 order: form above fit; tolerance per line; sketch overlay; `DEPART:` |
 | Alpaca, full run (357 agents) | hook texts cut off, large contexts, long logs in agents | v5.1: rule headlines only, hand-over at 250 k, model per role, `quiet.sh`, overlay before detail |
+| Look step before the harbour test | generated pictures ranked last ("never a target"), so builders treated them as decoration – or copied them | v5.2: rule 9 "two sources, two questions" – sketch for form, approved look picture for look, by kind and density |
 
 ## What to take from it
 

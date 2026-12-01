@@ -335,12 +335,19 @@ def markdown(d, cur, scene_name, folder, base, prev_folder, pkg=None, recipe=Non
 def write(cur, folder, scene_name):
     """Write review.md into the round (cur: brief.json data of this round); an older package in the brief folder is
     renewed in the process (brief_v4.update_package, 2026-11-16). -> file name."""
-    from . import brief_v4, recipes
+    from . import brief_v4, kit_harvest, recipes
     base = base_of(folder)
     prev, prev_folder = previous(base, skip=folder)
     d = delta(prev, cur)
+    own = brief_v4.recipe_of(base)  # what the runs taught the kits goes into the recipe first (kit_harvest, 2026-11-26)
+    if own:
+        kit_harvest.register(base, brief_v4.work_dir(base), own.id)
+    harvested = kit_harvest.harvest_all(own).get(os.path.abspath(base), []) if own else []
     pkg = brief_v4.update_package(base, scene_name)
     with open(os.path.join(folder, ROUND_FILE), "w", encoding="utf-8") as fh:
         recipe = brief_v4.recipe_of(base) or recipes.Missing(recipes.read_lock(base))  # never another recipe's words
         fh.write(markdown(d, cur, scene_name, folder, base, prev_folder, pkg, recipe))
+        kits = kit_harvest.markdown(harvested) + kit_harvest.merge_markdown((pkg or {}).get("merge", ()))
+        if kits:
+            fh.write("\n" + kits)
     return ROUND_FILE

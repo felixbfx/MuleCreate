@@ -1,19 +1,24 @@
-"""Selection: click, double click, selection in undo, speed of the double click on surfaces."""
+"""Selection: click, double click, selection and undo (selecting is no undo step), speed of the double click on
+surfaces."""
 import time
 
 import numpy as np
 
+from sketch_machine.core import read
+from tests import core_build as ka
 from tests.harness import H, Qt, line
 
 
+def _line(h, oid, pts, **more):
+    """A line in the object oid -> core_build.Ref (reads the core on every access)."""
+    return ka.Ref(h, oid, ka.line(h, oid, pts, **more))
+
+
 def _three_lines(h: H):
-    sc = h.sc
-    sc.new_stroke()
-    out = []
-    for k in range(3):
-        sc.add_curve(line([k, 0, 0], [k, 0, 2], 10), sc.planes[0].id)
-        out.append(sc.curves[-1])
-    h.v._changed()
+    oid = ka.object(h)
+    plane = read.planes(h.sc.core)[0].id
+    out = [_line(h, oid, line([k, 0, 0], [k, 0, 2], 10), plane=plane) for k in range(3)]
+    ka.done(h)
     h.camera([1, 0, 1], 6, [0, 1, 0.01])
     return out
 
@@ -33,67 +38,49 @@ def test_click_and_shift_click(h: H):
     assert _edge_ids(h) == [lines[1].id]
 
 
-def test_selection_in_undo(h: H):
-    lines = _three_lines(h)
-    h.edit_mode("edge")
-    h.click(h.scr(lines[0].points[5]))
-    a = _edge_ids(h)
-    h.click(h.scr(lines[1].points[5]))
-    b = _edge_ids(h)
-    h.key(Qt.Key_Z, Qt.ControlModifier)
-    assert _edge_ids(h) == a, "undo restores the previous selection"
-    h.key(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
-    assert _edge_ids(h) == b, "redo restores the selection"
-
-
-def test_undo_of_an_operation_brings_the_selection_back(h: H):
+def test_undo_of_an_operation_brings_the_line_back(h: H):
+    """Delete a selected line, Ctrl+Z: the line is back. The selection is operating state, not part of the history
+    (decision 4c: no undo step, also not restored with an operation)."""
     lines = _three_lines(h)
     h.edit_mode("edge")
     h.click(h.scr(lines[1].points[5]))
-    before = _edge_ids(h)
+    assert _edge_ids(h) == [lines[1].id]
     h.key(Qt.Key_Delete)
-    assert len(h.curves()) == 2
+    assert len(h.curves()) == 2 and not h.v.edge_selection
     h.key(Qt.Key_Z, Qt.ControlModifier)
-    assert len(h.curves()) == 3 and _edge_ids(h) == before
+    assert len(h.curves()) == 3 and read.line(h.sc.core, lines[1].id) is not None
+    assert all(read.line(h.sc.core, r[2]) is not None for r in h.v.edge_selection), "no stale selection"
 
 
 def test_selection_clicks_do_not_push_out_work(h: H):
-    import sketch_machine.scene as S
+    """Selecting is no undo step: 60 clicks leave the history as it was (decision 4c) – nothing pushes out work."""
     lines = _three_lines(h)
     h.edit_mode("edge")
-    for _ in range(5):
-        h.sc.checkpoint()
-    old = S.UNDO_LIMIT
-    S.UNDO_LIMIT = 5
-    try:
-        for k in range(60):
-            h.click(h.scr(lines[k % 3].points[5]))
-        geo = sum(1 for e in h.sc._undo if type(e).__name__ != "_Selection")
-    finally:
-        S.UNDO_LIMIT = old
-    assert geo == 5, geo
+    undo = len(h.sc.core._undo)
+    for k in range(60):
+        h.click(h.scr(lines[k % 3].points[5]))
+    assert len(h.sc.core._undo) == undo, len(h.sc.core._undo) - undo
 
 
 def test_double_click_on_surface_fast(h: H):
     """Curve surface with a dense net, plus a lot of bound net of a neighboring surface nearby (as in the
     Skyscraper, where a double click took 59 s)."""
-    sc = h.sc
-    sc.new_stroke()
+    oid = ka.object(h)
     t = np.linspace(0, 1, 16)
     sides = [np.stack([t * 4, 0.6 * np.sin(t * np.pi), t * 0], 1),
              np.stack([np.full_like(t, 4), 0.6 * np.sin(t * np.pi), t * 4], 1),
              np.stack([4 - t * 4, 0.6 * np.sin(t * np.pi), np.full_like(t, 4)], 1),
              np.stack([t * 0, 0.6 * np.sin(t * np.pi), 4 - t * 4], 1)]
-    curves = []
-    for s in sides:
-        sc.add_curve(s, None)
-        curves.append(sc.curves[-1])
-    h.v.edge_selection = [("line", sc.strokes[0].id, c.id) for c in curves]
-    h.v.do_patch()
-    patch = sc.surfaces[-1]
-    sc.create_fill([(c, False) for c in curves])
-    verts = patch.fill_mesh()[0]
-    h.v._changed()
+    lids = [ka.line(h, oid, sd) for sd in sides]
+    ka.done(h)
+    h.v.set_select_mode(True)
+    h.v.ws.component = "edge"
+    h.v.edge_selection = [("line", oid, i) for i in lids]
+    patch = h.v.do_patch()
+    ka.fill_surface(h, oid, lids)
+    ka.done(h)
+    o, fl = read.find(h.sc.core, patch)
+    verts = np.asarray(read.net_world(o, fl)[0])
     h.frame(verts, back=[0.2, 0.9, 0.3])
     h.edit_mode("face")
     centre = verts[np.argmin(np.linalg.norm(verts - verts.mean(axis=0), axis=1))]
@@ -109,50 +96,38 @@ def _ids(h: H):
 
 
 def test_l_shift_l_only_via_point_ids(h: H):
-    """L: connected within its own object; Shift+L: also across object boundaries; never via position – an end that lies
-    only just next to a line on the screen (gap) does not count (before: 12 px screen proximity)."""
-    sc = h.sc
-    a = sc.new_stroke()
+    """L: connected within the own object; never through the transform – an end that is only just beside a line on the screen
+    (a gap) does not count (before: 12 px screen proximity). Shift+L used to reach across object boundaries; with the
+    object islands there is no connection there any more – the line of another object at the same location does not come along."""
+    a = ka.object(h)
     square = [([0, 0, 0], [1, 0, 0]), ([1, 0, 0], [1, 0, 1]), ([1, 0, 1], [0, 0, 1]), ([0, 0, 1], [0, 0, 0])]
-    own = []
-    for p, q in square:
-        sc.add_curve(line(p, q, 8), None)
-        own.append(sc.curves[-1])
-    h.v._changed()
-    b = sc.new_stroke()
-    sc.add_curve(line([1, 0, 1], [2, 0, 2], 8), None)  # other object, connected at the corner
-    other = sc.curves[-1]
-    sc.new_stroke()
-    sc.add_curve(line([1.01, 0, 0], [2, 0, -1], 8), None)  # gap: only nearby
-    near = sc.curves[-1]
-    h.v._changed()
+    own = [_line(h, a, line(p, q, 8)) for p, q in square]
+    b = ka.object(h)
+    other = _line(h, b, line([1, 0, 1], [2, 0, 2], 8))  # other object, connected at the corner
+    near = _line(h, ka.object(h), line([1.01, 0, 0], [2, 0, -1], 8))  # gap: only nearby
+    ka.done(h)
     h.camera([1, 0, 0.5], 12, [0.0, 1.0, 0.02])  # far away: the gap is < 12 px on the screen
     h.edit_mode("edge")
-    start = ("line", a.id, own[0].id)
+    start = ("line", a, own[0].id)
     h.v.edge_selection = [start]
     h.v.select_linked("object")
     assert _ids(h) == {c.id for c in own}, "L: exactly its own connected square"
     h.v.edge_selection = [start]
     h.v.select_linked("all")
-    assert _ids(h) == {c.id for c in own} | {other.id}, "Shift+L: plus the connected line in the other object"
-    assert near.id not in _ids(h) and b.id != near.id
+    assert _ids(h) == {c.id for c in own}, "Shift+L: the line in the other object lies only at the corner, it is not connected"
+    assert near.id not in _ids(h) and other.id not in _ids(h)
 
 
 def test_ctrl_l_loop_by_net_flow(h: H):
     """Ctrl+L: straight on at crossings (4 edges), ends at T-junctions (3)."""
-    sc = h.sc
-    sc.new_stroke()
-    row = []
-    for x in range(3):
-        sc.add_curve(line([x, 0, 1], [x + 1, 0, 1], 8), None)
-        row.append(sc.curves[-1])
+    st = ka.object(h)
+    row = [_line(h, st, line([x, 0, 1], [x + 1, 0, 1], 8)) for x in range(3)]
     for x in range(4):  # vertical lines in two pieces, butting against the row
         for z0, z1 in ((0, 1), (1, 2)):
-            sc.add_curve(line([x, 0, z0], [x, 0, z1], 8), None)
-    h.v._changed()
+            ka.line(h, st, line([x, 0, z0], [x, 0, z1], 8))
+    ka.done(h)
     h.edit_mode("edge")
-    st = sc.strokes[-1]
-    h.v.edge_selection = [("line", st.id, row[1].id)]
+    h.v.edge_selection = [("line", st, row[1].id)]
     h.key(Qt.Key_L, Qt.ControlModifier)  # via the keyboard like the artist (used to do nothing)
     assert _ids(h) == {c.id for c in row}, f"loop: the whole row, nothing vertical ({len(_ids(h))} lines)"
 
@@ -160,15 +135,13 @@ def test_ctrl_l_loop_by_net_flow(h: H):
 def test_double_click_loop_without_screen_proximity(h: H):
     """Double-click loop takes only truly connected lines: an open square with a gap that is smaller than
     12 px on the screen gives no loop across the gap."""
-    sc = h.sc
-    st = sc.new_stroke()
+    st = ka.object(h)
     pts = [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1], [0, 0, 0.01]]
-    for p, q in zip(pts[:-1], pts[1:]):
-        sc.add_curve(line(p, q, 8), None)
-    h.v._changed()
+    lines = [_line(h, st, line(p, q, 8)) for p, q in zip(pts[:-1], pts[1:])]
+    ka.done(h)
     h.camera([0.5, 0, 0.5], 12, [0.0, 1.0, 0.02])
     h.edit_mode("edge")
-    first = sc.curves[-4]
+    first = lines[-4]
     h.v.select_loop(h.scrf(first.points[4]), "replace")
     assert _ids(h) == {first.id}, f"no loop across the gap ({len(_ids(h))} lines selected)"
 
@@ -178,23 +151,22 @@ def test_double_click_surface_marks_stroke_object_in_outliner(h: H):
     they belong to."""
     from sketch_machine.outliner import ID_ROLE
     from PySide6.QtWidgets import QTreeWidgetItemIterator
-    sc = h.sc
-    st = sc.new_stroke()
+    st = ka.object(h)
     pts = [[0, 0, 0], [2, 0, 0], [2, 0, 2], [0, 0, 2], [0, 0, 0]]
-    for p, q in zip(pts[:-1], pts[1:]):
-        sc.add_curve(line(p, q, 8), None)
-    h.v.edge_selection = [("line", st.id, c.id) for c in st.curves]
+    lines = [_line(h, st, line(p, q, 8)) for p, q in zip(pts[:-1], pts[1:])]
+    ka.done(h)
+    h.v.edge_selection = [("line", st, c.id) for c in lines]
     h.v.do_patch()
     h.v._changed()
     h.camera([1, 0, 1], 5, [0.1, 1.0, 0.1])
     h.edit_mode("edge")
     h.dclick(h.scr([1.0, 0.0, 1.0]))
     h.pump(0.05)
-    assert {r[2] for r in h.v.edge_selection} == {c.id for c in st.curves}, "the four border lines selected"
+    assert {r[2] for r in h.v.edge_selection} == {c.id for c in lines}, "the four border lines selected"
     marked = set()
     it = QTreeWidgetItemIterator(h.w.outliner)
     while it.value() is not None:
         if it.value().isSelected():
             marked.add(it.value().data(0, ID_ROLE))
         it += 1
-    assert st.id in marked, "outliner marks the stroke object of the selected lines"
+    assert st in marked, "outliner marks the stroke object of the selected lines"

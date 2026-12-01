@@ -1,0 +1,19 @@
+{
+ "verts": 840,
+ "faces": 800,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "4": 760,
+  "b3": 80
+ },
+ "poles": 0,
+ "poles_by_valence": {},
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [],
+ "pass": true,
+ "note": "panel seam as an edge loop following a slanted curve"
+}

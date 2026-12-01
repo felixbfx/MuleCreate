@@ -42,17 +42,28 @@ os._exit(0)
 """
 
 
-def test_every_text_has_an_english_version(h: H):
-    from sketch_machine.i18n_en import EN
+# German texts with one more placeholder than the English source: the plural ending (Punkt{1}); their call sites
+# pass it as an extra argument, which the English text ignores
+PLURAL_SUFFIX = {"{0} point(s)", "Line width × {0} – {1} line(s)"}
+
+
+def test_every_text_has_a_german_version(h: H):
+    """English is the source text; every tr() literal has its German entry in i18n_de.DE, with the same placeholders."""
+    from sketch_machine.i18n_de import DE
+    from sketch_machine.i18n import EN as EN_OF_DE
     missing = []
     for path in (ROOT / "sketch_machine").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "tr" and node.args \
                     and isinstance(node.args[0], ast.Constant):
                 text = node.args[0].value
-                if text not in EN:
+                if "legacy_1_6" in path.parts:  # the frozen reader keeps its German sources: found the other way round
+                    if text not in EN_OF_DE and text not in DE:
+                        missing.append(f"{path.name}:{node.lineno} (frozen, German) {text[:60]}")
+                    continue
+                if text not in DE:
                     missing.append(f"{path.name}:{node.lineno} {text[:60]}")
-                elif set(re.findall(r"\{\d+", EN[text])) - set(re.findall(r"\{\d+", text)):
+                elif set(re.findall(r"\{\d+", text)) != set(re.findall(r"\{\d+", DE[text]))                         and text not in PLURAL_SUFFIX:
                     missing.append(f"{path.name}:{node.lineno} placeholder: {text[:60]}")
     assert not missing, "\n".join(missing[:30])
 
@@ -84,7 +95,7 @@ def test_first_start_is_english(h: H):
         if env is not None:
             os.environ["MULE_LANG"] = env
         settings.setValue("language", saved if saved is not None else "de")
-    assert i18n.EN["Zeichnen"] == "Draw"
+    assert i18n.DE["Draw"] == "Zeichnen" and i18n.EN["Zeichnen"] == "Draw"
 
 
 def test_manual_exists_line_for_line_in_english(h: H):
@@ -107,31 +118,29 @@ def test_manual_opens_at_the_mode_in_english(h: H):
     assert "@@Notes|Mule Create – Manual" in done.stdout, done.stdout[-200:] + done.stderr[-800:]
 
 
-def test_language_menu_selects_exactly_one_language(h: H):
-    """Feedback from the studio: clicking English set a second check mark, unchecking German saved German
-    again. Now exactly one check mark; whatever was chosen last applies at the next start."""
-    from sketch_machine import app as app_module, i18n
-    window = h.v.window()
-    view = next(a.menu() for a in window.menuBar().actions() if a.menu() and a.menu().actions()
-                and any(x.menu() and x.menu().title() == "Sprache / Language" for x in a.menu().actions()))
-    menu = next(x.menu() for x in view.actions() if x.menu() and x.menu().title() == "Sprache / Language")
-    german, english = menu.actions()
+def test_language_choice_in_the_preferences(h: H):
+    """Feedback from the studio: the language menu once set two check marks. Since 30.11. the language is a choice in
+    Preferences → Interface (one combo box: exactly one language); whatever was chosen last applies at the next start,
+    and Mule says so once per change."""
+    from sketch_machine import app as app_module, i18n, prefs
+    win = h.w.open_settings(prefs.INTERFACE)
+    combo = win.rows["language"][1]
     shown = []
     original = app_module.QMessageBox.information
     app_module.QMessageBox.information = lambda *a: shown.append(a)
     try:
         i18n.set_language("de")
-        german.setChecked(True)
-        english.trigger()
-        assert english.isChecked() and not german.isChecked(), "exactly one check mark"
+        shown.clear()
+        assert combo.currentData() == "de"
+        combo.setCurrentIndex(combo.findData("en"))
         assert i18n.saved_language() == "en" and len(shown) == 1, "saved, notice about the restart"
-        german.trigger()
-        assert german.isChecked() and not english.isChecked()
+        combo.setCurrentIndex(combo.findData("de"))
         assert i18n.saved_language() == "de"
-        english.trigger()
+        combo.setCurrentIndex(combo.findData("en"))
         assert i18n.saved_language() == "en", "the one chosen last applies"
         if not os.environ.get("MULE_LANG"):
             assert i18n._load() == "en", "English at the next start"
     finally:
         app_module.QMessageBox.information = original
         i18n.set_language("de")
+        win.close()

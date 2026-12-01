@@ -24,7 +24,9 @@ rebuilds the object in Houdini or Blender. While Mule is open, the AI can also l
 local MCP server.
 
 **Status: Alpha.** Expect bugs. The Windows package is tested; Linux runs from source and is hardly tested;
-macOS is not tested. Scene files may change between alpha versions.
+macOS is not tested. Scene files may change between alpha versions. Alpha 2 opens scenes from Alpha 1 and converts
+them once; saving writes a new file (`<name>_kern.mule`) next to the old one, which Alpha 1 can still open – Alpha 1
+cannot open the new files.
 
 ## What you can do
 
@@ -32,6 +34,9 @@ macOS is not tested. Scene files may change between alpha versions.
   freely in space. Holding still at the end of a stroke makes a straight line or a clean shape.
 - **Edit** points, edges and surfaces; build fill surfaces, curve surfaces, lofts and extrusions that follow their
   lines; group with nulls, mirror with symmetry, repeat with arrays.
+- **Objects** are units of their own: lines connect only inside their object, everything else is backdrop you can
+  draw on without touching it. Moving, rotating and scaling a whole object sets its position; instances share one
+  geometry.
 - **Notes**: headings in space with leader lines to the parts they mean; each note has a board (like PureRef) for
   text, pictures, videos, sketches and arrows. Screenshots can become hero cameras for the AI.
 - **Review**: walk through the scene and talk your feedback; Mule records voice, camera and pointer, and the AI
@@ -71,22 +76,23 @@ with [uv](https://docs.astral.sh/uv/) (internet needed once; the system Python i
 "Could not load the Qt platform plugin xcb", install `libxcb-cursor0`; under Wayland try `QT_QPA_PLATFORM=xcb ./start.sh`.
 
 Mule needs a graphics card with **OpenGL 3.3**. The interface is available in English and German:
-View → Sprache / Language, then restart.
+Edit → Preferences… → Interface → Language, then restart. Every shortcut can be changed under Preferences → Keymap.
 
 Mule has no installer and writes nothing into its program folder. Your data go to `%APPDATA%\Mule` (recipes,
-reviews, optional speech recognition), the settings to the registry, backups next to your scenes. Help → **Where
+keyboard presets, reviews, optional speech recognition), the settings to the registry, backups next to your scenes. Help → **Where
 Mule keeps its files …** lists all of it; the [guide](GUIDE.md#where-mule-keeps-its-files) says how to remove Mule
 completely.
 
 ## Working with an AI
 
 1. Sketch, and write notes where something matters.
-2. **File → Export Sketch Brief** (`Ctrl+E`): write the task in one sentence and choose a folder.
-3. Start Claude Code or Codex **in that brief folder**. The folder contains the rules and the MCP entry; the AI
-   asks about whatever your notes leave open, then builds.
+2. **Brief → Export Sketch Brief** (`Ctrl+E`): write the task in one sentence and choose a folder. The default
+   recipe, **Mule Default**, is a light brief: it says what is built, not how.
+3. Start your AI assistant (Claude Code, Codex, Gemini …) **in that brief folder**. The folder contains a short
+   contract and the MCP entry; the AI asks about whatever your notes leave open, then builds.
 
-The MCP server runs while Mule is open, at `http://127.0.0.1:8770/mcp` (this computer only). To use it from another
-project, register it once:
+The MCP server runs while Mule is open, at `http://127.0.0.1:8770/mcp` (this computer only); **Brief → AI Assistant
+Connection …** shows the address and copies it. To use it from another project, register it once:
 
 ```
 claude mcp add --transport http sketch_machine http://127.0.0.1:8770/mcp
@@ -100,7 +106,8 @@ url = "http://127.0.0.1:8770/mcp"
 ```
 
 Review transcripts use [faster-whisper](https://github.com/SYSTRAN/faster-whisper) locally; Mule sets it up for you
-(Review → Set Up Transcription …, needs a Python 3.10–3.13 from python.org once, about 2–4 GB of downloads).
+(menu of the Review button → Set Up Transcription …, needs a Python 3.10–3.13 from python.org once, about 2–4 GB of
+downloads).
 
 ## Documentation
 
@@ -120,8 +127,8 @@ Review transcripts use [faster-whisper](https://github.com/SYSTRAN/faster-whispe
 
 Tests: `python tests/run.py --core` (fast, no window), `python tests/run.py` (core plus the real program in
 off-screen windows with real mouse events). Details in `tests/README.md`. The code layout is described in
-`AI_HANDBOOK.md`, chapter "Source code". Some test names and the German UI strings (which are also the keys of the
-English translation in `sketch_machine/i18n_en.py`) stay German.
+`AI_HANDBOOK.md`, chapter "Source code". UI strings in the code are English; the German interface comes from
+`sketch_machine/i18n_de.py`. Some comments are still German.
 
 Internally the package, settings, scene format and MCP server are still called "Sketch Machine" / `sketch_machine`.
 

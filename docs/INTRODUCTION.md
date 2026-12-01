@@ -66,7 +66,7 @@ In Draw mode pen and brush make lines – the construction. In Paint mode they l
 - **1** Paint mode (S): pen and brush lay down paint instead of lines
 - Lines: editable – they snap, weld and build surfaces
 - Paint: flat on the surface, like colour – not selectable, only the eraser cuts it
-- Paint follows its surface (lofts, fill surfaces); S again: back to lines
+- Paint belongs to the surface under the brush and follows it; S again: back to lines
 
 [← Pen and brush – both draw lines](#2-pen-and-brush--both-draw-lines) · [Contents](#contents) · [Free mode (Q) – drawing without a plane →](#4-free-mode-q--drawing-without-a-plane)
 
@@ -104,7 +104,7 @@ You always draw onto a plane or surface. Space+N creates a new plane exactly whe
 
 - **1** Point at a line or surface and press Space+N: a new plane through that point
 - The plane faces the camera; orbit to see where it stands in space
-- Draw on it like on paper; wheel or [ ]: move it along its normal
+- Draw on it like on paper; [ ] or Shift+wheel: move it along its normal
 - X / Y / Z: back to a ground plane; click a plane to make it the target
 
 [← Straight lines and shapes: hold still](#5-straight-lines-and-shapes-hold-still) · [Contents](#contents) · [Drawing on surfaces: lines shape, paint colours →](#7-drawing-on-surfaces-lines-shape-paint-colours)
@@ -133,6 +133,7 @@ Tab switches to Edit mode. Select what you want to change, then T, R or E shows 
 - **2** Rotate (R)
 - **3** Scale (E) – past the pivot: mirror
 - **4** The gizmo sits on the selection: drag an arrow, ring or square
+- Whole objects scale at their position: line width, surfaces and paint grow along
 - Click selects, Shift adds, Ctrl removes; Ctrl while dragging snaps
 - Points (1) · edges (2) · surfaces (3) choose what you select
 
@@ -209,9 +210,9 @@ Generators work like in Cinema 4D: put objects under a Symmetry or Array null an
 
 ![Groups and generators: Symmetry](handbook/14_symmetry.png)
 
-- **1** Objects → Symmetry: a generator null; the selected objects go under it
+- **1** Object → Symmetry: a generator null; the selected objects go under it
 - Draw one half – the other half appears live and updates while you draw
-- Alt+G: plain group (null); Objects → Array: copies on a circle, line or path
+- Alt+G: plain group (null); Object → Array: copies on a circle, line or path
 - Alt+C (Convert): turns the generator into real lines
 
 [← Delete points (point mode)](#13-delete-points-point-mode) · [Contents](#contents) · [Notes (N) and the note board →](#15-notes-n-and-the-note-board)
@@ -252,10 +253,10 @@ The Sketch Brief is the hand-over to the AI: a folder with pictures, notes, the 
 
 - **1** The task in one sentence
 - **2** Hints that apply only to this export
-- **3** Discuss only – nothing gets built
-- **4** Brief recipe: the way of working – Mule Default or your own (…)
-- **5** Autoprompt: a ready sentence for the AI chat lands on the clipboard
-- Then choose a folder; start Claude Code or Codex in that brief folder
+- **3** Builds on: a review round for a chat that is already working
+- **4** Brief recipe with one line on what the brief is – Mule Default, Mule Image (look pictures first) or your own (…)
+- **5** Autoprompt: a ready sentence for the AI chat lands on the clipboard (its text folded below)
+- Then choose a folder; start your AI assistant (Claude Code, Codex …) in that brief folder
 
 [← Hero camera](#16-hero-camera) · [Contents](#contents) · [Review: talk your feedback →](#18-review-talk-your-feedback)
 
@@ -267,7 +268,7 @@ Walk through the scene and talk, like in a review session. Mule records your voi
 
 - **1** While recording, a click sets a numbered marker exactly there
 - **2** Mark tool (on at the start) – off: work normally, the recording goes on
-- Review → Start Review: voice, camera and pointer are recorded
+- Brief → Start Review: voice, camera and pointer are recorded
 - Send Review: transcribes and puts a sentence on the clipboard
 - Paste it into the AI chat yourself (Ctrl+V) – nothing is sent automatically
 - The AI then writes draft notes at the marked parts; you accept them

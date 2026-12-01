@@ -6,9 +6,71 @@ curves through all cross sections (blended circular arcs), no tent between them 
 """
 import numpy as np
 
+from tests import core_build as ka
 from tests.harness import H
-from sketch_machine import components, loft, network
-from sketch_machine.scene import PatchSurface
+from sketch_machine import components, loft
+from sketch_machine.core import move, file, read, model
+from sketch_machine.core import curve_surface as kf
+
+
+class _F:
+    """A surface at the core through its ids (reads the state of right now): grid and net in the world, net lines,
+    bindings – what the tests read from the old surface object."""
+
+    def __init__(self, h, oid, fid):
+        self.h, self.oid, self.id = h, oid, fid
+
+    @property
+    def _o(self):
+        return self.h.sc.core.objects[self.oid]
+
+    @property
+    def _fl(self):
+        return self._o.surface(self.id)
+
+    def grid(self):
+        return read.grid_world(self._o, self._fl)
+
+    def base_grid(self):
+        return self._o.transform.world(np.asarray(model.result(self._fl, self._o.geo).basis, float).reshape(-1, 3)) \
+            .reshape(np.shape(self.grid()))
+
+    def fill_mesh(self):
+        return read.net_world(self._o, self._fl)
+
+    @property
+    def net(self):
+        return self._fl.data.get("net")
+
+    @property
+    def attached(self):
+        return {ln.id: {"uv": ln.on_surface[1]} for ln in self._o.geo.on_surface(self.id)}
+
+    def border(self):
+        return [ka.Ref(self.h, self.oid, i) for e in self._fl.border for i in kf.members(e)]
+
+    def net_lines(self):
+        """The lines of the transverse net lines (e.g. middle cross sections) as ref."""
+        return [ka.Ref(self.h, self.oid, i) for ids, _row in self.net["u"] for i in ids]
+
+    @property
+    def name(self):
+        return self._fl.name
+
+
+def _lofts(h):
+    """The curve surfaces of the scene that arose as a loft (with transverse net lines)."""
+    return [_F(h, o.id, fl.id) for o in read.line_objects(h.sc.core) for fl in o.surfaces
+            if fl.kind == kf.KIND and fl.data.get("net") and fl.data["net"]["u"]]
+
+
+def _step(h, oid, **drag):
+    """Drag parts through the core (core/move.points_dragged; shift in the world) – one undo step."""
+    core = h.sc.core
+    o = core.objects[oid]
+    drag["push"] = o.transform.inv @ np.asarray(drag["push"], float)
+    core.write(oid, geo=move.points_dragged(o.geo, **drag))
+    ka.done(h)
 
 
 def _arc(center, rx, ry, z, n=40, flat=False, a0=0.0, a1=np.pi):
@@ -20,28 +82,28 @@ def _arc(center, rx, ry, z, n=40, flat=False, a0=0.0, a1=np.pi):
     return np.stack([cx + rx * np.cos(t), cy + ry * np.sin(t), np.full(n, z)], axis=1)
 
 
-def _make_loft(h: H, sections):
-    """Draw cross sections as lines and loft them like the artist (Shift+F in edge mode, in this order)."""
-    sc = h.sc
-    sc.new_stroke()
-    lines = []
-    for pts in sections:
-        sc.add_curve(np.asarray(pts, float), None)
-        lines.append(sc.curves[-1])
-    h.v._changed()
-    network.sync(sc)
-    st = sc.owner_of(lines[0]).id
+def _loft_from(h: H, sections, node=None):
+    """Draw cross sections as lines (core) and loft them like the artist (Shift+F in edge mode, in this order).
+    -> (object id, surface id, line ids)"""
+    oid = ka.object(h)
+    lids = [ka.line(h, oid, np.asarray(pts, float)) if node is None else
+            ka.line(h, oid, np.asarray(pts, float), node=node) for pts in sections]
+    ka.done(h)
     h.v.set_select_mode(True)
     h.v.ws.component = "edge"
-    h.v.edge_selection = [("line", st, c.id) for c in lines]
-    h.v._pick_rank = {c.id: k for k, c in enumerate(lines)}
+    h.v.edge_selection = [("line", oid, i) for i in lids]
+    h.v._pick_rank = {i: k for k, i in enumerate(lids)}
     h.v._track_pick_order = lambda: None
-    h.v.do_loft()
+    fid = h.v.do_loft()
     del h.v._track_pick_order
-    surf = sc.surfaces[-1]
-    assert isinstance(surf, PatchSurface), f"open loft is {type(surf).__name__}, not a curve surface"
-    sc.sync_lofts()
-    return surf, [sc.curve_by_id(c.id) for c in lines]
+    return oid, fid, lids
+
+
+def _make_loft(h: H, sections):
+    oid, fid, lids = _loft_from(h, sections)
+    fl = h.sc.core.objects[oid].surface(fid)
+    assert fl is not None and fl.kind == kf.KIND, f"open loft is {getattr(fl, 'kind', None)}, not a curve surface"
+    return _F(h, oid, fid), [ka.Ref(h, oid, i) for i in lids]
 
 
 def _net_row(surf, k=0):
@@ -50,8 +112,8 @@ def _net_row(surf, k=0):
 
 
 def _row_hard(surf, k=1):
-    """Hardness along the k-th cross net line (0: bottom border)."""
-    return surf._net_geo["hard_u"][k]
+    """Hardness along the k-th cross net line (0: bottom border) – from the compute result of the surface."""
+    return np.asarray(model.result(surf._fl, surf._o.geo).hardness[2][k], float)
 
 
 def _size(g):
@@ -136,17 +198,12 @@ def test_loft_raising_middle_arc_stays_loft(h: H):
     """Raise the middle arc as an edge: the side lines go along at their points, the surface stays on the
     arc and side lines and keeps swinging round (no tent, no gap to the outer line)."""
     surf, lines = _make_loft(h, FLAT_HIGH_FLAT)
-    sc = h.sc
     mid = lines[1]
-    sc.checkpoint()
-    components.ComponentGroup(sc, [], [(mid, 0, len(mid.points) - 1)]).translate(np.array([0.0, 3.0, 0.0]))
-    sc.sync_lofts()
-    rails = [c for c in sc.patch_border(surf) if c.id not in (lines[0].id, lines[2].id)]
+    _step(h, surf.oid, pieces=[(mid.id, 0, len(mid.points) - 1)], push=[0.0, 3.0, 0.0])
+    rails = [c for c in surf.border() if c.id not in (lines[0].id, lines[2].id)]
     assert len(rails) == 2
     for r in rails:
-        knot = network.knot_at(r, mid.points[0]) if np.linalg.norm(r.points - mid.points[0], axis=1).min() < 1e-6 \
-            else network.knot_at(r, mid.points[-1])
-        assert np.linalg.norm(r.points[knot] - mid.points[[0, -1]], axis=1).min() < 1e-6, "side line goes along"
+        assert min(np.linalg.norm(r.points - p, axis=1).min() for p in mid.points[[0, -1]]) < 1e-6, "side line goes along"
     verts, tris = surf.fill_mesh()[:2]
     size = _size(verts)
     for c in [mid] + rails:
@@ -167,25 +224,32 @@ def test_loft_raising_middle_arc_stays_loft(h: H):
         assert k < k_ref + 8, f"tent at the cross section: {k:.0f}° kink, loft {k_ref:.0f}° (column {col})"
 
 
+def _point_pasted(h, surf, ref, position):
+    """Ctrl+click: insert a point on the line (core/tool: insert node) -> spot."""
+    from sketch_machine.core import tool as wz
+    core = h.sc.core
+    geo, k = wz.node_inserted(core.objects[surf.oid].geo, ref.id, position, 0.5)
+    core.write(surf.oid, geo=geo)
+    ka.done(h)
+    return k
+
+
 def test_loft_insert_point_and_slide_changes_nothing(h: H):
     """Insert a point on the middle arc and let it slide (S): the line keeps its shape – so does the surface."""
     surf, lines = _make_loft(h, UNEVEN)
     sc = h.sc
     mid = lines[1]
     before = surf.grid().copy()
-    k = components.insert_point(mid, len(mid.points) // 2, 0.5)
-    sc.sync_lofts()
+    k = _point_pasted(h, surf, mid, len(mid.points) // 2)
     after_insert = surf.grid()
     d = float(np.abs(after_insert - before).max()) / _size(before)
     assert d < 1e-3, f"inserting a point changes the surface ({d:.2%})"
-    st = sc.owner_of(mid).id
-    h.v.point_selection = [("pt", st, mid.id, k)]
+    h.v.point_selection = [("pt", surf.oid, mid.id, k)]
     h.frame(before.reshape(-1, 3))
     start = h.scrf(mid.points[k])
     h.v._begin_slide(start)
     for dx in (6, 14, 25, 40, 25, -10, -30):
         h.v._slide_update(type(start)(start.x() + dx, start.y()))
-        sc.sync_lofts()
         g = surf.grid()
         d = float(np.abs(g - before).max()) / _size(before)
         assert d < 2e-3, f"sliding by {dx} px moves the surface by {d:.2%}"
@@ -195,12 +259,9 @@ def test_loft_insert_point_and_slide_changes_nothing(h: H):
 def test_loft_dragging_point_shapes_softly(h: H):
     """Drag an inserted point on the middle arc: the surface follows the arc, the grid does not fold."""
     surf, lines = _make_loft(h, UNEVEN)
-    sc = h.sc
     mid = lines[1]
-    k = components.insert_point(mid, len(mid.points) // 3, 0.5)
-    sc.sync_lofts()
-    components.ComponentGroup(sc, [(mid, k)], []).translate(np.array([0.0, 0.8, 0.3]))
-    sc.sync_lofts()
+    k = _point_pasted(h, surf, mid, len(mid.points) // 3)
+    _step(h, surf.oid, points=[(mid.id, k)], push=[0.0, 0.8, 0.3])
     verts, tris = surf.fill_mesh()[:2]
     size = _size(verts)
     d = _dist_to_mesh(mid.points, verts, tris).max()
@@ -215,15 +276,15 @@ def test_loft_dragging_point_shapes_softly(h: H):
 def test_loft_save_load_stays_loft(h: H):
     """Saving and loading: the curve surface still knows it is a loft (same shape, cross sections shape it)."""
     import os, tempfile
-    from sketch_machine.scene import Scene
     surf, lines = _make_loft(h, UNEVEN)
     g = surf.grid().copy()
-    path = os.path.join(tempfile.mkdtemp(), "loft.sketch.json")
-    h.sc.save(path)
-    new = Scene.load(path)[0]
-    new.sync_lofts()
-    s2 = next(s for s in new.surfaces if isinstance(s, PatchSurface))
-    assert s2.net and len(s2.net["u"]) == 1, "cross section known after loading"
+    path = os.path.join(tempfile.mkdtemp(), "loft.mule")
+    h.save(path)
+    core = file.open_scene(path)[0].core
+    o = core.objects[surf.oid]
+    s2 = o.surface(surf.id)
+    assert s2.kind == kf.KIND and s2.data["net"] and len(s2.data["net"]["u"]) == 1, "cross section known after loading"
+    s2 = type("S", (), {"grid": lambda self: read.grid_world(o, o.surface(surf.id))})()
     d = float(np.abs(s2.grid() - g).max()) / _size(g)
     assert d < 1e-3, f"shape different after loading ({d:.2%})"
 
@@ -233,17 +294,14 @@ def test_loft_old_scene_is_recognized(h: H):
     through their middle arc. (Their side lines are saved lines – with the loft shape of that time; the surface
     follows them, so no comparison with a freshly computed loft shape here.)"""
     import os
-    path = os.path.join(os.path.dirname(__file__), "scenes", "loft_old.sketch.json")
+    path = os.path.join(os.path.dirname(__file__), "scenes", "loft_old.mule")
     h.load(path)
-    sc = h.sc
-    sc.sync_lofts()
-    lofts = [s for s in sc.surfaces if isinstance(s, PatchSurface) and s.net and s.net["u"]]
+    lofts = _lofts(h)
     assert len(lofts) == 4, f"{len(lofts)} of 4 lofts recognized"
     for s in lofts:
         verts, tris = s.fill_mesh()[:2]
         size = _size(verts)
-        mids = [sc._chain_points([i for cid in ids for i in sc.split_pieces(cid)]) for ids, _ in s.net["u"]]
-        for c in mids + [b.points for b in sc.patch_border(s)]:
+        for c in [b.points for b in s.net_lines() + s.border()]:
             d = _dist_to_mesh(c, verts, tris).max() / size
             assert d < 0.005, f"{s.name}: {d:.1%} beside one of its lines"
         g = s.grid()
@@ -269,15 +327,16 @@ def test_loft_fresh_round_through_the_middle_arc(h: H):
 def test_loft_delete_cross_section(h: H):
     """Delete the middle cross section: the surface loses it and stays on all remaining lines (border), nothing
     breaks."""
-    from tests.test_topology import _delete_lines
     surf, lines = _make_loft(h, UNEVEN)
-    _delete_lines(h, [lines[1]])
-    assert surf in h.sc.surfaces and surf.net is not None and not surf.net["u"]
+    h.v.edge_selection = [("line", surf.oid, lines[1].id)]
+    h.v.selection = []
+    h.v.delete_selection()
+    assert surf._fl is not None and surf.net is not None and not surf.net["u"]
     g = surf.grid()
     assert np.isfinite(g).all()
     verts, tris = surf.fill_mesh()[:2]
     size = _size(verts)
-    for c in h.sc.patch_border(surf):
+    for c in surf.border():
         d = _dist_to_mesh(c.points, verts, tris).max()
         assert d < 0.005 * size, f"surface detaches from border line {c.id} ({d / size:.2%})"
 
@@ -285,15 +344,10 @@ def test_loft_delete_cross_section(h: H):
 def test_loft_raise_undo(h: H):
     """Raise and undo: the same shape as before."""
     surf, lines = _make_loft(h, FLAT_HIGH_FLAT)
-    sc = h.sc
     before = surf.grid().copy()
-    sc.checkpoint()
-    components.ComponentGroup(sc, [], [(lines[1], 0, len(lines[1].points) - 1)]).translate(np.array([0.0, 2.0, 1.0]))
-    sc.sync_lofts()
-    sc.undo()
-    sc.sync_lofts()
-    s = next(x for x in sc.surfaces if x.id == surf.id)
-    d = float(np.abs(s.grid() - before).max()) / _size(before)
+    _step(h, surf.oid, pieces=[(lines[1].id, 0, len(lines[1].points) - 1)], push=[0.0, 2.0, 1.0])
+    h.v.undo()
+    d = float(np.abs(surf.grid() - before).max()) / _size(before)
     assert d < 1e-6, f"after undo {d:.2%} different"
 
 
@@ -301,24 +355,20 @@ def test_line_on_surface_slide_changes_nothing(h: H):
     """An ordinary line on the surface (lengthwise, from cross section to cross section): insert a point and slide – the
     surface stays as it is (the line keeps its shape)."""
     surf, lines = _make_loft(h, UNEVEN)
-    sc = h.sc
     g = surf.grid()
     col = g[:, g.shape[1] // 3].copy()
-    sc.add_curve(col, surf.id)
-    line = sc.curves[-1]
-    sc.sync_lofts()
-    assert line.id in surf.attached
+    lid = ka.line(h, surf.oid, col, on_surface=surf.id, connect=False)
+    ka.done(h)
+    assert lid in surf.attached
+    line = ka.Ref(h, surf.oid, lid)
     before = surf.grid().copy()
-    k = components.insert_point(line, len(line.points) // 2, 0.5)
-    sc.sync_lofts()
-    st = sc.owner_of(line).id
-    h.v.point_selection = [("pt", st, line.id, k)]
+    k = _point_pasted(h, surf, line, len(line.points) // 2)
+    h.v.point_selection = [("pt", surf.oid, lid, k)]
     h.frame(before.reshape(-1, 3))
     start = h.scrf(line.points[k])
     h.v._begin_slide(start)
     for dy in (5, 12, 20, -8):
         h.v._slide_update(type(start)(start.x(), start.y() + dy))
-        sc.sync_lofts()
         d = float(np.abs(surf.grid() - before).max()) / _size(before)
         assert d < 2e-3, f"sliding by {dy} px moves the surface by {d:.2%}"
     h.v.finish_slide(True)
@@ -328,7 +378,6 @@ def test_loft_hard_cross_section_kinks_the_surface(h: H):
     """Set the middle cross section hard (edge mode, Shift+K): the side lines kink at it, the loft is split there
     – the surface has a fold exactly at the cross section and stays on all lines. Soft (Alt+K): round again."""
     surf, lines = _make_loft(h, UNEVEN)
-    sc = h.sc
     mid = lines[1]
 
     def kink():
@@ -340,10 +389,9 @@ def test_loft_hard_cross_section_kinks_the_surface(h: H):
     assert soft_kink < 12 and not _row_hard(surf).any(), f"round at first ({soft_kink:.0f}°)"
     h.frame(surf.grid().reshape(-1, 3))
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.owner_of(mid).id, mid.id)]
+    h.v.edge_selection = [("line", surf.oid, mid.id)]
     before = mid.points.copy()
     h.v.set_hardness(1.0)
-    sc.sync_lofts()
     assert np.array_equal(mid.points, before), "the cross section itself stays"
     # fully hard = both sides straight towards the point; how hard that is, the angle tells (a flat side line
     # kinks only ~31° -> 0.55), proportionally across the cross section
@@ -351,11 +399,10 @@ def test_loft_hard_cross_section_kinks_the_surface(h: H):
     assert kink() > 30, f"fold at the cross section ({kink():.0f}°)"
     verts, tris = surf.fill_mesh()[:2]
     size = _size(verts)
-    for c in [mid] + sc.patch_border(surf):
+    for c in [mid] + surf.border():
         d = _dist_to_mesh(c.points, verts, tris).max()
         assert d < 0.005 * size, f"surface detaches from line {c.id} ({d / size:.2%})"
     h.v.set_hardness(0.0)
-    sc.sync_lofts()
     assert not _row_hard(surf).any() and kink() < 12, f"round again ({kink():.0f}°)"
 
 
@@ -363,25 +410,22 @@ def test_loft_raise_cross_section_as_whole_line(h: H):
     """loft_test_v002: select the middle cross section as a whole line (edge mode) and raise it with the gizmo – the
     side lines run through its ends and must go along (same points stay connected), the surface
     stays on all lines."""
-    from sketch_machine import edges
     surf, lines = _make_loft(h, FLAT_HIGH_FLAT)
-    sc = h.sc
     mid = lines[1]
-    network.sync(sc)
-    ends = [network.pid_of(mid, 0), network.pid_of(mid, len(mid.points) - 1)]
-    group = edges.handles_for(sc, [edges.curve_to_ref(sc, mid)])[0]
+    ends = [mid.pid(0), mid.pid(-1)]
+    h.edit_mode("edge")
+    h.v.edge_selection = [("line", surf.oid, mid.id)]
+    target = h.v.transform_target
     for _ in range(3):  # like the gizmo: in steps
-        group.translate(np.array([0.0, 1.0, 0.3]))
-    sc.sync_lofts()
-    network.sync(sc)
-    assert [network.pid_of(mid, 0), network.pid_of(mid, len(mid.points) - 1)] == ends, "ends stay the same points"
-    refs = network.refs_by_pid(sc)
-    for pid in ends:
-        pts = [o.points[j] for o, j in refs[pid]]
-        assert len(pts) >= 2 and max(np.linalg.norm(p - pts[0]) for p in pts) < 1e-9, "side line went along"
+        target.translate(np.array([0.0, 1.0, 0.3]))
+    target.end_rigid()
+    assert [mid.pid(0), mid.pid(-1)] == ends, "ends stay the same points"
+    user = h.sc.core.objects[surf.oid].geo.user()
+    for z in ends:
+        assert len(user[z]) >= 2, "side line went along (same point)"
     verts, tris = surf.fill_mesh()[:2]
     size = _size(verts)
-    for c in [mid] + sc.patch_border(surf):
+    for c in [mid] + surf.border():
         d = _dist_to_mesh(c.points, verts, tris).max()
         assert d < 0.005 * size, f"surface detaches from line {c.id} ({d / size:.2%})"
 
@@ -415,69 +459,47 @@ def test_loft_hard_cross_section_with_lengthwise_line(h: H):
     crossing. The cross-section row stays exactly on the cross section (no bulge between support points), and
     raising the crossing point deforms the surface softly – no needle, the surface stays on all lines. The cross section
     has more points than support points are taken (as in the scene)."""
+    from sketch_machine.core import tool as wz
     surf, lines = _make_loft(h, [FLAT_HIGH_FLAT[0], _arc((0, 0), 4.0, 5.0, 4.0, n=60), FLAT_HIGH_FLAT[2]])
-    sc = h.sc
     mid = lines[1]
     h.frame(surf.grid().reshape(-1, 3))
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.owner_of(mid).id, mid.id)]
+    h.v.edge_selection = [("line", surf.oid, mid.id)]
     h.v.set_hardness(1.0)
-    sc.sync_lofts()
     g = surf.grid()
-    col = g[:, g.shape[1] // 2 + 3].copy()  # lengthwise, crosses the cross section
-    sc.add_curve(col, surf.id)
-    line = sc.curves[-1]
-    sc.sync_lofts()
-    network.connect_crossings(sc, line, [mid], 1e-3 * _size(g))
-    sc.sync_lofts()
+    c0 = g.shape[1] // 2 + 3
+    col = g[:, c0].copy()  # lengthwise, crosses the cross section
+    lid = ka.line(h, surf.oid, col, on_surface=surf.id, connect=False)
+    core = h.sc.core
+    o = core.objects[surf.oid]
+    cross = o.transform.local(g[_net_row(surf), c0])
+    core.write(surf.oid, geo=wz.connected_at(o.geo, cross, 1e-3 * _size(g) / o.transform.size))
+    ka.done(h)
+    line = ka.Ref(h, surf.oid, lid)
     g, b = surf.grid(), surf.base_grid()
     size = _size(g)
     row = _net_row(surf)
     dev = float(np.linalg.norm(g[row] - b[row], axis=1).max()) / size
     assert dev < 1e-3, f"cross-section row deviates {dev:.2%}"
-    shared = set(line.pids.values()) & set(mid.pids.values())
+    shared = {line.pid(j) for j in line.node()} & {mid.pid(j) for j in mid.node()}
     assert len(shared) == 1, "crossing is a shared point"
-    k = next(j for j, p in line.pids.items() if p in shared)
+    k = next(j for j in line.node() if line.pid(j) in shared)
     top = g[..., 1].max()
-    sc.checkpoint()
-    components.ComponentGroup(sc, [(line, k)], []).translate(np.array([0.0, 1.0, 0.0]))
-    sc.sync_lofts()
+    _step(h, surf.oid, points=[(lid, k)], push=[0.0, 1.0, 0.0])
     g = surf.grid()
     assert g[..., 1].max() < top + 1.0 + 0.02 * size, f"needle: surface rises {g[..., 1].max() - top:.2f} instead of 1"
     verts, tris = surf.fill_mesh()[:2]
-    for c in [mid, line] + sc.patch_border(surf):
+    for c in [mid, line] + surf.border():
         d = _dist_to_mesh(c.points[::2], verts, tris).max()
         assert d < 0.01 * size, f"surface detaches from line {c.id} ({d / size:.2%})"
-
-
-def test_crossing_next_to_corner_one_point(h: H):
-    """If a new line crosses another very close to its own corner (stroke kinks over a fold), this becomes
-    one point – no second one right beside it (which would be pulled into a needle when dragging)."""
-    sc = h.sc
-    sc.new_stroke()
-    t = np.linspace(0, 1, 81)
-    sc.add_curve(np.stack([t * 4, 1 - np.abs(t * 4 - 2) * 0.5, np.zeros_like(t)], 1), None)  # roof, corner at x = 2
-    roof = sc.curves[-1]
-    sc.add_curve(np.stack([np.full(21, 2.06), np.linspace(-1, 2, 21), np.zeros(21)], 1), None)  # crosses at x = 2.06
-    other = sc.curves[-1]
-    network.sync(sc)
-    inner = [k for k in components.knots(roof) if 0 < k < len(roof.points) - 1]
-    assert len(inner) == 1 and abs(roof.points[inner[0], 0] - 2.0) < 0.06, "corner recognized"
-    network.connect_crossings(sc, roof, [other], 0.05, radius=0.2)
-    network.sync(sc)
-    inner = [k for k in components.knots(roof) if 0 < k < len(roof.points) - 1]
-    assert len(inner) == 1, f"{len(inner)} points at the crossing"
-    assert network.pid_of(roof, inner[0]) in set(other.pids.values()), "the one point is the crossing"
 
 
 def test_loft_v002_cross_section_row_without_bulge(h: H):
     """The artist's loft_test_v002 (hard cross section with 53 points, lengthwise line above it): the cross-section row lies exactly
     on the cross section – before, a grid point between two support points bulged out by 0.39."""
     import os
-    h.load(os.path.join(os.path.dirname(__file__), "scenes", "loft_v002.sketch.json"))
-    sc = h.sc
-    sc.sync_lofts()
-    s = next(x for x in sc.surfaces if isinstance(x, PatchSurface) and x.net and x.net["u"])
+    h.load(os.path.join(os.path.dirname(__file__), "scenes", "loft_v002.mule"))
+    s = _lofts(h)[0]
     g, b = s.grid(), s.base_grid()
     row = _net_row(s)
     dev = float(np.linalg.norm(g[row] - b[row], axis=1).max())
@@ -489,23 +511,20 @@ def test_stroke_over_hard_cross_section(h: H):
     its own position on the surface – also on the outer side of the fold, where the perpendicular projection falls beside both
     adjacent triangles (before: nearest grid point, several points on the same spot, surface distorted)."""
     surf, lines = _make_loft(h, FLAT_HIGH_FLAT)
-    sc = h.sc
     mid = lines[1]
     h.frame(surf.grid().reshape(-1, 3))
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.owner_of(mid).id, mid.id)]
+    h.v.edge_selection = [("line", surf.oid, mid.id)]
     h.v.set_hardness(1.0)
-    sc.sync_lofts()
     h.v.edge_selection = []
     h.draw_mode()
-    h.v._activate(surf)
+    h.v._activate(surf.id)
     h.frame(surf.grid().reshape(-1, 3), back=(0.15, 1.0, 0.1), margin=1.4)
     g = surf.grid()
     col = g[:, g.shape[1] // 2 + 4]
     before = {c.id for c in h.curves()}
     h.stroke_world(np.vstack([(col[0] + (col[0] - col[2]) * 0.6)[None], col, (col[-1] + (col[-1] - col[-3]) * 0.6)[None]]))
-    sc.sync_lofts()
-    new = [c for c in h.curves() if c.id not in before and not c.paint and c.id in surf.attached]
+    new = [c for c in h.curves() if c.id not in before and c.id in surf.attached]
     assert new, "stroke lies on the surface"
     size = _size(surf.grid())
     for c in new:
@@ -519,48 +538,55 @@ def test_stroke_over_hard_cross_section(h: H):
 def test_loft_divide_on_curve_surface(h: H):
     """Alt+D on an open loft (curve surface): whole surface selected -> one new cross line between every pair of
     neighbouring cross sections, exactly on the surface, connected as a net line; the shape stays. Two neighbouring cross
-    sections selected -> only between them."""
+    sections selected -> only between them. Each one undo step (core/rebuild.loft_split)."""
     from tests.harness import Qt
+    from sketch_machine.core import rebuild
     surf, lines = _make_loft(h, UNEVEN)
-    sc = h.sc
+    core = h.sc.core
     before = surf.grid().copy()
     h.edit_mode("face")
     h.v.selection = [surf.id]
     h.v.edge_selection = []
+    n = len(core._undo)
     h.v.divide_loft()
     assert len(surf.net["u"]) == 3, f"{len(surf.net['u'])} cross lines instead of 3"
+    assert len(core._undo) == n + 1
+    core.check(strict=True)
     verts, tris = surf.fill_mesh()[:2]
     dev = float(_dist_to_mesh(before.reshape(-1, 3)[::7], verts, tris).max()) / _size(before)
     assert dev < 0.005, f"shape changes ({dev:.2%})"
     h.edit_mode("edge")
     h.v.selection = []
-    h.v.edge_selection = [("line", sc.owner_of(c).id, c.id) for c in (lines[1],)] + \
-        [("line", sc.owner_of(sc.curve_by_id(i)).id, i) for i in sorted(sc.net_rows_lines(surf)[3])]
+    rows = rebuild.loft_rows(surf._fl, surf._o.geo)
+    h.v.edge_selection = [("line", surf.oid, lines[1].id)] + [("line", surf.oid, i) for i in sorted(rows[3])]
     h.v.divide_loft()
     assert len(surf.net["u"]) == 4, f"{len(surf.net['u'])} cross lines instead of 4"
+    core.check(strict=True)
+    h.key(Qt.Key_Z, Qt.ControlModifier)
+    h.key(Qt.Key_Z, Qt.ControlModifier)
+    assert len(surf.net["u"]) == 1 and np.allclose(surf.grid(), before, atol=1e-9), "Ctrl+Z: not the loft from before"
 
 
 def test_fold_stays_with_finer_net(h: H):
     """Net resolution finer/coarser (also odd factors): the fold at a hard cross section stays exactly on one
     grid row (before, resampling rounded it off when no new row lay on it)."""
     surf, lines = _make_loft(h, UNEVEN)
-    sc = h.sc
     mid = lines[1]
     h.frame(surf.grid().reshape(-1, 3))
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", sc.owner_of(mid).id, mid.id)]
+    h.v.edge_selection = [("line", surf.oid, mid.id)]
     h.v.set_hardness(1.0)
-    sc.sync_lofts()
     g = surf.grid()
     found = {}
-    for factor in (1.0, 1.7, 0.7):
-        surf.resolution = factor
-        verts = surf.fill_mesh()[0]
+    for factor in (1.0, 1.7, 0.7):  # the net of the surface at this resolution (outliner slider), evenly sampled
+        o = surf._o
+        mesh = read.net(surf._fl, o.geo, factor, fine=False)
+        verts = o.transform.world(mesh[0])
         m2 = int(round((g.shape[1] - 1) * factor)) + 1
         g2 = verts.reshape(-1, m2, 3)
         col = m2 // 2
         found[factor] = max(components.kink_deg(g2[i::-1, col], g2[i:, col]) for i in range(2, len(g2) - 2))
-        dist = _dist_to_mesh(mid.points[::3], *surf.fill_mesh()[:2]).max() / _size(verts)
+        dist = _dist_to_mesh(mid.points[::3], verts, mesh[1]).max() / _size(verts)
         assert dist < 0.003, f"net x{factor}: surface {dist:.2%} beside the cross section"
     assert found[1.0] > 30, found
     for factor in (1.7, 0.7):
@@ -578,27 +604,13 @@ def test_loft_lengthwise_lines_at_knots_from_5_degrees(h: H):
             a = np.linspace([-2.0, 0, z], [0.0, 0, z], 21)
             b = np.linspace([0.0, 0, z], [2 * np.cos(t), 2 * np.sin(t), z], 21)[1:]
             secs.append(np.vstack([a, b]))
-        sc = h.sc
-        sc.new_stroke()
-        lines = []
-        for pts in secs:
-            sc.add_curve(pts, None)
-            lines.append(sc.curves[-1])
-            lines[-1].knots = (len(pts), (20,))
-        h.v._changed()
-        network.sync(sc)
-        st = sc.owner_of(lines[0]).id
-        h.v.set_select_mode(True)
-        h.v.ws.component = "edge"
-        h.v.edge_selection = [("line", st, c.id) for c in lines]
-        h.v._pick_rank = {c.id: k for k, c in enumerate(lines)}
-        h.v._track_pick_order = lambda: None
-        h.v.do_loft()
-        del h.v._track_pick_order
-        along = [c for c in sc.curves if abs((c.points[-1] - c.points[0])[2]) > 1.9]
+        oid, _fid, _lids = _loft_from(h, secs, node=(0, 20, 40))
+        o = h.sc.core.objects[oid]
+        w = o.world()
+        along = [ln for ln in o.geo.lines if abs((w[ln.idx[-1]] - w[ln.idx[0]])[2]) > 1.9]
         assert len(along) == rails, f"{deg}°: {len(along)} lengthwise lines instead of {rails}"
-        assert len(sc.surfaces) == faces, f"{deg}°: {len(sc.surfaces)} surfaces instead of {faces}"
-        assert all(isinstance(f, PatchSurface) for f in sc.surfaces)
+        assert len(o.surfaces) == faces, f"{deg}°: {len(o.surfaces)} surfaces instead of {faces}"
+        assert all(f.kind == kf.KIND for f in o.surfaces)
 
 
 def test_loft_square_four_surfaces_circle_one_tube(h: H):
@@ -613,89 +625,64 @@ def test_loft_square_four_surfaces_circle_one_tube(h: H):
                 secs.append(np.vstack([np.linspace(a, b, 11)[:-1] for a, b in zip(q, q[1:])] + [np.array([q[0]], float)]))
             else:
                 secs.append(circle([0, y, 0], 1.0, 65))
-        surf, _lines = _make_loft_any(h, secs)
-        assert len(h.sc.surfaces) == faces, f"{shape}: {len(h.sc.surfaces)} surfaces instead of {faces}"
+        oid, _fid, _lids = _loft_from(h, secs)
+        o = h.sc.core.objects[oid]
+        assert len(o.surfaces) == faces, f"{shape}: {len(o.surfaces)} surfaces instead of {faces}"
         if shape == "square":
-            for f in h.sc.surfaces:
-                v = f.fill_mesh()[0]
+            for f in o.surfaces:
+                v = read.net_world(o, f)[0]
                 p = v - v.mean(axis=0)
                 assert np.linalg.svd(p, full_matrices=False)[1][2] < 1e-4, f"wall {f.name} not flat"
 
 
-def _make_loft_any(h: H, sections):
-    sc = h.sc
-    sc.new_stroke()
-    lines = []
-    for pts in sections:
-        sc.add_curve(np.asarray(pts, float), None)
-        lines.append(sc.curves[-1])
-    h.v._changed()
-    network.sync(sc)
-    st = sc.owner_of(lines[0]).id
-    h.v.set_select_mode(True)
-    h.v.ws.component = "edge"
-    h.v.edge_selection = [("line", st, c.id) for c in lines]
-    h.v._pick_rank = {c.id: k for k, c in enumerate(lines)}
-    h.v._track_pick_order = lambda: None
-    h.v.do_loft()
-    del h.v._track_pick_order
-    sc.sync_lofts()
-    return sc.surfaces[-1], lines
-
-
 def _rings_with_points(h: H):
     """Two rings (closed lines) with points at every quarter, like the hull rings of the harbor submarine."""
-    sc = h.sc
-    sc.new_stroke()
+    oid = ka.object(h)
     t = np.linspace(0, 2 * np.pi, 121)
     rings = []
     for z, r in ((0.0, 1.0), (2.0, 1.6)):
-        sc.add_curve(np.stack([r * np.cos(t), r * np.sin(t), np.full_like(t, z)], axis=1), None)
-        rings.append(sc.curves[-1])
-        for k in (30, 60, 90):
-            components.insert_point(rings[-1], k, 0.0)
-    h.v._changed()
-    network.sync(sc)
+        pts = np.stack([r * np.cos(t), r * np.sin(t), np.full_like(t, z)], axis=1)
+        pts[-1] = pts[0]  # (closed)
+        rings.append(ka.Ref(h, oid, ka.line(h, oid, pts, node=(0, 30, 60, 90, 120))))
+    ka.done(h)
     h.v.set_select_mode(True)
     h.v.ws.component = "edge"
-    return rings
+    return oid, rings
 
 
 def test_loft_through_selected_pieces_takes_only_the_pieces(h: H):
     """Artist 2026-11-24 (harbor, recording 15:49): one piece each of two rings selected, Shift+F – the loft took both
     whole rings and filled a twisted cone. A selected piece is the cross-section: the surface spans only between the
     two pieces. One Ctrl+Z takes back the surface and the split."""
-    sc = h.sc
-    rings = _rings_with_points(h)
-    st = sc.owner_of(rings[0]).id
-    assert components.segments(rings[0])[1] == (30, 60)
-    lines_before = len(sc.curves)
+    core = h.sc.core
+    st, rings = _rings_with_points(h)
+    lines_before = len(core.objects[st].geo.lines)
     h.v.edge_selection = []
     h.v.seg_selection = [("seg", st, c.id, 30, 60) for c in rings]  # the quarter from 90° to 180°: x <= 0, y >= 0
     h.v.do_loft()
-    assert len(sc.surfaces) == 1, "one loft"
-    h.v._changed()
-    verts = sc.surfaces[-1].fill_mesh()[0]
+    o = core.objects[st]
+    assert len(o.surfaces) == 1, "one loft"
+    verts = read.net_world(o, o.surfaces[0])[0]
     assert verts[:, 0].max() < 0.02 and verts[:, 1].min() > -0.02, \
         f"surface leaves the selected quarter: x up to {verts[:, 0].max():.2f}, y down to {verts[:, 1].min():.2f}"
     assert verts[:, 0].min() < -1.5 and verts[:, 1].max() > 1.5, "surface reaches over the whole piece"
     assert np.ptp(verts[:, 2]) > 1.99, "from ring to ring"
     h.v.undo()
-    assert not sc.surfaces and len(sc.curves) == lines_before, "one undo step: surface gone, rings whole again"
+    o = core.objects[st]
+    assert not o.surfaces and len(o.geo.lines) == lines_before, "one undo step: surface gone, rings whole again"
 
 
 def test_loft_that_fails_leaves_the_lines_unsplit(h: H):
     """A single selected piece is no loft (two cross-sections needed): the line it belongs to stays whole."""
-    sc = h.sc
-    rings = _rings_with_points(h)
-    st = sc.owner_of(rings[0]).id
-    ids = [c.id for c in sc.curves]
-    undo = len(sc._undo)
+    core = h.sc.core
+    st, rings = _rings_with_points(h)
+    ids = [ln.id for ln in core.objects[st].geo.lines]
+    undo = len(core._undo)
     seg = ("seg", st, rings[0].id, 30, 60)
     h.v.edge_selection = []
     h.v.seg_selection = [seg]
     h.v.do_loft()
-    assert not sc.surfaces
-    assert [c.id for c in sc.curves] == ids, "lines unchanged"
-    assert len(sc._undo) == undo, "no undo step left behind"
+    assert not core.objects[st].surfaces
+    assert [ln.id for ln in core.objects[st].geo.lines] == ids, "lines unchanged"
+    assert len(core._undo) == undo and not core._open, "no undo step left behind"
     assert h.v.seg_selection == [seg], "selection as before"

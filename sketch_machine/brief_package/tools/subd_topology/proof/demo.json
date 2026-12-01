@@ -1,0 +1,300 @@
+{
+ "verts": 1942,
+ "faces": 1940,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 12,
+  "4": 1926,
+  "5": 4
+ },
+ "poles": 16,
+ "poles_by_valence": {
+  "5": 4,
+  "3": 12
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 486,
+   "valence": 5,
+   "boundary": false,
+   "bend": 11.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.5229,
+    -1.1199,
+    0.4638
+   ]
+  },
+  {
+   "v": 490,
+   "valence": 5,
+   "boundary": false,
+   "bend": 11.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.5229,
+    -1.1199,
+    -0.4638
+   ]
+  },
+  {
+   "v": 663,
+   "valence": 5,
+   "boundary": false,
+   "bend": 11.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.9424,
+    -1.1154,
+    0.462
+   ]
+  },
+  {
+   "v": 667,
+   "valence": 5,
+   "boundary": false,
+   "bend": 11.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.9424,
+    -1.1154,
+    -0.462
+   ]
+  },
+  {
+   "v": 1553,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 26,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.0,
+    0.2894
+   ]
+  },
+  {
+   "v": 1561,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 20,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.2894,
+    0.0
+   ]
+  },
+  {
+   "v": 1569,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 26,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    -0.0,
+    -0.2894
+   ]
+  },
+  {
+   "v": 1577,
+   "valence": 3,
+   "boundary": false,
+   "bend": 3.1,
+   "hops": 33,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    0.0876,
+    0.2894,
+    -0.0
+   ]
+  },
+  {
+   "v": 1917,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.5,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.509,
+    -1.1906,
+    -0.1711
+   ]
+  },
+  {
+   "v": 1921,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.5,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.509,
+    -1.1906,
+    0.1711
+   ]
+  },
+  {
+   "v": 1907,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.4,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.9564,
+    -1.1931,
+    0.1715
+   ]
+  },
+  {
+   "v": 1911,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.4,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.9564,
+    -1.1931,
+    -0.1715
+   ]
+  },
+  {
+   "v": 1666,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 18,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    0.0,
+    0.2893
+   ]
+  },
+  {
+   "v": 1674,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 18,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    -0.2893,
+    0.0
+   ]
+  },
+  {
+   "v": 1682,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 18,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    -0.0,
+    -0.2893
+   ]
+  },
+  {
+   "v": 1690,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.1,
+   "hops": 18,
+   "tags": [
+    "cap"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    9.9414,
+    0.2893,
+    -0.0
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "demo: lofted hull + door + seam"
+}

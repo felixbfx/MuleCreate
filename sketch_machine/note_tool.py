@@ -4,9 +4,12 @@ The heading is projected into the note plane with QPainter in perspective (stays
 over the drawing, like labels on a plan. Brackets at the top left and bottom right, the
 leader lines run at right angles (see notes.leader).
 
-Note octopus: from every anchor point arms point to further parts of the same kind (NoteMember) – Shift+drag from the
+Note octopus: from every anchor point arms point to further parts of the same kind – Shift+drag from the
 anchor point or "Add selection to octopus" in the right-click menu. The arms are curved and magenta and only visible on the
 selected note, so that they are clearly distinguished from the leader lines.
+
+Notes are read from the core (read.note: records Notiz/Anker/Arm, read only) and written through core/notes.py.
+A target under the cursor is a value for the writer: an anchor (notes.anchor) or an arm (notes.arm) – dictionaries.
 """
 import math
 import time
@@ -16,8 +19,9 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QLineEdit, QMenu
 
-from . import notes, theme
-from .scene import Note, NoteAnchor, NoteMember
+from . import keymap, notes, theme
+from .core import model, read
+from .core import notes as core_notes
 from .i18n import tr
 
 FONT_PX = 64.0  # reference size of the text: layout in these pixels, then scaled into the world
@@ -49,7 +53,7 @@ ARM_SAMPLES = 4000  # selection to octopus: at most this many points per part, t
 OCCL_GRID = (24, 6)  # occlusion: samples over the note plate (columns, rows)
 OCCL_LEADER = 24  # … and per piece of a leader line
 HIDDEN_ALPHA = 55  # notes mode: occluded parts pale (for finding them again), otherwise invisible
-PLACEHOLDER = tr("Notiz")
+PLACEHOLDER = tr("Note")
 PLACEHOLDER_ALPHA = 165
 MIN_LINE_PX = {"s": 2.0, "m": 2.4, "l": 2.8, "xl": 3.4}  # never smaller from a distance (line height in px; artist: may become very small)
 # … but in notes mode legible and grabbable: the text is fixed in world units (22–90 cm); in a scene of
@@ -137,11 +141,11 @@ class NotesTool:
         # --- Geometry ---------------------------------------------------------
     def geometry(self, note):
         w, h, ascent = _layout(note.title)
-        line = notes.SIZES.get(note.size, notes.SIZES["m"]) * float(getattr(self.vp.scene, "note_scale", 1.0))
+        line = notes.SIZES.get(note.size, notes.SIZES["m"]) * read.note_size(self.vp.scene.core)
         floor = MIN_LINE_PX_NOTES if self.vp.notes_mode else MIN_LINE_PX
         line = max(line, floor.get(note.size, 12) * self._wpp(note.pos))  # minimum size on screen
         k = line / h  # world units per reference pixel
-        r = notes.right_vector(note, self.vp.cam.right)
+        r = notes.right_vector(note.yaw, self.vp.cam.right)
         pad = PAD * h
 
         def world(x, y):  # reference pixel (y down, 0 = top edge of the text) -> world
@@ -168,6 +172,11 @@ class NotesTool:
     def visibility(self, points_visible):
         """Which parts of the notes in the image just rendered are not occluded by surfaces/meshes – the same
         coverage map as for lines and points. points_visible: renderer.points_visible (directly after render)."""
+        pts, slots, arms = self.samples()
+        return self.distribute(points_visible(pts) if len(pts) else None, slots, arms)
+
+    def samples(self):
+        """The sample points of the occlusion of all notes -> (points (N, 3), slots, arms) for distribute."""
         pts, slots = [], []
         for note in self.vp.note_list():
             g = self.geometry(note)
@@ -180,7 +189,7 @@ class NotesTool:
                 pts += list(s)
         arms = []  # arms of the octopus: only visible at the clicked anchor of the selected note
         focus = self.vp.ws.active_anchor
-        note = self.vp.scene.note_by_id(focus[0]) if focus and self.vp.notes_active else None
+        note = read.note(self.vp.scene, focus[0]) if focus and self.vp.notes_active else None
         if note is not None and focus[0] == self.vp.ws.active_note and focus[1] < len(note.anchors):
             for i, e in self._arm_ends(note, focus[1]):
                 arms.append(((note.id, focus[1], i), len(pts)))
@@ -189,9 +198,13 @@ class NotesTool:
                 lift = np.broadcast_to(self.vp.cam.back, samples.shape) if self.vp.cam.ortho else eye - samples
                 lift = lift / np.maximum(np.linalg.norm(lift, axis=1, keepdims=True), 1e-9)
                 pts += list(samples + lift * np.array([[ARM_LIFT_PX * self._wpp(q)] for q in samples]))
-        if not pts:
+        return np.array(pts, float).reshape(-1, 3), slots, arms
+
+    @staticmethod
+    def distribute(vis, slots, arms):
+        """Visibility of the sample points (samples) -> per note (cells of the plate, leader lines), arms."""
+        if vis is None:
             return {}
-        vis = points_visible(np.array(pts))
         out = {}
         for nid, at, nbox, nleads in slots:
             box = vis[at:at + nbox].reshape(OCCL_GRID[1], OCCL_GRID[0])
@@ -318,14 +331,11 @@ class NotesTool:
 
         # --- Note octopus --------------------------------------------------------
     def member_end(self, m):
-        """End of an arm in the world: the remembered place – if it no longer lies on the part (moved), its center.
-        None: the part is deleted and no place known."""
-        scene = self.vp.scene
+        """End of an arm (read.Arm) in the world: on a line where that line is now; on a part the remembered place –
+        if it no longer lies on the part (moved), its center. None: the part is deleted and no place known."""
         if m.curve_id is not None:
-            curve = scene.curve_by_id(m.curve_id)
-            return notes.curve_point(curve.points, m.t) if curve is not None else m.point
-        obj = scene.object_by_id(m.obj_id)
-        pts = _member_points(obj, scene) if obj is not None else None
+            return m.point
+        pts = read.part_points(self.vp.scene.core, m.obj_id)
         if pts is None or not len(pts):
             return m.point
         lo, hi = pts.min(0), pts.max(0)
@@ -335,9 +345,9 @@ class NotesTool:
         return (lo + hi) / 2
 
     def member_alive(self, m):
-        scene = self.vp.scene
-        return scene.object_by_id(m.obj_id) is not None and (m.curve_id is None
-                                                              or scene.curve_by_id(m.curve_id) is not None)
+        core = self.vp.scene.core
+        return read.find(core, m.obj_id) is not None and (m.curve_id is None
+                                                            or read.line(core, m.curve_id) is not None)
 
     @staticmethod
     def _arm_path(a, b):
@@ -472,35 +482,39 @@ class NotesTool:
         return out
 
     def _member_target(self, pos, group=False):
-        """Part under the cursor for an arm: line (of a stroke object) or surface/mesh – never a plane.
-        Copies under symmetry/array are not clickable: the original is hit. group: the null the
+        """Part under the cursor for an arm (notes.arm): line (of a stroke object) or surface/mesh – never a plane
+        or a helper surface. Copies under symmetry/array are not clickable: the original is hit. group: the null the
         part lies in (whole group; without a null the part itself)."""
         vp = self.vp
-        curve, point, _ = vp._front_curve(pos, exact_over_surface=True)  # the frontmost surface wins
-        if curve is not None:
-            owner = vp.scene.owner_of(curve)
-            if owner is not None:
-                if group:
-                    return self._group_member(owner, point)
-                _, t = notes.curve_param(curve.points, point)
-                return NoteMember(owner.id, curve.id, notes.curve_point(curve.points, t), t)
-        obj, hit, _ = vp._mesh_under(pos)
-        if obj is None or hit is None or getattr(obj, "aid", False):
+        core = vp.scene.core
+        ref, point, _ = vp._front_curve(pos, exact_over_surface=True)  # the frontmost surface wins
+        line = read.line(core, ref[2]) if ref is not None else None
+        if line is not None:
+            o, member_part = line
+            if group:
+                return self._group_member(o.id, point)
+            pts = read.points(o, member_part)
+            _, t = notes.curve_param(pts, point)
+            return core_notes.arm(o.id, member_part.id, notes.curve_point(pts, t), t)
+        id, hit, _ = vp._mesh_under(pos)
+        part = read.find(core, id) if id is not None and hit is not None else None
+        if part is None or (part[1] is not None and model.helper_surface(part[1])):
             return None
         if group:
-            return self._group_member(obj, hit)
-        return NoteMember(obj.id, None, np.asarray(hit, float))
+            return self._group_member(id, hit)
+        return core_notes.arm(id, None, hit)
 
-    def _group_member(self, obj, point):
-        null = self.vp.scene.parent_of(obj)
-        return NoteMember((null or obj).id, None, np.asarray(point, float))
+    def _group_member(self, id, point):
+        """Arm to the null the part lies in (a surface: the null of its line object) – without one to the part."""
+        null = read.find(self.vp.scene.core, id)[0].parent
+        return core_notes.arm(null if null is not None else id, None, point)
 
     def click_member(self, pos, group=False):
         """Shift+click in notes mode on a part: onto the octopus of the selected anchor (if the note is selected and has
         only one leader line: onto that one) – Shift+click again removes it. True: click consumed."""
         vp = self.vp
-        note = vp.scene.note_by_id(vp.ws.active_note) if vp.ws.active_note is not None else None
-        if note is None or not any(n is note for n in vp.note_list()):
+        note = read.note(vp.scene, vp.ws.active_note)
+        if note is None or not any(n.id == note.id for n in vp.note_list()):
             return False
         target = self._member_target(pos, group)
         if target is None:
@@ -511,20 +525,22 @@ class NotesTool:
             j = 0
             vp.ws.active_anchor = (note.id, 0)  # so its arms are visible
         else:
-            vp.notify(tr("Krake: erst den Ankerpunkt anklicken, an den die Teile sollen (die Notiz hat mehrere)"))
+            vp.notify(tr("Octopus: first click the anchor point the parts should go to (the note has several)"))
             return True
         anchor = note.anchors[j]
         i = next((k for k, m in enumerate(anchor.members) if _same(m, target)), None)
         if i is not None:
             self.remove_member(note.id, j, i)
             return True
-        if target.curve_id is None and target.obj_id in self._anchor_parts(note, j):
-            vp.notify(tr("Krake: das ist schon das Teil am Ende der Hinweislinie"))
+        if target["curve"] is None and target["obj"] in self._anchor_parts(note, j):
+            vp.notify(tr("Octopus: that is already the part at the end of the leader line"))
             return True
         if self.add_member(note.id, j, target):
-            obj = vp.scene.object_by_id(target.obj_id)
-            what = tr("Gruppe „{0}“ (alles darin)").format(obj.name) if obj in vp.scene.nulls else f"„{obj.name}“"
-            vp.notify(tr("{0}: {1} zur Krake – {2} Arm(e) · Shift+Klick nochmal: wieder heraus · Strg+Shift+Klick: die ganze Gruppe").format(note.title or PLACEHOLDER, what, len(anchor.members)))
+            core = vp.scene.core
+            name = read.name(core, target["obj"])
+            what = tr("Group “{0}” (everything inside)").format(name) if read.kind(core, target["obj"]) == "null" else f"„{name}“"
+            vp.notify(tr("{0}: {1} to the octopus – {2} arm(s) · Shift+click again: back out · Ctrl+Shift+click: the "
+            "whole group").format(note.title or PLACEHOLDER, what, len(anchor.members) + 1))
         return True
 
     def _anchor_parts(self, note, j):
@@ -535,80 +551,64 @@ class NotesTool:
         return {oid} if oid is not None else set()
 
     def add_member(self, nid, j, member):
-        """Attach an arm to anchor j of the note (one undo step). False: already there."""
-        note = self.vp.scene.note_by_id(nid)
+        """Attach an arm (notes.arm) to anchor j of the note (one undo step). False: already there."""
+        note = read.note(self.vp.scene, nid)
         if note is None or j >= len(note.anchors) or member is None:
             return False
-        anchor = note.anchors[j]
-        if any(_same(m, member) for m in anchor.members) or \
-                (member.curve_id is not None and member.curve_id == anchor.curve_id) or \
-                (member.curve_id is None and member.obj_id in self._anchor_parts(note, j)):  # the part at the anchor itself
+        if member["curve"] is None and member["obj"] in self._anchor_parts(note, j):  # the part at the anchor itself
             return False
-        self.vp.scene.checkpoint()
-        anchor.members.append(member)
+        if not self._written(core_notes.arms_attached(self.vp.scene.core, nid, j, [member])):
+            return False
         self.vp.ws.active_note = nid
-        self.vp._changed()
         return True
+
+    def _written(self, changed):
+        """After a writer of core/notes.py: close the undo step and show the new state. -> changed?"""
+        if changed:
+            self.vp.scene.core.step()
+            self.vp._changed()
+        return bool(changed)
 
     def add_selection(self, nid, j):
         """Selection to octopus: selected objects (nulls: everything inside) and selected lines as arms at anchor j – one
         undo step. End of each arm: the place of the part nearest to the anchor. -> number of new arms."""
-        from . import edges
         vp = self.vp
-        scene = vp.scene
-        note = scene.note_by_id(nid)
+        core = vp.scene.core
+        note = read.note(vp.scene, nid)
         if note is None or j >= len(note.anchors):
             return 0
         anchor = note.anchors[j]
-        found = []
-        for oid in vp.ws.selection:
-            found += _expand(scene, scene.object_by_id(oid))
         members = []
-        for obj in found:
-            pts = _member_points(obj, scene)
+        for id in vp.ws.selection:
+            if not _octopus_part(core, id):
+                continue
+            pts = read.part_points(core, id)
             point = None
             if pts is not None and len(pts):
                 if len(pts) > ARM_SAMPLES:
                     pts = pts[:: len(pts) // ARM_SAMPLES + 1]
-                point = pts[int(np.argmin(np.linalg.norm(pts - anchor.point, axis=1)))].astype(float)
-            members.append(NoteMember(obj.id, None, point))
+                point = pts[int(np.argmin(np.linalg.norm(pts - anchor.point, axis=1)))]
+            members.append(core_notes.arm(id, None, point))
         for ref in vp.ws.edge_selection:
-            curve = edges.ref_to_curve(scene, ref)
-            owner = scene.owner_of(curve) if curve is not None else None
-            if owner is not None:
-                _, t = notes.curve_param(curve.points, anchor.point)
-                members.append(NoteMember(owner.id, curve.id, notes.curve_point(curve.points, t), t))
-        new = []
-        for m in members:
-            if not any(_same(o, m) for o in anchor.members + new) and not (
-                    m.curve_id is not None and m.curve_id == anchor.curve_id):
-                new.append(m)
-        if not new:
-            vp.notify(tr("Krake: nichts Neues in der Auswahl (Objekte oder Linien wählen, dann hinzufügen)"))
+            line = read.line(core, ref[2]) if ref[0] == "line" else None
+            pts = read.points(*line) if line is not None else None
+            if pts is not None and len(pts) >= 2:
+                _, t = notes.curve_param(pts, anchor.point)
+                members.append(core_notes.arm(line[0].id, line[1].id, notes.curve_point(pts, t), t))
+        new = core_notes.arms_attached(core, nid, j, members)
+        if not self._written(new):
+            vp.notify(tr("Octopus: nothing new in the selection (select objects or lines, then add)"))
             return 0
-        scene.checkpoint()
-        anchor.members += new
         vp.ws.active_note, vp.ws.active_anchor = nid, (nid, j)  # its arms show
-        vp.notify(tr("{0}: {1} Teil(e) zur Krake hinzugefügt ({2} Arm(e)) – Strg+Z nimmt es zurück").format(note.title or PLACEHOLDER, len(new), len(anchor.members)))
-        vp._changed()
-        return len(new)
+        vp.notify(keymap.fmt(tr('{0}: {1} part(s) added to the octopus ({2} arm(s)) – {key:edit.undo} undoes it')).format(note.title or PLACEHOLDER, new, len(anchor.members) + new))
+        return new
 
     def remove_member(self, nid, j, i):
-        note = self.vp.scene.note_by_id(nid)
-        if note is None or j >= len(note.anchors) or i >= len(note.anchors[j].members):
-            return
-        self.vp.scene.checkpoint()
-        del note.anchors[j].members[i]
-        self.vp.notify(tr("Arm der Krake entfernt – Strg+Z holt ihn zurück"))
-        self.vp._changed()
+        if self._written(core_notes.arms_removed(self.vp.scene.core, nid, j, i)):
+            self.vp.notify(keymap.fmt(tr('Octopus arm removed – {key:edit.undo} brings it back')))
 
     def clear_members(self, nid, j):
-        note = self.vp.scene.note_by_id(nid)
-        if note is None or j >= len(note.anchors) or not note.anchors[j].members:
-            return
-        self.vp.scene.checkpoint()
-        note.anchors[j].members = []
-        self.vp._changed()
+        self._written(core_notes.arms_removed(self.vp.scene.core, nid, j))
 
     def _clip(self, g, mask):
         """Cells of the plate (mask: rows × columns) as a path in reference pixels; edge cells extend beyond the edge
@@ -695,7 +695,7 @@ class NotesTool:
             return
         start = info["handle"] or info["quad"][3]
         if d["kind"] == "anchor":
-            note = self.vp.scene.note_by_id(d["note"])
+            note = read.note(self.vp.scene, d["note"])
             g = self.geometry(note)
             s, ok = self.vp.project(np.array(g["leaders"][d["index"]][:1]))
             start = QPointF(*s[0]) if ok[0] else start
@@ -705,14 +705,14 @@ class NotesTool:
         p.setBrush(Qt.NoBrush)
         p.drawLine(start, d["cursor"])
         if target is not None:
-            s, ok = self.vp.project(target.point[None])
+            s, ok = self.vp.project(np.array([target["point"]], float))
             if ok[0]:
                 p.setBrush(theme.TERRACOTTA)
                 p.drawEllipse(QPointF(*s[0]), DOT_R + 1.5, DOT_R + 1.5)
 
     def _draw_arm_drag(self, p, d):
         """Shift+drag from the anchor point: arm to the cursor, snaps to the part underneath."""
-        note = self.vp.scene.note_by_id(d["note"])
+        note = read.note(self.vp.scene, d["note"])
         s, ok = self.vp.project(note.anchors[d["index"]].point[None])
         if not ok[0]:
             return
@@ -724,7 +724,7 @@ class NotesTool:
         p.setBrush(Qt.NoBrush)
         end = d["cursor"]
         if target is not None:
-            q, qok = self.vp.project(target.point[None])
+            q, qok = self.vp.project(np.array([target["point"]], float))
             end = QPointF(*q[0]) if qok[0] else end
         p.drawPath(self._arm_path(QPointF(*s[0]), end))
         if target is not None:
@@ -797,17 +797,17 @@ class NotesTool:
                 vp.ws.active_note = hit[1]
                 vp.ws.active_anchor = (hit[1], hit[2])
                 self.drag = None
-                vp.notify(tr("Ankerpunkt gewählt – seine Krakenarme sind zu sehen; Shift+Ziehen hängt weitere an"))
+                vp.notify(tr("Anchor point selected – its octopus arms are visible; Shift+drag attaches more"))
         elif hit[0] == "member":
             self.drag = None  # (Del or right click removes the arm)
         elif hit[0] == "anchor":
             self.drag = {"kind": "anchor", "note": hit[1], "index": hit[2], "press": QPointF(pos), "cursor": None,
                          "target": None}
         else:
-            note = vp.scene.note_by_id(hit[1])
+            note = read.note(vp.scene, hit[1])
             vp.ws.active_note = note.id
             vp.ws.active_anchor = None  # the whole note: all its parts glow
-            self.drag = {"kind": "move", "note": note.id, "press": QPointF(pos), "start": note.pos.copy(),
+            self.drag = {"kind": "move", "note": note.id, "press": QPointF(pos), "start": np.array(note.pos, float),
                          "moved": False}
         return True
 
@@ -820,23 +820,21 @@ class NotesTool:
             self._update_sticky(pos)
             return
         if d["kind"] == "rotate":
-            note = vp.scene.note_by_id(d["note"])
             yaw = d["yaw0"] - (pos.x() - d["x0"]) * ROTATE_PER_PX
             if e.modifiers() & Qt.ControlModifier:
                 yaw = round(yaw / ROTATE_SNAP) * ROTATE_SNAP
-            note.yaw = yaw
-            vp.notify(tr("Notiz drehen: {0:.0f}° – Klick: fertig · Esc/Rechtsklick: zurück · Strg: 15°-Schritte").format(math.degrees(yaw) % 360))
+            core_notes.set_values(vp.scene.core, d["note"], yaw=float(yaw))  # (open step until the click)
+            vp._changed()
+            vp.notify(tr("Rotate note: {0:.0f}° – click: done · Esc/right-click: back · Ctrl: 15° steps").format(math.degrees(yaw) % 360))
         elif d["kind"] == "move":
             if not d["moved"] and (pos - d["press"]).manhattanLength() < 4:
                 return
-            note = vp.scene.note_by_id(d["note"])
-            if not d["moved"]:
-                vp.scene.checkpoint()
-                d["moved"] = True
+            d["moved"] = True
             delta = self._screen_delta(d["start"], d["press"], pos)
             if e.modifiers() & Qt.ShiftModifier:  # Shift: vertical only
                 delta = notes.UP * float(delta @ notes.UP)
-            note.pos = d["start"] + delta
+            core_notes.set_values(vp.scene.core, d["note"], pos=d["start"] + delta)  # (open step: the drag from the beginning)
+            vp._changed()
         elif d["kind"] == "arm":
             d["cursor"] = QPointF(pos)
             d["target"] = self._member_target(pos)
@@ -855,6 +853,8 @@ class NotesTool:
         if d["kind"] == "rotate":
             self.drag = d  # rotating continues until the click
             return
+        if d["kind"] == "move" and d["moved"]:
+            vp.scene.core.step()  # the whole drag of the note: one undo step
         if d["kind"] == "create":  # click into the void: no note active any more (new note: double click)
             click = (pos - d["press"]).manhattanLength() < 4
             if click and d.get("mods", 0) & Qt.ShiftModifier and \
@@ -864,35 +864,30 @@ class NotesTool:
                 vp.ws.active_note = vp.ws.active_anchor = None
         elif d["kind"] == "leader":
             target = d.get("target") or self._anchor_target(pos)
-            note = vp.scene.note_by_id(d["note"])
+            note = read.note(vp.scene, d["note"])
             if target is not None and note is not None:
-                vp.scene.checkpoint()
-                note.anchors.append(target)
-                vp.ws.active_note = note.id
-                vp.notify(tr("{0}: verbunden ({1} Verbindung(en))").format(note.title or PLACEHOLDER, len(note.anchors)))
+                self._written(core_notes.anchor_set(vp.scene.core, note.id, len(note.anchors), target))
+                vp.ws.active_note = d["note"]
+                vp.notify(tr("{0}: connected ({1} connection(s))").format(note.title or PLACEHOLDER, len(note.anchors) + 1))
             else:
-                vp.notify(tr("Hinweislinie: auf einer Linie, einem Punkt oder einer Fläche loslassen"))
+                vp.notify(tr("Leader line: release on a line, a point or a surface"))
         elif d["kind"] == "arm":
             target = d.get("target") or self._member_target(pos)
-            note = vp.scene.note_by_id(d["note"])
             if target is None:
-                vp.notify(tr("Krake: auf einer Linie, einer Fläche oder einem Mesh loslassen"))
+                vp.notify(tr("Octopus: release on a line, a surface or a mesh"))
             elif self.add_member(d["note"], d["index"], target):
-                vp.notify(tr("{0}: Arm angehängt ({1} Arm(e)) – Entf am Ring entfernt ihn").format(note.title or PLACEHOLDER, len(note.anchors[d['index']].members)))
+                note = read.note(vp.scene, d["note"])
+                vp.notify(keymap.fmt(tr('{0}: arm attached ({1} arm(s)) – {key:notes.delete} on the ring removes it')).format(note.title or PLACEHOLDER, len(note.anchors[d['index']].members)))
             else:
-                vp.notify(tr("Krake: dieses Teil ist schon dabei (oder ist das Teil am Anker selbst)"))
+                vp.notify(tr("Octopus: this part is already included (or is the part at the anchor itself)"))
         elif d["kind"] == "anchor" and d["cursor"] is None:  # click on the anchor point: only its parts glow,
             vp.ws.active_note = d["note"]  # its arms appear – again: off again (whole note)
             pick = (d["note"], d["index"])
             vp.ws.active_anchor = None if vp.ws.active_anchor == pick else pick
         elif d["kind"] == "anchor" and d["cursor"] is not None:
-            note = vp.scene.note_by_id(d["note"])
-            vp.scene.checkpoint()
-            if d["target"] is not None:
-                note.anchors[d["index"]] = d["target"]
-            else:
-                del note.anchors[d["index"]]
-                vp.notify(tr("Verbindung gelöst – Strg+Z holt sie zurück"))
+            self._written(core_notes.anchor_set(vp.scene.core, d["note"], d["index"], d["target"]))
+            if d["target"] is None:
+                vp.notify(keymap.fmt(tr('Detached – {key:edit.undo} brings it back')))
         self.hover = self.hit(pos)
 
     def _update_sticky(self, pos):
@@ -927,7 +922,8 @@ class NotesTool:
         return True
 
     def key(self, e):
-        """Keys in notes mode; True = handled."""
+        """Fixed keys in notes mode (Esc, Enter while rotating); True = handled. The changeable ones come through
+        key_action (keymap.py: notes.delete, notes.rotate, notes.rename)."""
         vp = self.vp
         k = e.key()
         if self.drag is not None and self.drag["kind"] == "rotate":
@@ -937,26 +933,6 @@ class NotesTool:
             if k in (Qt.Key_Return, Qt.Key_Enter):
                 self._end_rotate(True)
                 return True
-        target = self.hover[1] if self.hover else vp.ws.active_note
-        note = vp.scene.note_by_id(target) if target is not None else None
-        if k in (Qt.Key_Delete, Qt.Key_Backspace) and note is not None:
-            if self.hover and self.hover[0] == "member":
-                self.remove_member(note.id, *self.hover[2])
-            elif self.hover and self.hover[0] == "anchor":
-                vp.scene.checkpoint()
-                del note.anchors[self.hover[2]]
-                vp.notify(tr("Verbindung gelöst – Strg+Z holt sie zurück"))
-            else:
-                self.delete(note.id)
-            self.hover = None
-            vp._changed()
-            return True
-        if k == Qt.Key_R and note is not None and not e.isAutoRepeat():
-            self.start_rotate(note.id)
-            return True
-        if k == Qt.Key_F2 and note is not None:  # (not Enter: it arrives here from confirming the heading)
-            self.edit(note.id)
-            return True
         if k == Qt.Key_Escape:
             if vp.ws.active_anchor is not None and vp.ws.active_anchor[0] == vp.ws.active_note:
                 vp.ws.active_anchor = None  # first back to the whole note
@@ -971,10 +947,42 @@ class NotesTool:
             return True
         return False
 
+    def key_action(self, action, e):
+        """A notes key of the keymap ("delete", "rotate", "rename") on the note under the cursor or the active one;
+        True = handled. In Shots, rotating only over a note (otherwise the key turns the gizmo)."""
+        vp = self.vp
+        if action == "rotate" and vp.ws.timing_mode and self.hover is None:
+            return False
+        target = self.hover[1] if self.hover else vp.ws.active_note
+        note = read.note(vp.scene, target)
+        if note is None:
+            return False
+        if action == "delete":
+            if self.hover and self.hover[0] == "member":
+                self.remove_member(note.id, *self.hover[2])
+            elif self.hover and self.hover[0] == "anchor":
+                self._remove_anchor(note.id, self.hover[2])
+                vp.notify(keymap.fmt(tr("Detached – {key:edit.undo} brings it back")))
+            else:
+                self.delete(note.id)
+            self.hover = None
+            vp._changed()
+            return True
+        if action == "rotate":
+            if not e.isAutoRepeat():
+                self.start_rotate(note.id)
+            return True
+        if action == "rename":  # (not Enter: it arrives here from confirming the heading)
+            self.edit(note.id)
+            return True
+        return False
+
     def cancel(self):
         """Leave mode or new scene: end running drags and inputs."""
         if self.drag is not None and self.drag["kind"] == "rotate":
             self._end_rotate(True)
+        elif self.drag is not None and self.drag["kind"] == "move" and self.drag.get("moved"):
+            self.vp.scene.core.step()
         self.drag = None
         self.hover = None
         self.sticky = None
@@ -995,38 +1003,41 @@ class NotesTool:
         return hits[1] - hits[0]
 
     def _anchor_target(self, pos):
-        """Target of a leader line under the cursor: line (ends snap) or point on a surface. In shots: a
-        stroke of the currently shown flipbook drawing or a point on a flipbook plane."""
+        """Target of a leader line under the cursor (notes.anchor): line (ends snap) or point on a surface. In
+        shots: a stroke of the currently shown flipbook drawing or a point on a flipbook plane."""
         vp = self.vp
         if vp.ws.timing_mode:
             return vp._shot_anchor_target(pos)
-        curve, point, _ = vp._front_curve(pos, exact_over_surface=True)  # the frontmost surface wins
-        if curve is not None:
-            _, t = notes.curve_param(curve.points, point)
-            ends, ok = vp.project(curve.points[[0, -1]])
+        ref, point, _ = vp._front_curve(pos, exact_over_surface=True)  # the frontmost surface wins
+        line = read.line(vp.scene.core, ref[2]) if ref is not None else None
+        if line is not None:
+            pts = read.points(*line)
+            _, t = notes.curve_param(pts, point)
+            ends, ok = vp.project(pts[[0, -1]])
             for end, flag, value in zip(ends, ok, (0.0, 1.0)):
                 if flag and math.hypot(end[0] - pos.x(), end[1] - pos.y()) <= HIT_PX + 2:
                     t = value
-            return NoteAnchor(notes.curve_point(curve.points, t), curve.id, t)
+            return core_notes.anchor(notes.curve_point(pts, t), line[1].id, t)
         point = vp._surface_under(pos)[1]
-        return NoteAnchor(np.asarray(point, float)) if point is not None else None
+        return core_notes.anchor(point) if point is not None else None
 
     def _create(self, pos):
         vp = self.vp
         anchor = self._anchor_target(pos)
-        if anchor is not None and (anchor.curve_id is not None or vp.ws.timing_mode):  # shots: also on the plane
-            r = notes.right_vector(Note("", anchor.point), vp.cam.right)
-            wpp = self._wpp(anchor.point)
-            where = anchor.point + r * NEW_OFFSET_PX[0] * wpp + notes.UP * NEW_OFFSET_PX[1] * wpp
+        if anchor is not None and (anchor["curve"] is not None or vp.ws.timing_mode):  # shots: also on the plane
+            at = np.array(anchor["point"], float)
+            r = notes.right_vector(None, vp.cam.right)
+            wpp = self._wpp(at)
+            where = at + r * NEW_OFFSET_PX[0] * wpp + notes.UP * NEW_OFFSET_PX[1] * wpp
         else:
             anchor = None
             where = self._free_spot(pos)
-        vp.scene.checkpoint()
-        note = Note("", where, self.last_size, anchors=[anchor] if anchor is not None else [])
-        vp.note_list().append(note)
-        vp.ws.active_note = note.id
+        # (the step stays open until the title is set: Esc on an empty new note takes it back)
+        nid = core_notes.created(vp.scene.core, "", where, self.last_size, anchors=[anchor] if anchor is not None else [],
+                               shot=bool(vp.ws.timing_mode))
+        vp.ws.active_note = nid
         vp._changed()
-        self.edit(note.id, new=True)
+        self.edit(nid, new=True)
 
     def _free_spot(self, pos):
         """Note in empty space: under the cursor at the depth of the line nearest on screen
@@ -1036,9 +1047,9 @@ class NotesTool:
         cam = vp.cam
         view = -cam.back
         depth = float((cam.target - cam.eye) @ view)
-        curves = vp.scene.pickable_curves()
-        if curves:
-            pts = np.vstack([c.points for c in curves])
+        lines = vp._shown_lines()
+        if lines:
+            pts = np.vstack([read.points(o, member_part) for o, member_part in lines])
             screen, ok = vp.project(pts)
             dist = np.hypot(screen[:, 0] - pos.x(), screen[:, 1] - pos.y())
             dist[~ok | np.isnan(dist)] = np.inf
@@ -1052,89 +1063,81 @@ class NotesTool:
         s = (depth - float((origin - cam.eye) @ view)) / max(float(d @ view), 1e-9)
         return origin + d * s
 
-    def _drop_checkpoint(self):
-        """Undo the step just saved, without keeping it for Ctrl+Y."""
-        scene = self.vp.scene
-        if scene.undo() and scene._redo:
-            scene._redo.pop()
-
     def delete(self, nid):
         vp = self.vp
-        note = vp.scene.note_by_id(nid)
-        if note is None:
+        note = read.note(vp.scene, nid)
+        if note is None or not core_notes.removed(vp.scene.core, nid):
             return
-        vp.scene.checkpoint()
-        vp.note_list().remove(note)
-        if vp.ws.timing_mode:  # shots: their cameras go along (they lie only on their board)
+        vp.scene.core.step()
+        if vp.ws.timing_mode:  # shots: their cameras go along (they lie only on their board – read.shots)
+            shots = read.shots(vp.scene)
             for v in vp.ws.viewports:
-                if v._look is not None and vp.scene.timing.note_of(vp.scene.timing.camera_by_id(v._look)) is note:
+                if v._look is not None and shots.camera_by_id(v._look) is None:
                     v.leave_camera()
-            vp.scene.timing.cams = [c for c in vp.scene.timing.cams if c.note != note.id]
             vp.ws.timing_changed.emit()
         if vp.ws.active_note == nid:
             vp.ws.active_note = None
-        vp.notify(tr("Notiz {0} gelöscht – Strg+Z holt sie zurück").format(note.title or PLACEHOLDER))
+        vp.notify(keymap.fmt(tr('Note {0} deleted – {key:edit.undo} brings it back')).format(note.title or PLACEHOLDER))
         vp._changed()
 
     def set_scene_scale(self, factor):
-        """Note size of the scene: factor on all font sizes (stored with the scene)."""
-        factor = max(0.01, min(float(factor), 10000.0))
-        if abs(factor - float(getattr(self.vp.scene, "note_scale", 1.0))) < 1e-9:
-            return
-        self.vp.scene.note_scale = factor
-        self.vp.scene.dirty = True
-        self.vp.notify(tr("Notizgröße der Szene: × {0:g}").format(factor))
-        self.vp._changed()
+        """Note size of the scene: factor on all font sizes (stored with the scene; one undo step)."""
+        core = self.vp.scene.core
+        if self._written(core_notes.size_set(core, factor)):
+            self.vp.notify(tr("Note size of the scene: × {0:g}").format(read.note_size(core)))
 
     def ask_scene_scale(self):
         from PySide6.QtWidgets import QInputDialog
-        value, ok = QInputDialog.getDouble(self.vp, tr("Notizgröße der Szene"), tr("Faktor auf alle Notizen dieser Szene:"),
-                                           float(getattr(self.vp.scene, "note_scale", 1.0)), 0.01, 10000.0, 2)
+        value, ok = QInputDialog.getDouble(self.vp, tr("Note size of the scene"), tr("Factor for all notes of this scene:"),
+                                           read.note_size(self.vp.scene.core), 0.01, 10000.0, 2)
         if ok:
             self.set_scene_scale(value)
 
     def set_size(self, nid, size):
-        note = self.vp.scene.note_by_id(nid)
-        if note is None or note.size == size:
+        if not core_notes.set_values(self.vp.scene.core, nid, size=size):
             return
-        self.vp.scene.checkpoint()
-        note.size = size
+        self.vp.scene.core.step()
         self.last_size = size
         self.vp._changed()
 
     def set_follow(self, nid, follow):
-        note = self.vp.scene.note_by_id(nid)
+        note = read.note(self.vp.scene, nid)
         if note is None:
             return
-        self.vp.scene.checkpoint()
-        note.yaw = None if follow else notes.yaw_of(notes.right_vector(note, self.vp.cam.right))
+        yaw = None if follow else float(notes.yaw_of(notes.right_vector(note.yaw, self.vp.cam.right)))
+        if core_notes.set_values(self.vp.scene.core, nid, yaw=yaw):
+            self.vp.scene.core.step()
         self.vp._changed()
 
     def start_rotate(self, nid):
         vp = self.vp
-        note = vp.scene.note_by_id(nid)
+        note = read.note(vp.scene, nid)
         x = vp._last_pos.x() if vp._last_pos is not None else vp.width() / 2
-        vp.scene.checkpoint()
-        yaw0 = notes.yaw_of(notes.right_vector(note, vp.cam.right))
-        note.yaw = yaw0
+        yaw0 = float(notes.yaw_of(notes.right_vector(note.yaw, vp.cam.right)))
+        core_notes.set_values(vp.scene.core, nid, yaw=yaw0)  # (open step until the click; Esc takes it back)
         self.drag = {"kind": "rotate", "note": nid, "yaw0": yaw0, "x0": x}
+        vp._mode = "note"  # a modal gesture of the viewport (Viewport._handgriff): also ends on withdrawal
         vp.ws.active_note = nid
-        vp.notify(tr("Notiz drehen: Maus links/rechts · Strg: 15°-Schritte · Klick: fertig · Esc/Rechtsklick: zurück"))
+        vp.notify(tr("Rotate note: mouse left/right · Ctrl: 15° steps · click: done · Esc/right-click: back"))
         vp.update()
+
+    @property
+    def rotates(self):
+        """Is a note being rotated (R: until the click)?"""
+        return self.drag is not None and self.drag["kind"] == "rotate"
 
     def _end_rotate(self, keep):
         self.drag = None
-        if not keep:
-            self._drop_checkpoint()
+        self.vp._mode = None
+        core = self.vp.scene.core
+        if keep:
+            core.step()
+        else:
+            core.discard()
         self.vp._changed()
 
     def clear_anchors(self, nid):
-        note = self.vp.scene.note_by_id(nid)
-        if note is None or not note.anchors:
-            return
-        self.vp.scene.checkpoint()
-        note.anchors = []
-        self.vp._changed()
+        self._written(core_notes.anchor_emptied(self.vp.scene.core, nid))
 
     def open_board(self, nid):
         from .note_board import open_board
@@ -1144,29 +1147,30 @@ class NotesTool:
     def snapshot(self, nid):
         """Camera button: view (without controls) as image onto the board of the note – in shots a new camera."""
         from .note_board import insert_snapshot
-        note = self.vp.scene.note_by_id(nid)
+        note = read.note(self.vp.scene, nid)
         if self.vp.ws.timing_mode and note is not None:
             self.vp.ws.active_note = nid
             self.vp.new_timing_camera(note)
             return
         if insert_snapshot(self.vp, nid) is not None and note is not None:
-            self.vp.notify(tr("{0}: Ansicht ins Notizbrett eingefügt – Doppelklick aufs Bild fliegt hierher zurück").format(note.title or PLACEHOLDER))
+            self.vp.notify(tr("{0}: view inserted into the note board – double-click the picture to fly back here").format(note.title or PLACEHOLDER))
 
     def _menu(self, hit, global_pos):
         vp = self.vp
         nid = hit[1]
-        note = vp.scene.note_by_id(nid)
+        note = read.note(vp.scene, nid)
         menu = QMenu(vp)
         if hit[0] == "member":
-            menu.addAction(tr("Aus Krake entfernen\tEntf"), lambda: self.remove_member(nid, *hit[2]))
+            menu.addAction(tr("Remove from octopus") + "\t" + keymap.label("notes.delete"),
+                           lambda: self.remove_member(nid, *hit[2]))
             menu.exec(global_pos)
             return
         if hit[0] == "anchor":
             j = hit[2]
-            menu.addAction(tr("Auswahl zur Krake hinzufügen"), lambda: self.add_selection(nid, j))
-            menu.addAction(tr("Krake leeren"), lambda: self.clear_members(nid, j)).setEnabled(bool(note.anchors[j].members))
+            menu.addAction(tr("Add selection to octopus"), lambda: self.add_selection(nid, j))
+            menu.addAction(tr("Clear octopus"), lambda: self.clear_members(nid, j)).setEnabled(bool(note.anchors[j].members))
             menu.addSeparator()
-            menu.addAction(tr("Verbindung lösen\tEntf"), lambda: self._remove_anchor(nid, j))
+            menu.addAction(tr("Detach") + "\t" + keymap.label("notes.delete"), lambda: self._remove_anchor(nid, j))
             menu.exec(global_pos)
             return
         vp.ws.active_note = nid
@@ -1176,46 +1180,41 @@ class NotesTool:
             a.setChecked(note.size == size)
             a.triggered.connect(lambda _=False, s=size: self.set_size(nid, s))
         # Note size of the whole scene: factor on all font sizes (large scenes need larger notes)
-        scale = float(getattr(vp.scene, "note_scale", 1.0))
-        sub = menu.addMenu(tr("Notizgröße der Szene: × {0:g}").format(scale))
+        scale = read.note_size(vp.scene.core)
+        sub = menu.addMenu(tr("Note size of the scene: × {0:g}").format(scale))
         for k in NOTE_SCALES:
             a = sub.addAction(f"× {k:g}")
             a.setCheckable(True)
             a.setChecked(abs(scale - k) < 1e-6)
             a.triggered.connect(lambda _=False, k=k: self.set_scene_scale(k))
         sub.addSeparator()
-        sub.addAction(tr("Eigener Wert …"), self.ask_scene_scale)
+        sub.addAction(tr("Custom value …"), self.ask_scene_scale)
         menu.addSeparator()
-        follow = menu.addAction(tr("Mit der Kamera drehen"))
+        follow = menu.addAction(tr("Rotate with the camera"))
         follow.setCheckable(True)
         follow.setChecked(note.yaw is None)
         follow.toggled.connect(lambda on: self.set_follow(nid, on))
-        menu.addAction(tr("Drehen\tR"), lambda: self.start_rotate(nid))
+        menu.addAction(tr("Rotate") + "\t" + keymap.label("notes.rotate"), lambda: self.start_rotate(nid))
         menu.addSeparator()
-        menu.addAction(tr("Überschrift bearbeiten\tDoppelklick"), lambda: self.edit(nid))
-        menu.addAction(tr("Notizbrett öffnen"), lambda: self.open_board(nid))
-        menu.addAction(tr("Neue Kamera (Screenshot ins Brett)") if vp.ws.timing_mode else tr("Ansicht ins Notizbrett (Bild)"),
+        menu.addAction(tr("Edit heading\tDouble-click"), lambda: self.edit(nid))
+        menu.addAction(tr("Open note board"), lambda: self.open_board(nid))
+        menu.addAction(tr("New camera (screenshot onto the board)") if vp.ws.timing_mode else tr("View to note board (picture)"),
                        lambda: self.snapshot(nid))
-        menu.addAction(tr("Verbindungen lösen"), lambda: self.clear_anchors(nid)).setEnabled(bool(note.anchors))
+        menu.addAction(tr("Detach all"), lambda: self.clear_anchors(nid)).setEnabled(bool(note.anchors))
         if len(note.anchors) == 1:  # one anchor: the octopus right here (with several: right click on the anchor point)
-            menu.addAction(tr("Auswahl zur Krake hinzufügen"), lambda: self.add_selection(nid, 0))
+            menu.addAction(tr("Add selection to octopus"), lambda: self.add_selection(nid, 0))
         menu.addSeparator()
-        menu.addAction(tr("Löschen\tEntf"), lambda: self.delete(nid))
+        menu.addAction(tr("Delete") + "\t" + keymap.label("notes.delete"), lambda: self.delete(nid))
         menu.exec(global_pos)
         vp.update()
 
     def _remove_anchor(self, nid, index):
-        note = self.vp.scene.note_by_id(nid)
-        if note is None or index >= len(note.anchors):
-            return
-        self.vp.scene.checkpoint()
-        del note.anchors[index]
-        self.vp._changed()
+        self._written(core_notes.anchor_set(self.vp.scene.core, nid, index, None))
 
         # --- Typing the heading --------------------------------------------------
     def edit(self, nid, new=False):
         vp = self.vp
-        note = vp.scene.note_by_id(nid)
+        note = read.note(vp.scene, nid)
         if note is None:
             return
         self.finish_edit()
@@ -1227,12 +1226,12 @@ class NotesTool:
         ed.setFrame(False)
         ed.setFont(note_font(px))
         ed.setText(note.title)
-        ed.setPlaceholderText(tr("Überschrift"))
+        ed.setPlaceholderText(tr("Heading"))
         paper, ink = QColor(theme.PAPER), QColor(theme.GRAPHITE)
         ed.setStyleSheet(f"QLineEdit {{ background: rgba({paper.red()}, {paper.green()}, {paper.blue()}, 225); "
                          f"color: rgb({ink.red()}, {ink.green()}, {ink.blue()}); border: none; "
                          f"border-bottom: 1px solid rgb({ink.red()}, {ink.green()}, {ink.blue()}); padding: 0 4px; }}")
-        width = max(220, int(QFontMetricsF(ed.font()).horizontalAdvance(note.title or tr("Überschrift")) + 40))
+        width = max(220, int(QFontMetricsF(ed.font()).horizontalAdvance(note.title or tr("Heading")) + 40))
         x, y = (s[0] if ok.all() else (vp.width() / 2, vp.height() / 2))
         ed.setGeometry(int(x) - 4, int(y), width, int(px * 1.5))
         ed.returnPressed.connect(self.finish_edit)
@@ -1241,7 +1240,7 @@ class NotesTool:
         ed.show()
         ed.setFocus()
         ed.selectAll()
-        vp.notify(tr("Überschrift tippen – Enter: fertig · Esc: abbrechen"))
+        vp.notify(tr("Type a heading – Enter: done · Esc: cancel"))
         vp.update()
 
     def finish_edit(self, cancel=False):
@@ -1253,15 +1252,15 @@ class NotesTool:
         text = ed.text().strip()
         ed.hide()
         ed.deleteLater()
-        note = vp.scene.note_by_id(nid)
-        if note is not None:
+        if read.note(vp.scene, nid) is not None:
+            core = vp.scene.core
             if new and cancel and not text:
-                self._drop_checkpoint()  # Esc on an empty new note: gone again
+                core.discard()  # Esc on an empty new note: gone again
                 vp.ws.active_note = None
-            elif not cancel and text != old:
-                if not new:
-                    vp.scene.checkpoint()
-                note.title = text
+            else:
+                if not cancel and text != old:
+                    core_notes.set_values(core, nid, title=text)
+                core.step()
         vp.setFocus()
         vp._changed()
 
@@ -1277,38 +1276,20 @@ class NotesTool:
         self.finish_edit(cancel=True)
 
 
-def _same(a, b):
-    return a.obj_id == b.obj_id and a.curve_id == b.curve_id
+def _same(m, target):
+    """Is the arm m (read.Arm) the part the target (notes.arm) names?"""
+    return m.obj_id == target["obj"] and m.curve_id == target["curve"]
 
 
-def _member_points(obj, scene=None):
-    """Points of a part of the octopus in the world (mesh: corners, surface: net, stroke object: lines, null: everything inside)
-    or None."""
-    if scene is not None and obj in scene.nulls:
-        pts = [q for c in scene.descendants(obj) if not isinstance(c, type(obj))
-               for q in [_member_points(c)] if q is not None and len(q)]
-        return np.vstack(pts) if pts else None
-    if hasattr(obj, "geo"):
-        if obj.missing or not len(obj.geo.vertices):
-            return None
-        return obj.geo.vertices.astype(float) @ obj.xform[:3, :3].T + obj.xform[:3, 3]
-    if hasattr(obj, "fill_mesh"):
-        mesh = obj.fill_mesh()
-        return None if mesh is None else np.asarray(mesh[0], float)
-    if hasattr(obj, "curves"):
-        pts = [c.points for c in obj.curves if len(c.points)]
-        return np.vstack(pts) if pts else None
-    return None
-
-
-def _expand(scene, obj):
-    """Selection -> parts of the octopus: meshes, surfaces (no helper surfaces), stroke objects and nulls (one arm for the
-    whole group, meaning everything inside)."""
-    if obj is None or getattr(obj, "aid", False):
-        return []
-    if hasattr(obj, "geo") or hasattr(obj, "fill_mesh") or hasattr(obj, "curves") or obj in scene.nulls:
-        return [obj]
-    return []  # planes
+def _octopus_part(core, id):
+    """Can a selected thing be a part of the octopus? Meshes, surfaces (no helper surfaces), stroke objects and nulls
+    (one arm for the whole group, meaning everything inside) – no planes."""
+    hit = read.find(core, id)
+    if hit is None:
+        return False
+    if hit[1] is not None:
+        return not model.helper_surface(hit[1])
+    return hit[0].kind in ("mesh", "lines", "null")
 
 
 class _EscapeFilter(QObject):

@@ -404,9 +404,9 @@ def edge_map(pv, crease_deg, parts=True):
         if parts:
             e |= both & (part[a] != part[b])                          # border between two parts
         e |= both & ((nrm[a] * nrm[b]).sum(-1) < cosl)                # crease
-        da, db = depth[a], depth[b]
+        existing, db = depth[a], depth[b]
         with np.errstate(invalid="ignore"):
-            e |= both & (np.abs(da - db) > 0.02 * np.minimum(da, db) + 1e-6)   # one surface in front of another
+            e |= both & (np.abs(existing - db) > 0.02 * np.minimum(existing, db) + 1e-6)   # one surface in front of another
         E[a] |= e & ca; E[b] |= e & cb                                # the edge pixel sits on the geometry
         E[a] |= e & ~ca & ~cb                                         # (never both empty)
     return E

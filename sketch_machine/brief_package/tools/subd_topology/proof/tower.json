@@ -1,0 +1,165 @@
+{
+ "verts": 2656,
+ "faces": 2608,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 4,
+  "4": 2552,
+  "5": 4,
+  "b3": 96
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "5": 4,
+  "3": 4
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 485,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 11,
+   "tags": [
+    "hull",
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.579,
+    -0.7322,
+    0.9543
+   ]
+  },
+  {
+   "v": 523,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 11,
+   "tags": [
+    "hull",
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.579,
+    0.7322,
+    0.9543
+   ]
+  },
+  {
+   "v": 1196,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 11,
+   "tags": [
+    "hull",
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.421,
+    -0.7322,
+    0.9543
+   ]
+  },
+  {
+   "v": 1234,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 11,
+   "tags": [
+    "hull",
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    4.421,
+    0.7322,
+    0.9543
+   ]
+  },
+  {
+   "v": 2447,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.4713,
+    0.1628,
+    2.1889
+   ]
+  },
+  {
+   "v": 2457,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.4713,
+    -0.1628,
+    2.1889
+   ]
+  },
+  {
+   "v": 2475,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.5287,
+    -0.1628,
+    2.1889
+   ]
+  },
+  {
+   "v": 2485,
+   "valence": 3,
+   "boundary": false,
+   "bend": 2.0,
+   "hops": 3,
+   "tags": [
+    "tower"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    3.5287,
+    0.1628,
+    2.1889
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "tower on a hull: filleted T-junction"
+}

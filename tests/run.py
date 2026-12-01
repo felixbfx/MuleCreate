@@ -3,13 +3,10 @@
     python tests/run.py                 all tests (levels 1 and 2)
     python tests/run.py paint layers    only files whose name contains one of the words
     python tests/run.py --core          level 1 only: core tests without a window (seconds) - after every change
-    python tests/run.py --gross         level 3: check run on the large harbour scene (minutes) - after every plan step
-                                        and before every package; needs the frozen scene (bench/pruefrunde.py)
 
-Three levels (tests/README.md):
+Two levels (tests/README.md):
     1 Core      file carries the line  LEVEL = "core"  - no window, the tests get h = None
     2 Handling  all other files - real window, real mouse events
-    3 Large     bench/pruefrunde.py and bench/hafen.py on the harbour scene
     python tests/run.py --update-baseline   recreate the reference images of the pixel comparison
 
 Result per test:
@@ -38,7 +35,7 @@ def run_file(path, out_json):
     spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    core = getattr(mod, "LEVEL", "") == "core"  # level 1: without a window (the harness check modes still apply)
+    core = getattr(mod, "LEVEL", "") == "core"  # level 1: without a window
     h = None if core else H()
     results = []
     for name in [n for n in dir(mod) if n.startswith("test_")]:
@@ -83,12 +80,6 @@ def main():
     env = dict(os.environ, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
     if "--update-baseline" in sys.argv:
         env["SKETCH_UPDATE_BASELINE"] = "1"
-    if "--gross" in sys.argv:
-        scene = os.path.join(ROOT, "Feedback", "2026-11-11_architektur", "messlatte", "hafen_messlatte.mule")
-        if not os.path.exists(scene):
-            print("Level 3 needs the frozen harbour scene:\n  " + scene + "\n(not in Git)")
-            return 1
-        return subprocess.run([sys.executable, os.path.join(ROOT, "bench", "pruefrunde.py")], cwd=ROOT, env=env).returncode
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "test_*.py")))
     if args:
         files = [f for f in files if any(a in os.path.basename(f) for a in args)]

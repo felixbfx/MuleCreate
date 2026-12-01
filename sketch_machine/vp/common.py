@@ -5,21 +5,18 @@ import time
 
 import moderngl
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
                                QInputDialog, QLabel, QMenu, QSlider, QWidget, QWidgetAction)
 
 from ..camera import Camera, view_for_back
-from ..clipboard import Clipboard
 from ..gizmo import TOOLS, TransformGizmo
 from ..note_tool import NotesTool
 from .. import light as light_mod
 from ..renderer import Renderer, ortho_matrix, projection_matrix
-from .. import clipboard, components, edges, extrude, fill, loft, network, shapes
-from ..scene import (SYMMETRY_PLANES, Curve, ExtrudeSurface, LoftSurface, MeshObject, NullObject, PatchSurface,
-                    PivotHandle, Plane, StrokeObject, SurfaceObject, TransformSet, inherit)
+from .. import components, fill, network, shapes
 from ..workspace import SHARED, Workspace
 from .. import theme
 from .. import timing as timing_mod
@@ -32,7 +29,8 @@ NEAR = 0.05
 NEAR_PER_DIST = 0.001  # front clipping plane grows along from NEAR at NEAR_PER_DIST = 50 m distance (ratio to far stays)
 FLIGHT_SECONDS = 0.3
 FOCUS_DIST = 20.0  # at plane size 10
-PLANE_STEP = 0.25  # per mouse wheel notch at home distance, scaled with the camera distance
+PLANE_STEP = 0.25  # per notch ([ ], or the mouse wheel set to move the plane) at home distance, scaled with the distance
+WHEEL_ZOOM = 0.15  # zoom per mouse wheel notch (camera distance × e^-0.15)
 PIXELS_PER_STEP = 40  # Shift + RMB: this many pixels correspond to one notch
 LIGHT_BUTTON = 11  # radius of the light buttons at the right viewport edge
 SUN_DISC = 62  # radius of the sky disc (edit sun)
@@ -51,8 +49,16 @@ FAINT_MIX = 0.45  # sketch brief: parts also meant by a note (octopus) highlight
 EDIT_GLOW = 0.1  # edit mode: lines (edge mode) or surfaces (surface mode) this much toward the selection color
 PICK_PX = 8  # click tolerance for lines
 POINT_PX = 9  # point mode: a point (line end, corner) must be this close to the cursor
-COMPONENT_NAMES = {"point": tr("Punkte"), "edge": tr("Kanten"), "face": tr("Flächen")}
-END_SNAP_PX = 7  # line ends only snap this close – beyond that the line under the cursor wins (dense grids)
+COMPONENT_NAMES = {"point": tr("Points"), "edge": tr("edges"), "face": tr("Surfaces")}
+
+
+def end_snap_px():
+    """Line ends only snap this close (pixels) – beyond that the line under the cursor wins (dense grids).
+    Preferences → Drawing (magnet_px)."""
+    from .. import prefs
+    return prefs.get("magnet_px")
+
+
 END_GAP_PX = 10
 FREE_POINT_PX = 10  # free mode: points (ends, corners, inserted ones) snap this close – before lines
 FREE_SPAN_MIN = 0.05  # free mode: the start–target connection points almost along the view direction (sin < this), no spanning plane
@@ -96,63 +102,14 @@ GIZMO_MARGIN = 62
 AXES = tuple((name, axis, color) for (name, axis), color in zip(
     (("X", np.array([1.0, 0, 0])), ("Y", np.array([0, 1.0, 0])), ("Z", np.array([0, 0, 1.0]))), AXIS_COLORS))
 
-# colors (scheme "Zeichenbüro") are in theme.py: active = Prussian blue, selected = terracotta,
+# colors (scheme "Drawing office") are in theme.py: active = Prussian blue, selected = terracotta,
 # both = sage green
 GENERATED_PAPER_MIX = 0.45  # connecting lines added by filling: lighter (toward paper)
-
-
-class _TriangleGrid:
-    """Grid over the triangles of a surface: which triangles are near a point?"""
-
-    def __init__(self, verts, tris):
-        v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
-        self.v0, self.e1, self.e2 = v0, v1 - v0, v2 - v0
-        n = np.cross(self.e1, self.e2)
-        size = np.linalg.norm(n, axis=1)
-        self.ok = size > 1e-9 * max(float(size.max()), 1e-18) if len(size) else size > 0  # slivers without direction
-        self.n = np.where(self.ok[:, None], n / np.maximum(size, 1e-30)[:, None], 0.0)
-        self.cent = (v0 + v1 + v2) / 3
-        lo = np.minimum(np.minimum(v0, v1), v2)
-        hi = np.maximum(np.maximum(v0, v1), v2)
-        size = float(np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))) if len(verts) else 1.0
-        self.cell = max(float(np.percentile(np.max(hi - lo, axis=1), 95)) * 2, size * 1e-3, 1e-9)
-        a = np.floor(lo / self.cell).astype(np.int64)
-        b = np.floor(hi / self.cell).astype(np.int64)
-        self.cells = {}
-        for k in range(len(tris)):
-            for x in range(a[k, 0], b[k, 0] + 1):
-                for y in range(a[k, 1], b[k, 1] + 1):
-                    for z in range(a[k, 2], b[k, 2] + 1):
-                        self.cells.setdefault((x, y, z), []).append(k)
-        self.cells = {key: np.array(v, np.int64) for key, v in self.cells.items()}
-
-    def near(self, point):
-        return self.near_cell(tuple(int(c) for c in np.floor(np.asarray(point) / self.cell)))
-
-    def near_cell(self, key):
-        """Triangles in cell key and its neighbors (computed once per cell)."""
-        memo = self.__dict__.setdefault("_near", {})
-        if key not in memo:
-            x, y, z = key
-            parts = [self.cells[k] for k in ((x + dx, y + dy, z + dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                                             for dz in (-1, 0, 1)) if k in self.cells]
-            memo[key] = np.unique(np.concatenate(parts)) if parts else None
-        return memo[key]
 
 
 # (id points, id triangles) -> grid. The shape is in both: net fill surfaces keep the same triangle array (rest net)
 # on every shape change, only the points are new – by triangles alone the pen would hit the old shape
 _TRI_GRIDS = {}
-
-
-def _triangle_grid(mesh):
-    key = (id(mesh[0]), id(mesh[1]))
-    entry = _TRI_GRIDS.get(key)
-    if entry is None or entry[0] is not mesh[0] or entry[1] is not mesh[1]:
-        if len(_TRI_GRIDS) > 64:
-            _TRI_GRIDS.clear()
-        entry = _TRI_GRIDS[key] = (mesh[0], mesh[1], _TriangleGrid(np.asarray(mesh[0], float), np.asarray(mesh[1])))
-    return entry[2]
 
 
 def _grid_step(verts):
@@ -189,30 +146,14 @@ def _dist_to_triangles_fast(points, tri, block=512):
     return out
 
 
-def _near_mesh(points, mesh, tol):
-    """Which points are at most tol from the surface? Each point is checked only against the triangles
-    of its grid cell and the neighboring cells (_TriangleGrid), grouped by cell – instead of against all triangles
-    (curve surfaces have over 13,000; that cost up to a minute on double click)."""
-    points = np.asarray(points, float)
-    out = np.zeros(len(points), bool)
-    if not len(points):
-        return out
-    grid = _triangle_grid(mesh)
-    if tol > grid.cell:  # margin larger than a cell: the neighboring cells are not enough, check all
-        verts, tris = mesh[0], mesh[1]
-        return _dist_to_triangles_fast(points, np.asarray(verts, float)[tris]) <= tol
-    cells = np.floor(points / grid.cell).astype(np.int64)
-    uniq, inverse = np.unique(cells, axis=0, return_inverse=True)
-    inverse = inverse.ravel()
-    for u, key in enumerate(uniq.tolist()):
-        cand = grid.near_cell(tuple(key))
-        if cand is None:
-            continue
-        members = np.flatnonzero(inverse == u)
-        v0 = grid.v0[cand]
-        tri = np.stack([v0, v0 + grid.e1[cand], v0 + grid.e2[cand]], axis=1)
-        out[members] = _dist_to_triangles_fast(points[members], tri) <= tol
-    return out
+def _closest_on(points, point):
+    """(distance, segment index, parameter) of the nearest point of the polyline to point."""
+    a, b = points[:-1], points[1:]
+    ab = b - a
+    t = np.clip(np.einsum("ij,ij->i", point - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18), 0, 1)
+    d = np.linalg.norm(a + ab * t[:, None] - point, axis=1)
+    i = int(np.argmin(d))
+    return d[i], i, t[i]
 
 
 def _closest_on_polyline(points, p):

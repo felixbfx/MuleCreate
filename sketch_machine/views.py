@@ -163,7 +163,3 @@ class ViewArea(QWidget):
         self.ws.current = self.viewports()[0]
         self.ws.current.setFocus()
 
-    def set_single_camera(self, data):
-        """Old scene files: one camera for the first viewport."""
-        _apply_camera(self.viewports()[0].cam, data)
-        self.ws.current.update()

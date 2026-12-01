@@ -12,7 +12,18 @@ from tests.harness import H
 from tests.test_brief_content import _scene
 from tests.test_brief_cameras import _hero_shot
 from sketch_machine import brief, mcp_server
-from sketch_machine.scene import Scene
+from sketch_machine.core import file as _file, read as _read, notes as _notes
+
+
+def _board(h, board, asset=None):
+    """Set the board of the first note (and an image of the boards) at the core – one undo step (core/notes.py)."""
+    from sketch_machine.core import notes
+    core = h.sc.core
+    if asset is not None:
+        notes.asset_stored(core, *asset)
+    notes.set_values(core, _read.notes(h.sc)[0].id, board=board)
+    core.step()
+    h.v._changed()
 
 
 def _post(h, server, msg):
@@ -66,7 +77,7 @@ def test_protocol_and_tools(h: H):
         assert bad["isError"] and "unknown view" in bad["content"][0]["text"]
         assert "## Views" not in text and "note_images" in text, "live: no empty view list, pointer to the tools"
         assert "board is empty" in _call(h, server, "note_images", note="N1")["content"][0]["text"]
-        h.sc.notes[0].board = {"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "Wing foldable"}]}
+        _board(h, {"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "Wing foldable"}]})
         r = _call(h, server, "note_images", note="wing")
         assert [c["type"] for c in r["content"]] == ["text", "image"] and r["content"][0]["text"].startswith("N1")
         r = _call(h, server, "note_images", note="N1", sections=True)["content"]
@@ -81,7 +92,8 @@ def test_protocol_and_tools(h: H):
 def test_export_clarified_and_hero_prompt(h: H):
     sc = _scene(h)
     _hero_shot(h, sc, "Cockpit")
-    sc.brief_task = {"parts": ["geometry", "look"]}
+    from sketch_machine.core import hierarchy
+    hierarchy.write_brief(sc.core, task={"task": "A wing"})
     server = mcp_server.Server(h.w, port=0).start()
     try:
         folder = os.path.join(tempfile.mkdtemp(), "k_brief")
@@ -96,11 +108,13 @@ def test_export_clarified_and_hero_prompt(h: H):
         assert "# Project document" in live and "Live from Mule (no export folder)" in live, "live with project part"
         r = _call(h, server, "write_clarified", summary="A wing.",
                   answers=[{"question": "Foldable?", "answer": "Yes"}, {"question": "Colour?", "answer": ""}])
-        assert not r["isError"] and sc.brief_clarified["answers"] == [{"question": "Foldable?", "answer": "Yes"}]
+        from sketch_machine.core import file, read
+        clarified = lambda scene: read.brief(scene.core)[1]
+        assert not r["isError"] and clarified(sc)["answers"] == [{"question": "Foldable?", "answer": "Yes"}]
         assert "- Foldable? → Yes" in open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
         _call(h, server, "write_clarified", answers=[{"question": "foldable? ", "answer": "No, rigid"},
                                                      {"question": "Colour?", "answer": "Red"}])
-        assert sc.brief_clarified == {"summary": "A wing.", "answers": [
+        assert clarified(sc) == {"summary": "A wing.", "answers": [
             {"question": "foldable?", "answer": "No, rigid"}, {"question": "Colour?", "answer": "Red"}],
             "history": [{"question": "Foldable?", "answer": "Yes"}]}, \
             "added: same question replaced (old answer into the history), new one added, summary stays"
@@ -115,12 +129,14 @@ def test_export_clarified_and_hero_prompt(h: H):
         md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
         assert md.count("## Clarified with the artist before export") == 1 and "No, rigid" in md, \
             "clarified points come back with every export"
-        assert "prompt approved by the artist (use it, no need to ask again): Glider, sunset, glossy" in md
-        base = tempfile.mkdtemp()
-        again = Scene.from_dict(sc.to_dict(base), base)
-        assert again.brief_clarified == sc.brief_clarified
-        assert "Glider, sunset, glossy" in json.dumps(again.notes[0].board)
-        assert "set_hero_prompt" in h.w.claude_prompt(folder) and folder in h.w.claude_prompt(folder)
+        cams = json.load(open(os.path.join(folder, "brief.json"), encoding="utf-8"))["cameras"]
+        assert [c.get("prompt") for c in cams] == ["Glider, sunset, glossy"], "approved prompt with its camera (Mule Image)"
+        path = os.path.join(tempfile.mkdtemp(), "again.mule")
+        file.save(sc, path)
+        again = file.open_scene(path)[0]
+        assert clarified(again) == clarified(sc)
+        assert "Glider, sunset, glossy" in json.dumps(read.notes(again)[0].board)
+        assert os.path.normpath(folder) in h.w.claude_prompt(folder)
     finally:
         server.stop()
 
@@ -131,9 +147,9 @@ def test_image_captions(h: H):
     from tests.test_notes import _png
     sc = _scene(h)
     _hero_shot(h, sc, "Cockpit")
-    items = sc.notes[0].board["items"]
+    items = _read.notes(sc)[0].board["items"]
     for k in range(9):
-        sc.assets[f"ref{k}.png"] = _png(40, 30, 0x101010 * k)
+        _notes.asset_stored(sc.core, f"ref{k}.png", _png(40, 30, 0x101010 * k)); sc.core.step()
         items.append({"kind": "image", "x": 600, "y": 100 * k, "scale": 1.0, "file": f"ref{k}.png"})
     server = mcp_server.Server(h.w, port=0).start()
     try:
@@ -170,19 +186,19 @@ def test_dictated_note(h: H):
     from sketch_machine import board_links
     from sketch_machine.note_board import StrokeItem, TextBlock, _populate
     sc = _scene(h)
-    sc.assets["ref.png"] = _png(200, 100, 0x406080)
-    sc.notes[0].board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "ref.png"},
-                                   {"kind": "text", "x": 280, "y": 0, "w": 200, "text": "Already there"}]}
+    _board(h, {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "ref.png"},
+                         {"kind": "text", "x": 280, "y": 0, "w": 200, "text": "Already there"}]},
+           asset=("ref.png", _png(200, 100, 0x406080)))
     server = mcp_server.Server(h.w, port=0).start()
     try:
         r = _call(h, server, "dictate_note", text="Project: everything in grey")
         assert not r["isError"] and "project" in r["content"][0]["text"]
-        assert sc.global_note.board["items"][-1]["text"] == "Project: everything in grey"
+        assert _read.project_note(sc).board["items"][-1]["text"] == "Project: everything in grey"
         r = _call(h, server, "dictate_note", note="N1", text="Hinge left\n- made of brass",
                   images=[{"file": "notes/ref.png", "at": [0.2, 0.5]}, {"file": "doesnotexist.png"}])
         assert not r["isError"] and "1 arrow" in r["content"][0]["text"] and "doesnotexist.png" in r["content"][0]["text"]
         g = QGraphicsScene()
-        _populate(g, sc, sc.notes[0].board)
+        _populate(g, sc, _read.notes(sc)[0].board)
         texts = [i for i in g.items() if isinstance(i, TextBlock)]
         new = next(t for t in texts if t.toPlainText().startswith("Hinge"))
         old = next(t for t in texts if t.toPlainText() == "Already there")
@@ -192,9 +208,9 @@ def test_dictated_note(h: H):
         assert len(links) == 1 and links[0]["kind"] == "link" and links[0]["source"] is new, links
         assert abs(links[0]["uv"][0] - 0.2) < 0.02 and abs(links[0]["uv"][1] - 0.5) < 0.02, links[0]["uv"]
         g.clear()
-        h.sc.undo()
-        assert not any(i.get("text", "").startswith("Hinge") for i in sc.notes[0].board["items"]), "one undo step"
-        assert not any(i["kind"] == "stroke" for i in sc.notes[0].board["items"])
+        h.v.undo()
+        assert not any(i.get("text", "").startswith("Hinge") for i in _read.notes(sc)[0].board["items"]), "one undo step"
+        assert not any(i["kind"] == "stroke" for i in _read.notes(sc)[0].board["items"])
         note, board = _open_board(h)  # open board: enter it there (otherwise it would overwrite the note)
         try:
             r = _call(h, server, "dictate_note", text="Entered while open")
@@ -214,9 +230,9 @@ def test_edit_note(h: H):
     from tests.test_notes import _open_board, _close
     from sketch_machine.note_board import TextBlock
     sc = _scene(h)
-    sc.notes[0].board = {"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "Hinge left, made of brass"},
-                                   {"kind": "text", "x": 0, "y": 90, "w": 200, "text": "Handle made of brass"},
-                                   {"kind": "text", "x": 0, "y": 180, "w": 200, "text": "get rid of this"}]}
+    _board(h, {"items": [{"kind": "text", "x": 0, "y": 0, "w": 200, "text": "Hinge left, made of brass"},
+                         {"kind": "text", "x": 0, "y": 90, "w": 200, "text": "Handle made of brass"},
+                         {"kind": "text", "x": 0, "y": 180, "w": 200, "text": "get rid of this"}]})
     server = mcp_server.Server(h.w, port=0).start()
     try:
         r = _call(h, server, "edit_note", note="N1", old="brass", new="steel")
@@ -225,11 +241,11 @@ def test_edit_note(h: H):
         r = _call(h, server, "edit_note", note="N1", old="left, made of brass", new="right, made of steel",
                   title="Flap")
         assert not r["isError"], r
-        texts = [i["text"] for i in sc.notes[0].board["items"] if i["kind"] == "text"]
+        texts = [i["text"] for i in _read.notes(sc)[0].board["items"] if i["kind"] == "text"]
         assert texts == ["Hinge right, made of steel", "Handle made of brass", "get rid of this"], texts
-        assert sc.notes[0].title == "Flap"
-        h.sc.undo()
-        assert sc.notes[0].board["items"][0]["text"] == "Hinge left, made of brass", "one undo step"
+        assert _read.notes(sc)[0].title == "Flap"
+        h.v.undo()
+        assert _read.notes(sc)[0].board["items"][0]["text"] == "Hinge left, made of brass", "one undo step"
         assert _call(h, server, "edit_note", old="x")["isError"], "without an open board: name the note"
         note, board = _open_board(h)
         try:
@@ -243,3 +259,103 @@ def test_edit_note(h: H):
             _close(h, board)
     finally:
         server.stop()
+
+
+def test_writers_saved_and_opened(h: H):
+    """Every note writer of the server with the artist's board open, then saved through the window and opened again:
+    dictate_note, edit_note, insert_images, set_image_captions, set_hero_prompt land in the file; each is its own undo
+    step and leaves the artist's unsaved typing on the open board as a step of its own."""
+    from PySide6.QtGui import QColor, QImage
+    from tests.test_notes import _png
+    from sketch_machine.note_board import TextBlock, board_for
+    sc = _scene(h)
+    _hero_shot(h, sc, "Cockpit")
+    _board(h, {"items": list(_read.notes(sc)[0].board.get("items", [])) + [
+        {"kind": "image", "x": 600, "y": 0, "scale": 1.0, "file": "ref.png"},
+        {"kind": "text", "x": 600, "y": 300, "w": 200, "text": "Hinge left"}]}, asset=("ref.png", _png(200, 100, 0x406080)))
+    base = tempfile.mkdtemp()
+    img = QImage(120, 80, QImage.Format_RGB32)
+    img.fill(QColor(90, 120, 60))
+    img.save(os.path.join(base, "fels.png"))
+    keep = h.w.path
+    server = mcp_server.Server(h.w, port=0).start()
+    board = board_for(h.v)
+    try:
+        h.w.path = os.path.join(base, "szene.mule")
+        nid = _read.notes(sc)[0].id
+        board.open(h.v, nid)
+        h.pump(0.05)
+        mine = TextBlock("typed by the artist")
+        mine.setPos(-500, -500)
+        board.gscene.addItem(mine)
+        texts = lambda s: [i.get("text", "") for i in _read.note(s, nid).board.get("items", []) if i["kind"] == "text"]
+        for name, args in (("dictate_note", {"text": "Brass hinge", "images": [{"file": "notes/ref.png"}]}),
+                           ("edit_note", {"old": "Hinge left", "new": "Hinge right"}),
+                           ("insert_images", {"text": "Rock face", "files": [{"path": "fels.png", "caption": "Rock"}]}),
+                           ("set_image_captions", {"captions": [{"file": "notes/ref.png", "caption": "Hinge photo"}]}),
+                           ("set_hero_prompt", {"hero": "Cockpit", "prompt": "Glider at dusk"})):
+            before = len(h.sc.core._undo)
+            r = _call(h, server, name, **args)
+            assert not r["isError"], (name, r)
+            assert len(h.sc.core._undo) == before + (2 if name == "dictate_note" else 1), (name, "own undo step(s)")
+        assert "typed by the artist" in texts(sc) and "Brass hinge" in texts(sc) and "Hinge right" in texts(sc)
+        h.w.save_scene()
+        again = file_open(h.w.path)
+        assert texts(again) == texts(sc), texts(again)
+        items = _read.note(again, nid).board["items"]
+        rock = next(i for i in items if i.get("caption") == "Rock")
+        assert _read.board_image(again, rock["file"]), "the inserted picture is in the file"
+        assert next(i for i in items if i.get("file") == "ref.png")["caption"] == "Hinge photo"
+        assert next(i for i in items if i.get("hero"))["hero_prompt"] == "Glider at dusk"
+        assert any(i.get("arrow", {}).get("to") == "ref.png" for i in items if i["kind"] == "stroke"), "dictated arrow"
+    finally:
+        if board.isVisible():
+            board.close_board()
+        h.v.set_notes_mode(False)
+        h.w.path = keep
+        server.stop()
+
+
+def test_open_step_readers_run_writers_give_up(h: H):
+    """Review G4, N2: a gesture keeps the step open (here opened by hand, as in the middle of a drag).
+    Reading tools (readOnlyHint) run immediately and leave the step open. A writing one waits at most
+    WAIT_S, then answers with a clear refusal – and does NOT run after all later when the step becomes free.
+    A second call afterwards writes exactly once: no duplicate."""
+    from sketch_machine.i18n import tr
+    sc = _scene(h)
+    core = sc.core
+    texts = lambda: [i.get("text") for i in (_read.project_note(sc).board or {}).get("items", [])]
+    assert mcp_server.READERS == {"scene_brief", "render_view", "note_images", "video_frames", "image_captions",
+                                  "review_read", "review_moment"}
+    server = mcp_server.Server(h.w, port=0).start()
+    deadline = mcp_server.WAIT_S
+    mcp_server.WAIT_S = 0.4
+    try:
+        plane = next(o for o in core.objects.values() if o.kind == "plane")
+        core.write(plane.id, name="mitten im Zug")  # an open step, as in a gesture
+        assert core.open
+        t = time.monotonic()
+        r = _call(h, server, "scene_brief")
+        assert not r["isError"] and "## Overview" in r["content"][0]["text"] and time.monotonic() - t < 5
+        r = _call(h, server, "render_view", view="persp")
+        assert not r["isError"] and r["content"][0]["type"] == "image"
+        assert core.open, "a reader closed the gesture's step"
+        before = texts()
+        r = _call(h, server, "dictate_note", text="Bitte nur einmal")
+        assert r["isError"] and r["content"][0]["text"] == tr(
+            "The artist is dragging right now – please call again after the release (nothing was written)"), r
+        assert texts() == before and core.open
+        core.step()  # the gesture ends: the cancelled job must not write after all now
+        h.pump(0.1)
+        assert texts() == before, "the cancelled job still ran after the release"
+        r = _call(h, server, "dictate_note", text="Bitte nur einmal")
+        assert not r["isError"], r
+        h.pump(0.1)
+        assert texts() == before + ["Bitte nur einmal"], texts()
+    finally:
+        mcp_server.WAIT_S = deadline
+        server.stop()
+
+
+def file_open(path):
+    return _file.open_scene(path)[0]

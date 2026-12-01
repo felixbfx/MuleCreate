@@ -21,9 +21,10 @@ import re
 
 import numpy as np
 
-from . import components, i18n, network, paths
+from . import components, i18n, paths
 from .camera import view_for_back
-from .scene import LoftSurface, NullObject, PatchSurface, SurfaceObject
+from .core import curve_surface as kf
+from .core import read, loft_surface as lf, model
 
 FORMAT = "sketch-brief"
 VERSION = 1
@@ -80,21 +81,73 @@ def _bbox(pts):
 
 def _visible(scene):
     """What goes into the brief: everything that is not hidden (eye in the outliner, also via a null above;
-    individually hidden lines; painting on hidden surfaces/meshes)."""
-    hid = scene.is_hidden
+    individually hidden lines; painting on hidden surfaces/meshes) – read from the core (core/read.py):
+    strokes and nulls are core objects, surfaces the surface records of their line object (owner), curves
+    (line object, line or paint stroke), meshes the core objects of the kind "mesh" (their triangles: o.geo.netz)."""
+    core = scene.core
+    gone = lambda o: read.is_hidden(core, o)
+    lines = [o for o in core.objects.values() if o.kind == "lines"]
     # flipbook drawings (timing prototype) do not belong in the brief and export yet: otherwise all frames would lie on top of each other
-    strokes = [st for st in scene.strokes if not hid(st) and st.flipbook is None]
-    surfaces = [f for f in scene.surfaces if not hid(f)]
-    meshes = [m for m in scene.meshes if not hid(m)]
-    nulls = [n for n in scene.nulls if not hid(n)]
-    hidden_hosts = {o.id for o in scene.surfaces + scene.meshes if hid(o)}
-    curves = [(st, c) for st in strokes for c in st.curves
-              if len(c.points) > 1 and not c.hidden and not (c.paint and c.plane_id in hidden_hosts) and c.frame is None]
-    return {"strokes": strokes, "surfaces": surfaces, "meshes": meshes, "nulls": nulls, "curves": curves}
+    strokes = [o for o in lines if not gone(o) and o.settings.get("flipbook") is None]
+    # (only the surfaces shown ask for their shape: a hidden one is not computed for the brief)
+    surfaces = [fl for o in lines if not gone(o) for fl in o.surfaces
+                if not fl.settings.get("hidden") and read.has_shape(o, fl)]
+    surface_from = {fl.id: (o, fl) for o in lines for fl in o.surfaces}
+    owner = {fid: o for fid, (o, _fl) in surface_from.items()}
+    meshes = [o for o in core.objects.values() if o.kind == "mesh" and not gone(o)]
+    nulls = [o for o in core.objects.values() if o.kind == "null" and not gone(o)]
+    shown = {fl.id for fl in surfaces} | {m.id for m in meshes}
+
+    def on_hidden_host(c):
+        """Painting on a surface (with a shape) or mesh that is not shown stays out."""
+        fid = read.plane(c)
+        if fid is None or fid in shown:
+            return False
+        if fid in surface_from:
+            return read.has_shape(*surface_from[fid])
+        host = core.objects.get(fid)
+        return host is not None and host.kind == "mesh"
+    curves = [(st, c) for st in strokes for c in read.parts(st)
+              if len(read.points(st, c)) > 1 and not read.part_hidden(c)
+              and not (read.is_paint(c) and on_hidden_host(c)) and read.image(c) is None]
+    by_id = {**{o.id: o for o in strokes + nulls}, **{fl.id: fl for fl in surfaces}, **{m.id: m for m in meshes}}
+    return {"strokes": strokes, "surfaces": surfaces, "meshes": meshes, "nulls": nulls, "curves": curves,
+            "owner": owner, "by_id": by_id, "core": core}
+
+
+def _net(vis, f):
+    """Net of a visible surface in the world, in the fixed build quality (read.BUILD_QUALITY, sampled by curvature):
+    a build order is reproducible - it does not depend on the quality slider of the display."""
+    return read.net_world(vis["owner"][f.id], f, read.BUILD_QUALITY, read.BUILD_FINE)
+
+
+def _parent(vis, x):
+    """Group above a part of the brief: stroke object, null (core), surface (that of its line object), mesh."""
+    return vis["owner"][x.id].parent if isinstance(x, model.Surface) else x.parent
+
+
+def _ancestors(vis, x):
+    """Nulls above a part of the brief (core), the nearest first."""
+    return read.ancestors(vis["core"], vis["owner"][x.id].id if isinstance(x, model.Surface) else x.id)
+
+
+def _own_binding(x):
+    """Bindingness set on the part itself in the outliner (null, surface, mesh) or None."""
+    return x.settings.get("binding" if isinstance(x, model.Surface) else "binding")
+
+
+def _binding(vis, x):
+    """Bindingness of a part: its own or that of the nearest null above (None: none – the assignment applies)."""
+    return next((b for b in [_own_binding(x)] + [n.settings.get("binding") for n in _ancestors(vis, x)] if b), None)
+
+
+def _notes(scene):
+    """The notes whose boards go into the brief: the notes in space, then the project note."""
+    return read.notes(scene) + [read.project_note(scene)]
 
 
 def _mesh_corners(m):
-    lo, hi = m.world_bounds()
+    lo, hi = read.mesh_frame(m)
     return np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
 
 
@@ -107,7 +160,7 @@ def index(scene):
             "fid": {f.id: f"F{k + 1}" for k, f in enumerate(vis["surfaces"])},
             "mid": {m.id: f"M{k + 1}" for k, m in enumerate(vis["meshes"])},
             "hid": {n.id: f"H{k + 1}" for k, n in enumerate(vis["nulls"])},
-            "nid": {n.id: f"N{k + 1}" for k, n in enumerate(scene.notes)}}
+            "nid": {n.id: f"N{k + 1}" for k, n in enumerate(read.notes(scene))}}
     return vis, maps
 
 
@@ -116,12 +169,14 @@ def analyse(scene, locate=True, focus=None):
     note anchors to the objects they hit; focus: ids of the objects at stake (selection on export; a
     null with everything below it) - the rest is context."""
     vis, maps = index(scene)
+    core = vis["core"]
     curves = vis["curves"]
     lid, sid, fid, mid, hid = (maps[k] for k in ("lid", "sid", "fid", "mid", "hid"))
     # overall dimensions: everything visible, also imported meshes (helper surfaces are only drawing aids)
-    allpts = [c.points for _, c in curves] + [m for f in vis["surfaces"] if not getattr(f, "aid", False)
-                                              for m in [_surface_points(f)] if m is not None]
-    allpts += [_mesh_corners(m) for m in vis["meshes"] if not m.missing]
+    # (with the copies of symmetry and arrays: the frame of an object includes them, read.with_copies)
+    allpts = [read.with_copies(core, st.id, read.points(st, c)) for st, c in curves] +         [read.with_copies(core, f.id, m) for f in vis["surfaces"] if not model.helper_surface(f)
+         for m in [_surface_points(vis, f)] if m is not None]
+    allpts += [read.with_copies(core, m.id, _mesh_corners(m)) for m in vis["meshes"] if not read.mesh_missing(m)]
     data = {"format": FORMAT, "version": VERSION, "created": datetime.datetime.now().isoformat(timespec="seconds"),
             "units": "1 unit = 1 m", "up_axis": "Y",
             "ids": "L# lines, S# stroke objects, F# surfaces, N# notes, M# meshes, H# nulls/generators"}
@@ -134,17 +189,17 @@ def analyse(scene, locate=True, focus=None):
 
     def path(obj):
         """Position in the hierarchy, from the top: "H5 Glider > H13 W2_L_section_002" (empty: top level)."""
-        return " › ".join(f"{ids[n.id]} {n.name}" for n in reversed(scene.ancestors(obj)) if n.id in ids)
+        return " › ".join(f"{ids[n.id]} {n.name}" for n in reversed(_ancestors(vis, obj)) if n.id in ids)
 
     # lines
     lines = []
-    by_pid = {}  # point id -> lines through that point (connections only go via shared points)
-    for _, c in curves:
-        for pid in (c.pids or {}).values():
-            by_pid.setdefault(pid, set()).add(lid[c.id])
+    by_pid = {}  # point (object, row) -> lines through that point (connections only go via shared points)
+    for st, c in curves:
+        for row in read.node_rows(c).values():
+            by_pid.setdefault((st.id, row), set()).add(lid[c.id])
     tiny = max(TINY * size, 1e-3)
     for st, c in curves:
-        pts = c.points
+        pts = read.points(st, c)
         chord = pts[-1] - pts[0]
         length = _length(pts)
         closed = float(np.linalg.norm(chord)) < tol and len(pts) > 3
@@ -154,18 +209,22 @@ def analyse(scene, locate=True, focus=None):
             rel = pts - pts[0]
             dev = float(np.linalg.norm(rel - np.outer(rel @ u, u), axis=1).max())
         straight = not closed and dev <= STRAIGHT_TOL * max(length, 1e-9)
-        kn = components.knots(c)
+        paint = read.is_paint(c)
+        # corners: the inner knots of a line; a paint stroke has none in the core – detected on its points
+        corners = sum(1 for k in components.detect_corners(pts) if 0 < k < len(pts) - 1) if paint else len(read.corners(c))
         entry = {"id": lid[c.id], "object": sid[st.id], "start": _r(pts[0]), "end": _r(pts[-1]),
                  "length": round(length, 3), "shape": "closed" if closed else "straight" if straight else "curved",
-                 "points": len(pts), "corners": len(kn) - 2}
-        if c.style == "brush" and c.color is not None:  # brush stroke: color
+                 "points": len(pts), "corners": corners}
+        color = read.color(c)
+        if read.style(c) == "brush" and color is not None:  # brush stroke: color
             entry["style"] = "brush"
-            entry["color"] = "#" + "".join(f"{int(round(x * 255)):02x}" for x in c.color)
-        if c.paint:  # paint stroke: color on the surface, no construction line (order: higher lies on top)
+            entry["color"] = "#" + "".join(f"{int(round(x * 255)):02x}" for x in color)
+        if paint:  # paint stroke: color on the surface, no construction line (order: higher lies on top)
             entry["paint"] = True
-            entry["paint_order"] = int(c.seq)
-            if c.plane_id in fid or c.plane_id in mid:  # painted on a surface or an imported mesh
-                entry["on"] = ids[c.plane_id]
+            entry["paint_order"] = read.order(c)
+            on = read.plane(c)
+            if on in fid or on in mid:  # painted on a surface or an imported mesh
+                entry["on"] = ids[on]
         axis = _axis_name(chord) if straight else None
         if axis:
             entry["axis"] = axis
@@ -173,7 +232,7 @@ def analyse(scene, locate=True, focus=None):
             n, off, err = _plane_fit(pts)
             if err <= 0.01 * max(length, 1e-9):
                 entry["plane_normal"] = _r(n, 2)
-        joins = {x for pid in (c.pids or {}).values() for x in by_pid.get(pid, ())} - {lid[c.id]}
+        joins = {x for row in read.node_rows(c).values() for x in by_pid.get((st.id, row), ())} - {lid[c.id]}
         if joins:
             entry["joins"] = sorted(joins, key=lambda x: int(x[1:]))
         if length < tiny:
@@ -182,44 +241,38 @@ def analyse(scene, locate=True, focus=None):
     data["lines"] = lines
 
     # connected groups (via shared line ends and ends on other lines)
-    data["groups"] = _groups(curves, lid, tol)
+    data["groups"] = _groups([(c.id, read.points(st, c)) for st, c in curves], lid, tol)
 
     # stroke objects
-    data["objects"] = [{"id": sid[st.id], "name": st.name, "lines": [lid[c.id] for c in st.curves if c.id in lid],
-                        "bounds": _bbox(np.vstack([c.points for c in st.curves])) if st.curves else None}
+    data["objects"] = [{"id": sid[st.id], "name": st.name, "lines": [lid[c.id] for c in read.parts(st) if c.id in lid],
+                        "bounds": _bbox(read.with_copies(core, st.id, np.vstack([read.points(st, c) for c in read.parts(st)])))
+                        if read.parts(st) else None}
                        for st in vis["strokes"]]
 
     # surfaces
     surfs = []
     for f in vis["surfaces"]:
-        pts = _surface_points(f)
+        pts = _surface_points(vis, f)
+        d = f.data
         entry = {"id": fid[f.id], "name": f.name}
-        if isinstance(f, PatchSurface):  # curve surface: from border curves, possibly with net lines in it
+        if f.kind == kf.KIND:  # curve surface: from border curves, possibly with net lines in it
             entry["kind"] = "curve_surface"
-            entry["boundary_lines"] = [lid[i] for i in f.patch_lines if i in lid]
-            net = f.net or {}
-            entry["net_lines"] = [lid[i] for key in ("u", "v") for chain, _ in net.get(key, []) for i in chain
+            # (a border line split into a chain of pieces is not named – as before)
+            entry["boundary_lines"] = [lid[g[0]] for e in f.border for g in [kf.members(e)] if len(g) == 1 and g[0] in lid]
+            net = d.get("net") or {}
+            entry["net_lines"] = [lid[i] for key in ("u", "v") for chain, _ in net.get(key, ()) for i in chain
                                   if i in lid]
-        elif isinstance(f, LoftSurface):
+        elif f.kind == lf.KIND:
             entry["kind"] = "loft"
-            entry["sections"] = len(f.curves)
-            entry["ring"] = bool(f.wrap)
-            entry["closed_sections"] = bool(f.closed)
-            src = []
-            for s in f.sources:
-                if s is None:
-                    src.append(None)
-                elif s[0] == "surface":
-                    src.append(fid.get(s[1]))
-                else:
-                    src.append([lid.get(i) for i in s[1]])
-            entry["section_sources"] = src
-        elif type(f) is SurfaceObject:
-            entry["kind"] = "fill"
-            entry["outline_lines"] = [None if cid is None else _one([lid.get(i) for i in scene.link_ids(cid)])
-                                      for cid, _ in f.links]
+            entry["sections"] = len(d["sources"])
+            entry["ring"] = bool(d["wrap"]) and len(d["sources"]) >= 3
+            entry["closed_sections"] = bool(d["closed"])
+            entry["section_sources"] = [None if q is None else [lid.get(i) for i in kf.members(f.border[q])]
+                                        for q in d["sources"]]
         else:
-            entry["kind"] = f.kind
+            entry["kind"] = "fill"
+            entry["outline_lines"] = [None if i is None else _one([lid.get(x) for x in kf.members(f.border[i])])
+                                      for i, _flip in d["members"]]
         if pts is not None and len(pts) > 2:
             entry["bounds"] = _bbox(pts)
             n, off, err = _plane_fit(pts)
@@ -232,64 +285,68 @@ def analyse(scene, locate=True, focus=None):
                     entry["plane"] = {"X": "YZ", "Y": "XZ", "Z": "XY"}[axis] + f" at {axis.lower()}={off * (1 if n @ np.eye(3)['XYZ'.index(axis)] > 0 else -1):.3f}"
             else:
                 entry["planar"] = False
-            mesh = f.fill_mesh()
+            mesh = _net(vis, f)
             if mesh is not None:
                 v, t = mesh[0], mesh[1]
                 tri = v[t]
                 entry["area"] = round(float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum() / 2), 3)
-        entry["material"] = getattr(f, "material", "papier")
-        if getattr(f, "aid", False):
+        entry["material"] = f.settings.get("material", "paper")
+        if model.helper_surface(f):
             entry["helper"] = True  # helper surface: only for drawing on, not part of the result
-        if getattr(f, "tint", None) is not None:
-            entry["color"] = [round(float(x), 3) for x in f.tint]
+        if f.settings.get("tint") is not None:
+            entry["color"] = [round(float(x), 3) for x in f.settings["tint"]]
         surfs.append(entry)
     data["surfaces"] = surfs
 
     # meshes
-    data["meshes"] = [{"id": mid[m.id], "name": m.name, "file": m.path, "missing": m.missing,
-                       "triangles": 0 if m.missing else int(m.geo.triangle_count),
-                       **({"prim": m.prim} if m.prim else {}),
-                       "bounds": _bbox(m.world_bounds()) if not m.missing else None} for m in vis["meshes"]]
+    data["meshes"] = [{"id": mid[m.id], "name": m.name, "file": read.mesh_path(scene, m),
+                       "missing": read.mesh_missing(m), "triangles": int(read.mesh_net(m).triangle_count),
+                       **({"prim": m.settings["prim"]} if m.settings.get("prim") else {}),
+                       "bounds": _bbox(read.mesh_frame(m)) if not read.mesh_missing(m) else None} for m in vis["meshes"]]
 
     # hierarchy: nulls and generators (symmetry, array) - their instances are not in lines/surfaces
     for entry, obj in [(e, o) for e, o in zip(data["objects"], vis["strokes"])] + \
             [(e, o) for e, o in zip(surfs, vis["surfaces"])] + [(e, o) for e, o in zip(data["meshes"], vis["meshes"])]:
-        if obj.parent in hid:
-            entry["parent"] = hid[obj.parent]
+        if _parent(vis, obj) in hid:
+            entry["parent"] = hid[_parent(vis, obj)]
     for entry, obj in [(e, o) for e, o in zip(surfs, vis["surfaces"])] + \
             [(e, o) for e, o in zip(data["meshes"], vis["meshes"])]:
-        level, _source = scene.binding_of(obj)
+        level = _binding(vis, obj)
         if level in TASK_LEVELS:
             entry["binding"] = level  # bindingness from the outliner (own or from the null above)
     data["hierarchy"] = [_null_entry(scene, n, ids, lid) for n in vis["nulls"]]
     # where the bindingness is set in the outliner - exceptions to the task (nulls: everything below)
-    data["bindings"] = [{"id": ids[o.id], "name": o.name, "level": o.binding, "group": isinstance(o, NullObject)}
+    data["bindings"] = [{"id": ids[o.id], "name": o.name, "level": _own_binding(o), "group": o.id in hid}
                         for o in vis["nulls"] + vis["meshes"] + vis["surfaces"]
-                        if getattr(o, "binding", None) in TASK_LEVELS and o.id in ids]
+                        if _own_binding(o) in TASK_LEVELS and o.id in ids]
 
-    # own helper planes
-    data["planes"] = [{"name": p.name, "origin": _r(p.origin), "normal": _r(p.normal, 3), "size": [p.size_u, p.size_v]}
-                      for p in scene.custom]
+    # own helper planes (the three fixed ones are not named)
+    data["planes"] = [_plane_entry(o) for o in core.objects.values() if o.kind == "plane" and not o.settings.get("preset")]
 
     # notes
     from . import generators
     nid = maps["nid"]
     reach = max(0.005 * size, 1e-3)  # a fixed anchor must lie this close to an object to hit it
     kinds = {**{i: "stroke object" for i in sid}, **{i: "surface" for i in fid}, **{i: "mesh" for i in mid}}
-    copied = {oid for oid, seqs in generators.copies_by_object(scene).items()
+    copied = {oid for oid, seqs in read.copies(scene.core).items()
               if any(not generators.is_original(ops) for _, ops in seqs)}
+    # what a note can point at: objects of the scene (not notes, settings) and surfaces; every line and paint stroke
+    objects = {**{o.id: o for o in core.objects.values() if o.kind not in ("note", "scene", "brief")},
+               **{fl.id: fl for o in core.objects.values() for fl in o.surfaces}}
+    all_parts = {c.id for o in core.objects.values() if o.kind == "lines" for c in read.parts(o)}
 
     def member(m):
         """Arm of the note octopus -> entry; "missing": the part is deleted; None: hidden (never in the brief)."""
-        obj = scene.object_by_id(m.obj_id)
-        if obj is None or (m.curve_id is not None and scene.curve_by_id(m.curve_id) is None):
+        obj = objects.get(m.obj_id)
+        if obj is None or (m.curve_id is not None and m.curve_id not in all_parts):
             return {"missing": True}
-        if isinstance(obj, NullObject):  # group: everything visible in it is meant too
-            parts = [ids[c.id] for c in scene.descendants(obj) if c.id in kinds]
+        if isinstance(obj, model.Object) and obj.kind == "null":  # group: everything visible in it is meant too
+            below = read.descendants(core, obj.id)
+            parts = [ids[i] for i in below if i in kinds]
             if obj.id not in ids or not parts:
                 return None
             e = {"id": ids[obj.id], "name": names[obj.id], "kind": "group", "path": path(obj), "parts": parts}
-            if any(c.id in copied for c in scene.descendants(obj)):
+            if any(i in copied for i in below):
                 e["with_copies"] = True
             return e
         if obj.id not in kinds or (m.curve_id is not None and m.curve_id not in lid):
@@ -302,7 +359,7 @@ def analyse(scene, locate=True, focus=None):
         return e
 
     out = []
-    for n in scene.notes:
+    for n in read.notes(scene):
         anchors = []
         for a in n.anchors:
             entry = {"point": _r(a.point)}
@@ -331,7 +388,7 @@ def analyse(scene, locate=True, focus=None):
                     "anchors": anchors, **_board_info(n.board, f"notes/board_{nid[n.id]}.png", scene),
                     **({"review_draft": True} if n.review else {})})
     data["notes"] = out
-    g = scene.global_note
+    g = read.project_note(scene)
     data["project_note"] = {"title": g.title, **_board_info(g.board, "notes/board_project.png", scene)}
     for n in out + [data["project_note"]]:  # parts of the captions: object ids -> identifiers, visible only
         cp = {f: [ids[o] for o in objs if o in ids] for f, objs in n.pop("caption_parts", {}).items()}
@@ -359,18 +416,18 @@ def analyse(scene, locate=True, focus=None):
     data["_maps"] = {"lid": lid, "sid": sid, "fid": fid, "nid": nid, "mid": mid, "hid": hid}
     data["_vis"] = vis
     data["_size"] = size
-    task = task_clean(getattr(scene, "brief_task", None))
+    task = task_clean(read.brief(core)[0])
     if task:
         data["task"] = task
     data["_focus"] = set()
     if focus:
-        picked = [o for o in (scene.object_by_id(i) for i in focus) if o is not None and o.id in ids]
+        picked = [o for o in (objects.get(i) for i in focus) if o is not None and o.id in ids]
         want = {o.id for o in picked}
         for o in picked:
             if o.id in hid:
-                want |= {d.id for d in scene.descendants(o) if d.id in ids}
+                want |= {i for i in read.descendants(core, o.id) if i in ids}
         objs = [o for o in vis["strokes"] + vis["surfaces"] + vis["meshes"] if o.id in want]
-        pts = _frame_points(objs)
+        pts = _frame_points(vis, objs)
         if objs and pts:
             data["_focus"] = want
             data["focus"] = {"selected": [{"id": ids[o.id], "name": o.name} for o in picked],
@@ -383,7 +440,7 @@ def image_captions(scene):
     """Image captions of the scene {file: text} - apply per image file, even if the image
     is on several boards (the first one found)."""
     out = {}
-    for note in scene.notes + [scene.global_note]:
+    for note in _notes(scene):
         for it in note.board.get("items", []):
             if it.get("kind") == "image" and it.get("caption"):
                 out.setdefault(it["file"], it["caption"])
@@ -393,7 +450,7 @@ def image_captions(scene):
 def image_caption_parts(scene):
     """Parts for the image captions {file: [object ids]} - from the same image entry as image_captions."""
     out = {}
-    for note in scene.notes + [scene.global_note]:
+    for note in _notes(scene):
         for it in note.board.get("items", []):
             if it.get("kind") == "image" and it.get("caption"):
                 out.setdefault(it["file"], list(it.get("caption_parts", [])))
@@ -403,7 +460,7 @@ def image_caption_parts(scene):
 def video_names(scene):
     """{video file: name in the brief folder videos/} - identical file names from different folders get a number."""
     out = {}
-    for it in scene._video_items():
+    for it in read.videos(scene):
         path = it["video"]["path"]
         if path not in out:
             stem, ext = os.path.splitext(os.path.basename(path))
@@ -442,7 +499,7 @@ def _board_info(board, board_png, scene=None):
     caps = image_captions(scene) if scene is not None else {}
     cparts = image_caption_parts(scene) if scene is not None else {}
     pics = [it for it in items if it.get("kind") == "image"]
-    missing = [it["file"] for it in pics if scene is not None and scene.asset_bytes(it["file"]) is None]
+    missing = [it["file"] for it in pics if scene is not None and read.board_image(scene, it["file"]) is None]
     shots = []
     for it in items:
         view = it.get("view") if it.get("kind") == "image" else None
@@ -464,33 +521,57 @@ def _board_info(board, board_png, scene=None):
             "board": board_png if items else None}
 
 
+def _plane_entry(o):
+    """Own drawing plane (core): centre and normal from its transform (columns: direction u, direction v), size = its own
+    (size_u, size_v) times the length of the column – shown as a rectangle, v at right angles to u."""
+    a, q, e = o.transform.a, o.transform.axes, o.settings
+    n = np.cross(q[:, 0], q[:, 1])
+    return {"name": o.name, "origin": _r(o.transform.t), "normal": _r(n / np.linalg.norm(n), 3),
+            "size": [float(e.get("size_u", 10.0)) * float(np.linalg.norm(a[:, 0])),
+                     float(e.get("size_v", 10.0)) * abs(float(a[:, 1] @ q[:, 1]))]}
+
+
 def _null_entry(scene, n, ids, lid):
     """Null or generator for the brief: position, children and - for generators - what they produce, in Houdini terms.
-    Array: additionally the finished matrices per copy (4x4, column vectors, rows here), exact even with randomness."""
+    Array: additionally the finished matrices per copy (4x4, column vectors, rows here), exact even with randomness.
+    n: the null in the core (position = its transform; kind and settings: read.null_kind / null_parameter). What a
+    generator produces is computed on the core too (generators.py, arrays.py, instances.py)."""
     from . import arrays, generators
-    e = {"id": ids[n.id], "name": n.name, "kind": n.kind, "origin": _r(n.origin),
-         "axes": {"x": _r(n.axes[:, 0]), "y": _r(n.axes[:, 1]), "z": _r(n.axes[:, 2])},
-         "parent": ids.get(n.parent), "children": [ids[c.id] for c in scene.children(n) if c.id in ids]}
-    if n.kind != "null":
+    core, kind = scene.core, read.null_kind(n)
+    p = read.null_parameter(n)
+    e = {"id": ids[n.id], "name": n.name, "kind": kind, "origin": _r(n.transform.t),
+         "axes": {"x": _r(n.transform.axes[:, 0]), "y": _r(n.transform.axes[:, 1]), "z": _r(n.transform.axes[:, 2])},
+         "parent": ids.get(n.parent), "children": [ids[i] for i in read.children(scene.core, n.id) if i in ids]}
+    if kind == "instance":
+        from . import instances
+        src = instances.source_of(core, n)
+        m = instances.matrix(core, n)
+        e["instance"] = {"of": ids.get(src.id) if src is not None else None,
+                         "matrix": [_r(row) for row in m] if m is not None else None,
+                         "meaning": "shows the source (object or group with everything below it) once more: the same "
+                                    "lines, surfaces and paint, placed by this 4x4 matrix (column vectors, rows here) "
+                                    "applied to the source's world geometry. Editing the source changes every instance."}
+    elif kind != "null":
         e["enabled"] = generators.is_on(n)
-    if n.kind != "null" and not generators.is_on(n):
+    if kind == "instance":
+        pass
+    elif kind != "null" and not generators.is_on(n):
         e["note"] = "generator switched off: produces nothing, its children are used as they are"
-    elif n.kind == "symmetry":
+    elif kind == "symmetry":
         nrm, o = generators.mirror_plane(n)
-        e["mirror"] = {"plane": n.params.get("plane", "zy").upper(), "origin": _r(o), "normal_kept_side": _r(nrm),
+        e["mirror"] = {"plane": p.get("plane", "zy").upper(), "origin": _r(o), "normal_kept_side": _r(nrm),
                        "clip": "everything under it is cut at the plane; only the side the normal points to is kept",
                        "houdini": "Clip SOP (keep the normal side) -> Mirror SOP (origin, direction = normal) -> "
                                   "Fuse the points on the plane"}
-    elif n.kind == "array":
-        p = n.params
-        mats = arrays.matrices(scene, n)[1:]
+    elif kind == "array":
+        mats = arrays.matrices(core, n)[1:]
         arr = {"mode": p.get("mode", "radial"), "count": int(p.get("count", 1)), "copies_shown": len(mats),
                "original": "stays where it is (the copies are added)"}
         if arr["mode"] == "radial":
-            arr.update(angle_deg=float(p.get("angle", 360.0)), axis=_r(n.axes[:, 1]), pivot=_r(n.origin),
+            arr.update(angle_deg=float(p.get("angle", 360.0)), axis=_r(n.transform.axes[:, 1]), pivot=_r(n.transform.t),
                        houdini="Copy and Transform (rotate about the axis through the pivot) or Copy to Points on a circle")
         elif arr["mode"] == "linear":
-            arr.update(step=_r(n.axes @ np.asarray(p.get("offset", [1, 0, 0]), float)),
+            arr.update(step=_r(n.transform.axes @ np.asarray(p.get("offset", [1, 0, 0]), float)),
                        houdini="Copy and Transform (translate by step per copy)")
         else:
             arr.update(path=lid.get(p.get("path")), up_line=lid.get(p.get("up")),
@@ -511,12 +592,17 @@ def _one(ids):
     return ids[0] if len(ids) == 1 else ids
 
 
-def _surface_points(f):
-    mesh = f.fill_mesh()
+def _surface_points(vis, f):
+    """Points of a visible surface in the world: its net as shown (read.net) – a grid surface with fewer than two
+    rows has none, then its rows."""
+    mesh = _net(vis, f)
     if mesh is not None and len(mesh[0]):
         return mesh[0]
-    loop = f.loop_points() if hasattr(f, "loop_points") else None
-    return loop if loop is not None and len(loop) else None
+    g = read.grid_world(vis["owner"][f.id], f)
+    if g is None or not len(g):
+        return None
+    rows = g[:read.rows(f, g)]
+    return np.vstack([rows[0]] + [r[1:] for r in rows[1:]])
 
 
 def _seg_dist(p, a, b):
@@ -543,20 +629,21 @@ def _tri_dist(p, v, tris):
 def _near_tris(m, p, reach):
     """Triangles of mesh m whose bounding box (in mesh space) comes closer than reach to p - only they can
     undercut the distance (large meshes: otherwise millions of triangles fully computed per anchor)."""
-    a = m.xform[:3, :3]
+    geo, xform = m.geo.net, read.mesh_matrix(m)
+    a = xform[:3, :3]
     try:
-        local = np.linalg.solve(a, p - m.xform[:3, 3])
+        local = np.linalg.solve(a, p - xform[:3, 3])
         r = reach / max(float(np.linalg.svd(a, compute_uv=False).min()), 1e-12)  # world distance -> mesh space, safe
     except np.linalg.LinAlgError:
-        return np.asarray(m.geo.faces)
+        return np.asarray(geo.faces)
     if not np.isfinite(r):
-        return np.asarray(m.geo.faces)
-    faces = np.asarray(m.geo.faces)
-    box = _TRI_BOXES.get(m.geo)
+        return np.asarray(geo.faces)
+    faces = np.asarray(geo.faces)
+    box = _TRI_BOXES.get(geo)
     if box is None or box[0] is not faces:  # once per geometry (first note on it): bounding box of all triangles
-        tv = m.geo.vertices[faces]  # (n, 3, 3)
+        tv = geo.vertices[faces]  # (n, 3, 3)
         box = (faces, tv.min(axis=1).astype(np.float32), tv.max(axis=1).astype(np.float32))
-        _TRI_BOXES[m.geo] = box
+        _TRI_BOXES[geo] = box
     keep = np.all((box[1] <= local + r) & (box[2] >= local - r), axis=1)
     return faces[keep]
 
@@ -570,35 +657,37 @@ def _locate(vis, point, reach):
     p = np.asarray(point, float)
     best = (reach, None)
     for f in vis["surfaces"]:
-        mesh = f.fill_mesh()
-        if mesh is not None and len(mesh[1]) and not getattr(f, "aid", False):
+        mesh = _net(vis, f)
+        if mesh is not None and len(mesh[1]) and not model.helper_surface(f):
             d = _tri_dist(p, np.asarray(mesh[0], float), np.asarray(mesh[1]))
             if d < best[0]:
                 best = (d, ("surface", f))
     for m in vis["meshes"]:
-        if m.missing or not len(m.geo.faces):
+        if read.mesh_missing(m) or not len(m.geo.net.faces):
             continue
-        lo, hi = m.world_bounds()
+        lo, hi = read.mesh_frame(m)
         if np.any(p < lo - best[0]) or np.any(p > hi + best[0]):
             continue
         tris = _near_tris(m, p, best[0])
         if not len(tris):
             continue
         used, inv = np.unique(tris, return_inverse=True)  # only the points of these triangles in world coordinates
-        v = m.geo.vertices[used].astype(float) @ m.xform[:3, :3].T + m.xform[:3, 3]
+        xform = read.mesh_matrix(m)
+        v = m.geo.net.vertices[used].astype(float) @ xform[:3, :3].T + xform[:3, 3]
         d = _tri_dist(p, v, inv.reshape(tris.shape))
         if d < best[0]:
             best = (d, ("mesh", m))
     for st, c in vis["curves"]:
-        if not c.paint:
-            d = float(_seg_dist(p, c.points[:-1], c.points[1:]).min())
+        if not read.is_paint(c):
+            pts = read.points(st, c)
+            d = float(_seg_dist(p, pts[:-1], pts[1:]).min())
             if d < best[0]:
                 best = (d, ("stroke object", st))
     return best[1]
 
 
 def _groups(curves, lid, tol):
-    """Lines connected via ends (also ends on another line) -> groups."""
+    """Lines connected via ends (also ends on another line) -> groups. curves: [(line id, world points)]."""
     n = len(curves)
     parent = list(range(n))
 
@@ -608,7 +697,7 @@ def _groups(curves, lid, tol):
             i = parent[i]
         return i
 
-    ends = [(k, c.points[e]) for k, (_, c) in enumerate(curves) for e in (0, -1)]
+    ends = [(k, p[e]) for k, (_, p) in enumerate(curves) for e in (0, -1)]
     if not ends:
         return []
     pts = np.array([p for _, p in ends])
@@ -619,12 +708,12 @@ def _groups(curves, lid, tol):
             a, b = find(owner[i]), find(owner[j])
             if a != b:
                 parent[a] = b
-    for k, (_, c) in enumerate(curves):  # T-junctions: an end lies on another line
-        lo, hi = c.points.min(axis=0) - tol, c.points.max(axis=0) + tol
+    for k, (_, cp) in enumerate(curves):  # T-junctions: an end lies on another line
+        lo, hi = cp.min(axis=0) - tol, cp.max(axis=0) + tol
         near = np.flatnonzero(np.all((pts >= lo) & (pts <= hi), axis=1) & (owner != k))  # only ends in their box
         if not len(near):
             continue
-        a, ab = c.points[:-1], np.diff(c.points, axis=0)
+        a, ab = cp[:-1], np.diff(cp, axis=0)
         ll = np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18)
         rel = pts[near][:, None, :] - a[None]  # (ends, pieces, 3) - all at once
         t = np.clip(np.einsum("esd,sd->es", rel, ab) / ll, 0, 1)
@@ -638,8 +727,8 @@ def _groups(curves, lid, tol):
         groups.setdefault(find(k), []).append(k)
     out = []
     for g, members in enumerate(sorted(groups.values(), key=len, reverse=True)):
-        pts_g = np.vstack([curves[k][1].points for k in members])
-        out.append({"id": f"G{g + 1}", "lines": [lid[curves[k][1].id] for k in members], "bounds": _bbox(pts_g)})
+        pts_g = np.vstack([curves[k][1] for k in members])
+        out.append({"id": f"G{g + 1}", "lines": [lid[curves[k][0]] for k in members], "bounds": _bbox(pts_g)})
     return out
 
 
@@ -671,16 +760,19 @@ def _clean_shot(vp, select=(), lines=(), aspect=None, faint=(), faint_lines=(), 
         vp.update()
 
 
-def _object_points(scene, obj, vis_ids):
-    """Points of a visible object - for a null those of its whole visible content."""
-    if hasattr(obj, "geo"):  # imported mesh
-        return None if obj.missing else _mesh_corners(obj)
-    if isinstance(obj, SurfaceObject):
-        return None if getattr(obj, "aid", False) else _surface_points(obj)
-    if hasattr(obj, "curves"):  # stroke object
-        pts = [c.points for c in obj.curves if not c.hidden and len(c.points)]
-        return np.vstack(pts) if pts else None
-    parts = [_object_points(scene, c, vis_ids) for c in scene.children(obj) if c.id in vis_ids]
+def _object_points(vis, obj, vis_ids):
+    """Points of a visible object (with its copies of symmetry and arrays, read.with_copies) - for a null those of its
+    whole visible content."""
+    core = vis["core"]
+    if isinstance(obj, model.Surface):
+        q = None if model.helper_surface(obj) else _surface_points(vis, obj)
+        return None if q is None else read.with_copies(core, obj.id, q)
+    if obj.kind == "mesh":  # imported mesh
+        return None if read.mesh_missing(obj) else read.with_copies(core, obj.id, _mesh_corners(obj))
+    if obj.kind == "lines":  # stroke object
+        pts = [read.points(obj, c) for c in read.parts(obj) if not read.part_hidden(c)]
+        return read.with_copies(core, obj.id, np.vstack(pts)) if pts else None
+    parts = [_object_points(vis, vis["by_id"][i], vis_ids) for i in read.children(vis["core"], obj.id) if i in vis_ids]
     parts = [q for q in parts if q is not None and len(q)]
     return np.vstack(parts) if parts else None
 
@@ -692,9 +784,9 @@ def _top_labels(scene, data):
     ids = {**maps["sid"], **maps["fid"], **maps["mid"], **maps["hid"]}
     out = []
     for obj in vis["nulls"] + vis["strokes"] + vis["surfaces"] + vis["meshes"]:
-        if obj.parent in ids:
+        if _parent(vis, obj) in ids:
             continue
-        pts = _object_points(scene, obj, ids)
+        pts = _object_points(vis, obj, ids)
         if pts is None or not len(pts):
             continue
         lo, hi = pts.min(axis=0), pts.max(axis=0)
@@ -793,20 +885,22 @@ def _caption(p, img, dpr, text):
     p.drawText(QRectF(10 * dpr, img.height() - 26 * dpr, img.width() - 20 * dpr, 20 * dpr), Qt.AlignLeft, text)
 
 
-def _frame_points(objs):
+def _frame_points(vis, objs):
     """Points for framing a view: lines, surfaces and (as a sample) meshes."""
-    pts = []
-    for o in objs:
-        if hasattr(o, "geo"):
-            if not o.missing and len(o.geo.vertices):
-                v = o.geo.vertices[::max(1, len(o.geo.vertices) // 5000)].astype(float)  # a sample suffices
-                pts.append(v @ o.xform[:3, :3].T + o.xform[:3, 3])
-        elif isinstance(o, SurfaceObject):
-            q = None if getattr(o, "aid", False) else _surface_points(o)
+    pts, core = [], vis["core"]
+    for o in objs:  # (each with its copies of symmetry and arrays: read.with_copies)
+        if isinstance(o, model.Surface):
+            q = None if model.helper_surface(o) else _surface_points(vis, o)
             if q is not None:
-                pts.append(q)
-        elif hasattr(o, "curves"):
-            pts += [c.points for c in o.curves if not c.hidden and len(c.points)]
+                pts.append(read.with_copies(core, o.id, q))
+        elif o.kind == "lines":  # stroke object
+            q = [read.points(o, c) for c in read.parts(o) if not read.part_hidden(c)]
+            if q:
+                pts.append(read.with_copies(core, o.id, np.vstack(q)))
+        elif not read.mesh_missing(o) and len(o.geo.net.vertices):  # imported mesh
+            geo, xform = o.geo.net, read.mesh_matrix(o)
+            v = geo.vertices[::max(1, len(geo.vertices) // 5000)].astype(float)  # a sample suffices
+            pts.append(read.with_copies(core, o.id, v @ xform[:3, :3].T + xform[:3, 3]))
     return pts
 
 
@@ -823,9 +917,9 @@ def render_views(viewport, data, folder, focus=False):
     lo, hi = (np.array(b["min"]), np.array(b["max"])) if b else (np.full(3, -5.0), np.full(3, 5.0))
     center, radius = (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) / 2, 1.0)
     chosen = data["_focus"] if focus else set()
-    focus_lines = {c.id for st, c in vis["curves"] if st.id in chosen and not c.paint}  # brushes kept their color
+    focus_lines = {c.id for st, c in vis["curves"] if st.id in chosen and not read.is_paint(c)}  # brushes kept their color
     objs = [o for o in vis["strokes"] + vis["surfaces"] + vis["meshes"] if not focus or o.id in chosen]
-    frame_pts = _frame_points(objs)
+    frame_pts = _frame_points(vis, objs)
     frame_pts = np.vstack(frame_pts) if frame_pts else np.vstack([lo, hi])
     labels = [] if focus else [(text, q, False) for text, q in _top_labels(vp.scene, data)]
     files = []
@@ -836,8 +930,7 @@ def render_views(viewport, data, folder, focus=False):
             saved_xray = vp.xray
             vp.xray = saved_xray or focus  # focus often lies inside (cockpit in the fuselage): context see-through
             try:
-                img = _clean_shot(vp, select=sorted(chosen), lines=[c for _, c in vis["curves"]
-                                                                    if focus and c.id in focus_lines])
+                img = _clean_shot(vp, select=sorted(chosen), lines=sorted(focus_lines) if focus else [])
             finally:
                 vp.xray = saved_xray
             px_per_m = img.height() / (2 * cam.dist * math.tan(math.radians(45) / 2))  # before cropping
@@ -918,16 +1011,16 @@ def board_heroes(scene):
     the order of the notes (global note last)."""
     from PySide6.QtGui import QImage
     out = []
-    for note in scene.notes + [scene.global_note]:
+    for note in _notes(scene):
         for k, item in enumerate(i for i in note.board.get("items", []) if i.get("kind") == "image"):
             if not (item.get("hero") and item.get("view")):
                 continue
-            blob = scene.asset_bytes(item["file"])
+            blob = read.board_image(scene, item["file"])
             img = QImage.fromData(blob) if blob else QImage()
             aspect = img.width() / img.height() if not img.isNull() and img.height() else None
             name = item.get("hero_name") or f"{note.title or 'Hero'} {k + 1}"
             out.append({"name": name, "view": item["view"], "aspect": aspect,
-                        "source": "project note" if note is scene.global_note else note.title,
+                        "source": "project note" if note.id == read.PROJECT_NOTE else note.title,
                         **({"prompt": item["hero_prompt"]} if item.get("hero_prompt") else {})})
     return out
 
@@ -937,7 +1030,7 @@ def frame_all(vp, cam, data, back, ortho):
     b = data["bounds"]
     lo, hi = (np.array(b["min"]), np.array(b["max"])) if b else (np.full(3, -5.0), np.full(3, 5.0))
     vis = data["_vis"]
-    pts = _frame_points(vis["strokes"] + vis["surfaces"] + vis["meshes"])
+    pts = _frame_points(vis, vis["strokes"] + vis["surfaces"] + vis["meshes"])
     _frame(vp, cam, back, ortho, (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) / 2, 1.0),
            np.vstack(pts) if pts else np.vstack([lo, hi]))
 
@@ -951,7 +1044,7 @@ def render_heroes(viewport, data, folder):
     lo, hi = (np.array(b["min"]), np.array(b["max"])) if b else (np.full(3, -5.0), np.full(3, 5.0))
     center, radius = (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) / 2, 1.0)
     vis = data["_vis"]
-    frame_pts = _frame_points(vis["strokes"] + vis["surfaces"] + vis["meshes"])
+    frame_pts = _frame_points(vis, vis["strokes"] + vis["surfaces"] + vis["meshes"])
     frame_pts = np.vstack(frame_pts) if frame_pts else np.vstack([lo, hi])
     own = board_heroes(scene)
     shots = [(h["name"], h) for h in own] if own else [(name, back) for name, back in DEFAULT_HEROES]
@@ -1046,7 +1139,7 @@ def _write_id_images(data, id_maps, cams, folder):
     return files
 
 
-_OCCL_CACHE = {}  # id(Geometry) -> (Geometry, a, e1, e2) in Mesh-Koordinaten, float32
+_OCCL_CACHE = {}  # id(Geometry) -> (Geometry, a, e1, e2) in mesh coordinates, float32
 
 
 def _ray_hits(o, d, a, e1, e2, t_max):
@@ -1073,26 +1166,27 @@ def _occluded(vis, eye, point):
     d = d / length
     t_max = length * 0.98
     for m in vis["meshes"]:
-        if m.missing or not len(m.geo.faces):
+        if read.mesh_missing(m) or not len(m.geo.net.faces):
             continue
-        lo, hi = m.world_bounds()
+        geo = m.geo.net
+        lo, hi = read.mesh_frame(m)
         seg_lo, seg_hi = np.minimum(eye, point), np.maximum(eye, point)
         if np.any(hi < seg_lo) or np.any(lo > seg_hi):
             continue
-        hit = _OCCL_CACHE.get(id(m.geo))
-        if hit is None or hit[0] is not m.geo:
+        hit = _OCCL_CACHE.get(id(geo))
+        if hit is None or hit[0] is not geo:
             if len(_OCCL_CACHE) > 512:
                 _OCCL_CACHE.clear()
-            v, f = m.geo.vertices.astype(np.float32), np.asarray(m.geo.faces)
-            hit = _OCCL_CACHE[id(m.geo)] = (m.geo, v[f[:, 0]], v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
-        inv = np.linalg.inv(m.xform)  # bring the ray into the mesh (t stays the same)
+            v, f = geo.vertices.astype(np.float32), np.asarray(geo.faces)
+            hit = _OCCL_CACHE[id(geo)] = (geo, v[f[:, 0]], v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        inv = np.linalg.inv(read.mesh_matrix(m))  # bring the ray into the mesh (t stays the same)
         lo_o = (inv @ np.append(eye, 1.0))[:3].astype(np.float32)
         lo_d = (inv[:3, :3] @ d).astype(np.float32)
         if _ray_hits(lo_o, lo_d, *hit[1:], t_max):
             return True
     for f in vis["surfaces"]:
-        mesh = f.fill_mesh()
-        if getattr(f, "aid", False) or mesh is None or not len(mesh[1]):
+        mesh = _net(vis, f)
+        if model.helper_surface(f) or mesh is None or not len(mesh[1]):
             continue
         v, t = np.asarray(mesh[0], float), np.asarray(mesh[1])
         if np.any(v.max(0) < np.minimum(eye, point)) or np.any(v.min(0) > np.maximum(eye, point)):
@@ -1108,14 +1202,16 @@ VIEW_SHARE_XRAY = 0.2  # if every direction stays below that: X-ray
 
 
 def _visible_share(vp, target):
-    """Share of the object that lies in front in the current camera (not occluded): its pixels in the pick buffer with
-    everything, divided by its pixels when rendered alone. 0 if it is not in the image."""
+    """Share of the surface or mesh (id target) that lies in front in the current camera (not occluded): its pixels in
+    the pick buffer with everything, divided by its pixels when rendered alone. 0 if it is not in the image.
+    The viewport names what can be picked by ids (_pickables) and hands out the pick item of an id (_pick_items: the
+    same item for the same id)."""
     from PySide6.QtCore import QPointF
     if vp.renderer is None:
         return 1.0
     everything = vp._pick_items(vp._pickables())
-    mine = [i + 1 for i, m in enumerate(everything) if getattr(m, "owner", m) is target]
     alone = vp._pick_items([target])
+    mine = [i + 1 for i, m in enumerate(everything) if any(m is a for a in alone)]
     if not mine or not alone:
         return 1.0
     size = vp._physical(QPointF())[2]
@@ -1169,19 +1265,19 @@ def render_anchor_views(viewport, data, folder):
     vis, maps = data["_vis"], data["_maps"]
     by_id = {**{maps["sid"][o.id]: o for o in vis["strokes"]}, **{maps["fid"][o.id]: o for o in vis["surfaces"]},
              **{maps["mid"][o.id]: o for o in vis["meshes"]}}
-    curves = {c.id: c for _, c in vis["curves"]}
+    curves = {c.id: (st, c) for st, c in vis["curves"]}
     files = []
     os.makedirs(folder, exist_ok=True)
     with _keep_camera(vp) as cam:
         cam.ortho = False
-        for n, entry in zip(scene.notes, data["notes"]):
+        for n, entry in zip(read.notes(scene), data["notes"]):
             for k, (anchor, a) in enumerate(zip(n.anchors, entry["anchors"]), 1):
                 point = np.asarray(a["point"], float)
                 target = by_id.get((a.get("target") or {}).get("id"))
                 if a.get("line") and anchor.curve_id in curves:
-                    pts = curves[anchor.curve_id].points  # line: show the line itself whole
+                    pts = read.points(*curves[anchor.curve_id])  # line: show the line itself whole
                 elif target is not None:
-                    pts = _object_points(scene, target, set(_vis_ids(vis)))
+                    pts = _object_points(vis, target, set(_vis_ids(vis)))
                 else:
                     pts = None
                 if pts is None or not len(pts):
@@ -1189,21 +1285,21 @@ def render_anchor_views(viewport, data, folder):
                     pts = np.vstack([point - r, point + r])
                 faint = [by_id[i] for m in a.get("members", []) if not m.get("line")
                          for i in m.get("parts", [m["id"]]) if i in by_id]  # group: its parts
-                faint_lines = [curves[c.curve_id] for c in anchor.members if c.curve_id in curves]
-                more = [q for o in faint for q in [_object_points(scene, o, set(_vis_ids(vis)))] if q is not None]
-                more += [c.points for c in faint_lines]
+                faint_lines = [c.curve_id for c in anchor.members if c.curve_id in curves]
+                more = [q for o in faint for q in [_object_points(vis, o, set(_vis_ids(vis)))] if q is not None]
+                more += [read.points(*curves[i]) for i in faint_lines]
                 pts = np.vstack([pts, point[None], *more])  # the parts also meant belong in the image
                 center = (pts.min(0) + pts.max(0)) / 2
                 first = np.asarray(n.pos, float) - point
                 if np.linalg.norm(first) < 1e-9:
                     first = np.array([0.62, 0.48, 0.62])
-                pickable = hasattr(target, "fill_mesh") or hasattr(target, "geo")  # surface or mesh (None: no)
+                pickable = target is not None and target.id not in maps["sid"]  # surface or mesh (None: no)
                 best, xray = (-1.0, None), False
                 for back in _view_dirs(first):
                     dist = _fit_dist(cam, vp, pts, center, back)
                     cam.set_state(center.copy(), dist, view_for_back(back))
                     if pickable:  # mesh/surface: how much of it can be seen (pick buffer)?
-                        share = _visible_share(vp, target)
+                        share = _visible_share(vp, target.id)
                     else:  # line or point in empty space: is the spot free?
                         share = 0.0 if _occluded(vis, center + back * dist, point) else 1.0
                     if share > best[0]:
@@ -1217,7 +1313,7 @@ def render_anchor_views(viewport, data, folder):
                 saved_xray = vp.xray
                 vp.xray = xray or saved_xray
                 try:
-                    line = curves.get(anchor.curve_id) if a.get("line") else None  # line: color only it
+                    line = anchor.curve_id if a.get("line") and anchor.curve_id in curves else None  # line: color only it
                     img = _clean_shot(vp, select=[target.id] if target is not None and line is None else [],
                                       lines=[line] if line is not None else [],
                                       faint=[o.id for o in faint], faint_lines=faint_lines)
@@ -1265,20 +1361,20 @@ def _vis_ids(vis):
 
 # --- USD ------------------------------------------------------------------------------------------------
 
-def _point_attrs(c, refs=None):
+def _point_attrs(o, c):
     """Point attributes orient/pscale (F4) and hardness (crease along the line: how strongly the lines crossing it kink,
-    interpolated proportionally) as primvars per point - only if the line carries any."""
+    interpolated proportionally) as primvars per point - only if the line carries any. o: its line object in the core;
+    a paint stroke carries none."""
+    if read.is_paint(c) or not c.node:
+        return []
     out = []
-    crease = components.crease_along(c, refs) if refs is not None and c.pids else None
+    crease = read.hardness_along(o, c)
     if crease is not None and crease.any():
         out.append(f'            float[] primvars:hardness = {_fl(crease)} (interpolation = "vertex")')
-    if not c.pattr or not c.pids:
+    attr = read.attribute(o, c)
+    if attr is None:
         return out
-    q = np.tile([1.0, 0, 0, 0], (len(c.points), 1))
-    s = np.ones(len(c.points))
-    for k, pid in c.pids.items():
-        if pid in c.pattr and 0 <= k < len(c.points):
-            q[k], s[k] = c.pattr[pid][:4], c.pattr[pid][4]
+    q, s = attr
     quats = ", ".join(f"({w:.5g}, {x:.5g}, {y:.5g}, {z:.5g})" for w, x, y, z in q)
     return out + [f'            quatf[] primvars:orient = [{quats}] (interpolation = "vertex")',
                   f'            float[] primvars:pscale = {_fl(s)} (interpolation = "vertex")']
@@ -1376,206 +1472,40 @@ SURFACE_KINDS = {"curve_surface": "curve surface", "loft": "loft", "fill": "fill
 
 
 # --- Task (dialog on export, saved in the scene) -----------------------------------------------------
-# The dialog sets only what the AI cannot clarify from the scene itself: the task in one sentence, notes on
-# this export, "discuss only" and the look pre-stage. Everything else (scope of the round, kinds of work,
-# bindingness, tools, way of working) the AI clarifies in the first round with the clarification list (CLARIFY) from the
-# notes - previously general dialog sentences stood in for these in the brief, which contradicted the more precise notes
-# (blind test Glider 04, 31.10.2026). What is not given is missing from the task - the brief claims nothing about it.
-TASK_KINDS = {
-    "discuss": ("Nur besprechen – nichts bauen", "do not build anything – review the sketch, answer the artist's "
-                "questions and make suggestions"),
-}
-TASK_LOOK = "look"  # task part look pre-stage: images from the hero cameras before building
+# The dialog sets only what the AI cannot clarify from the scene itself: the task in one sentence and notes on this
+# export. Everything else (scope of the round, kinds of work, bindingness, tools, way of working) the AI clarifies in
+# its first round from the notes, as the brief's recipe says. What is not given is missing from the task - the brief
+# claims nothing about it.
 # Bindingness per object (outliner column "Brief") - lines, painting and images show intent (reading aid)
 TASK_LEVELS = {
-    "fixed": ("Fest – nicht anfassen", "fixed – keep them exactly as they are; do not change or rebuild them"),
-    "exact": ("Maßgeblich – verfeinern erlaubt", "authoritative – follow them closely; refining (smoother, cleaner, "
+    "fixed": ("Fixed – don't touch", "fixed – keep them exactly as they are; do not change or rebuild them"),
+    "exact": ("Authoritative – refining allowed", "authoritative – follow them closely; refining (smoother, cleaner, "
               "more detail) is welcome"),
-    "basis": ("Grundlage – Ausführung frei", "the basis – proportions, silhouette and placement hold; how you build "
+    "basis": ("Basis – execution open", "the basis – proportions, silhouette and placement hold; how you build "
               "them (topology, details) is up to you"),
-    "guide": ("Orientierung", "orientation only – look and character; you may rebuild them completely"),
+    "guide": ("Orientation", "orientation only – look and character; you may rebuild them completely"),
 }
 TASK_TEXTS = ("task", "notes")
-# Clarification list of the first round: what the dialog used to ask - the AI answers it from the notes (with source),
-# asks only about open and contradictory points and strikes what does not apply
-CLARIFY = (
-    "**Goal and this round:** the end goal of the project, and what this round delivers – which parts, and how far "
-    "(a blockout to check proportions, complete for design approval, or production-ready). What is explicitly left "
-    "for later?",
-    "**Kinds of work now:** geometry; moving parts that work (pivots, states as parameters); materials; a rig for an "
-    "animator; animation; layout; generated images – which are asked for in this round, which are only context?",
-    "**Existing geometry – what holds, what is free:** unless the notes say otherwise, silhouette, proportions, "
-    "positions, how the parts connect and the axes of motion hold; topology, cross-sections, wall thickness and the "
-    "construction are yours to develop. Which parts are exceptions – kept exactly, or only an orientation?",
-    "**Moving or deforming parts:** axes and pivots, range of motion, the states, what moves together, and how "
-    "strictly collisions matter.",
-    "**Tools and delivery:** which software for what (and whether something must stay procedural or editable), "
-    "what is delivered (files, format, hierarchy, scale); for a production handover the technical requirements "
-    "(topology, UVs, naming, budget).",
-    "**Working mode:** how independently you work between reviews, and what the artist wants to see at a review "
-    "(views, display).",
-)
 
 
 def task_clean(task):
-    """Only what is given and valid from the saved task settings (empty: no task). Older fields
-    (starting point, task parts, build stage, bindingness, environment, way of working) are dropped - the AI
-    clarifies that itself now; "discuss only" has no look pre-stage."""
+    """Only what is given and valid from the saved task settings (empty: no task). Older fields are dropped
+    silently: starting point, task parts, build stage, bindingness, environment, way of working (the AI clarifies
+    them itself) and, since 2026-11-30, "discuss only" ("kind") and the look pre-stage ("parts") – discussing is
+    a sentence in the notes, look pictures first is the recipe Mule Image."""
     task = task or {}
     out = {k: task[k].strip() for k in TASK_TEXTS if isinstance(task.get(k), str) and task[k].strip()}
-    if task.get("kind") in TASK_KINDS:
-        out["kind"] = task["kind"]
     if isinstance(task.get("based_on"), str) and task["based_on"].strip():  # review round: brief folder of the running run (review_round.py)
         out["based_on"] = task["based_on"].strip()
-    if TASK_LOOK in (task.get("parts") or []) and out.get("kind") != "discuss":
-        out["parts"] = [TASK_LOOK]
-    if isinstance(task.get("recipe"), str) and task["recipe"].strip() not in ("", "default"):  # brief recipe (recipes.py)
+    from .recipes import DEFAULT_ID
+    # brief recipe (recipes.py): Mule Default is not stored; Mule Legacy ("default") is, since v0.99.305 it is a choice
+    if isinstance(task.get("recipe"), str) and task["recipe"].strip() not in ("", DEFAULT_ID):
         out["recipe"] = task["recipe"].strip()
     return out
 
 
-def _task_md(t, bindings=None, focus=None):
-    """Task at its core: sentence and notes of the artist, focus, bindingness per object from the
-    outliner; without input a sentence that the first round clarifies the goal."""
-    t = t or {}
-    md = ["### Task (set by the artist on export)"]
-    if t.get("task"):
-        md += [f"**In one sentence:** {t['task']}", ""]
-    if t.get("notes"):
-        md += ["**Artist's notes for this task** (authoritative for this task – where they contradict a note in the "
-               "scene, they win; point out the conflict):", *[f"> {l}" if l.strip() else ">"
-                                                               for l in t["notes"].splitlines()], ""]
-    if not t.get("task") and not t.get("notes"):
-        md += ["The artist set no task sentence on export – the first round works out the goal from the notes.", ""]
-    if focus:
-        md += ["**Focus:** build only the parts listed under „Focus – what to build“ (highlighted in "
-               "`views/focus_*.png`); the rest of the scene is context.", ""]
-    if bindings:
-        md += ["**Set by the artist on single parts** (they override the notes' general rules):"]
-        md += [f"- {b['id']} {b['name']}{' and everything in it' if b['group'] else ''}: {TASK_LEVELS[b['level']][1]}."
-               for b in bindings]
-        md.append("")
-    if TASK_LOOK in (t.get("parts") or []):
-        md += ["**Look images first:** before anything is built, generate images from the hero cameras and let the "
-               "artist pick (see „Look images“).", ""]
-    return md
-
-
-def _look_md(cams, recipe=None):
-    """Look pre-stage (ticked in the dialog): how to make the look images is the recipe's (template "look"); without
-    one, Mule only passes on the artist's wish and the approved prompts."""
-    from . import recipes
-    ctx = {"cameras": [{"id": c["id"], "name": c.get("name", c["id"]), "image": c.get("image", ""),
-                        "prompt": c.get("prompt") or ""} for c in cams]}
-    text = (recipe or recipes.default()).render("look", ctx)
-    if text is None:
-        text = ("## Look images (before building)" + chr(10) + "The artist asked for look images from the hero cameras "
-                "before building." + "".join(chr(10) + f"- `{c['id']}` – prompt approved by the artist: {c['prompt']}"
-                                             for c in ctx["cameras"] if c["prompt"]))
-    return text.rstrip(chr(10)).split(chr(10))
-
-
-
-CORE_FILE = "core.md"  # the core once more as its own file - for rereading at the start of each unit
+CORE_FILE = "core.md"  # Mule's old short core of earlier exports – removed from the folder on export (brief_v4)
 READ_SECTION = "## Reading the scene"  # the reference material begins here (what has been clarified stands directly before it)
-
-
-def _core_md(data):
-    """Core at the very top (and as core.md): task, first round with clarification list, check units and task list,
-    work per unit with build order, checking and reporting. What always applies stands here briefly and in one place; the
-    rest of the brief is reference material per part (blind test Glider 04: the long brief was only used
-    in parts, priorities and note references got lost in execution)."""
-    task = data.get("task") or {}
-    builds = task.get("kind") != "discuss"
-    # Blind test Glider 003: 6 of ~60 images opened, the rest "when we get to these parts" - hence the count,
-    # proof in the first message and a clear separation of what is opened now and what only at the unit
-    cams = data.get("cameras") or []
-    heroes = 0 if not cams or cams[0]["default"] else len(cams)
-    boards = [n for n in data.get("notes", []) + [data.get("project_note") or {}] if n.get("board")]
-    secs = sum(len(n.get("sections") or []) for n in boards)
-    count = [f"{k} {w}" for k, w in ((heroes, "hero"), (len(boards), "whole-board"), (secs, "section")) if k]
-    look = ("- **Pictures first:** open now every hero picture (`views/hero_*.png`), every whole-board picture "
-            "(`notes/board_N#.png`) and every section picture (`notes/board_N#_k.png`)"
-            + (f" – here {', '.join(count)} pictures" if count else "") + ", all of them, also those of parts "
-            "this round does not build: they carry the whole object, its intent and how the parts belong together. "
-            "With the Mule tools (MCP server `sketch_machine`) and no export at hand: render_view per hero camera, note_images with "
-            "sections. Write one line per section: what you understand there, and say in the first message how many "
-            "of these pictures you opened – one you did not open is not read. Open a single picture now where the "
-            "section picture does not make it readable or something stays unclear; the rest of the single pictures "
-            "you open in full when you work on their parts (see „Working on a unit“).")
-    captions = ("- **Captions:** a caption („…“) is the artist's word on what a picture stands for and what matters "
-                "in it, not a full description – it does not replace opening the picture. Every reference picture "
-                "should have one – for each that has none, propose a caption in this first message: what it stands "
-                "for (form, detail, material, mood, function …), what matters in it („only the hinge on the left – the "
-                "photo's proportions do not apply“) and the parts it belongs to (ids); if its board already says this, "
-                "the caption only points there. The artist confirms (with the Mule tools: store the "
-                "confirmed ones with set_image_captions).")
-    videos = [v for n in data.get("notes", []) + [data.get("project_note") or {}] for v in n.get("videos") or ()]
-    video_step = [("- **Videos:** the boards hold " + (f"{len(videos)} reference videos" if len(videos) > 1 else
-                   "a reference video") + " (`videos/`), each with its poster on the board and an overview sheet "
-                   "(`videos/*_overview.jpg`: a few frames with timestamps). Look at the sheets and captions now and "
-                   "say in one line per video what you take it to show – that is all a video costs by default. Do "
-                   "not cut a video into frames on your own: in this first message ask which videos need a closer "
-                   "look and what to look for (a motion, its timing, one detail, the mood). Then read only those, "
-                   "only the frames that answer it (Mule tool video_frames, otherwise ffmpeg or what you have at "
-                   "hand), and name the timestamps you used.")] if videos else []
-    clarify = ("- **Clarify:** answer each question below yourself from the notes, the project note, the clarified "
-               "points and the files they name (e.g. an existing rig or scene – read it rather than asking what it "
-               "contains), naming the source (N#, section, project note, file); mark the ones that do not apply. Send all "
-               "answers as one list – the artist confirms or corrects it in one go. Ask openly only what the notes "
-               "leave open or where they contradict each other." + (" With the Mule tools, store the "
-               "confirmed answers with write_clarified." if builds else ""))
-    md = ["## Core – read this first, and again at the start of every unit",
-          f"The same text is in `{CORE_FILE}` next to this file. This is a Sketch Brief from Mule, a 3D "
-          "sketching tool – what is sketched may be a thing, a creature, a place or a whole scene; „the object“ means "
-          "any of them. **It is a prompt, not a finished spec.** This core says what to do and in which order; the "
-          "rest of `brief.md` is reference – the scene, the notes and their pictures – that you come back to part by "
-          "part.", "", *_task_md(task, data.get("bindings"), data.get("focus"))]
-    if not builds:
-        md += ["### What to do",
-               "**Do not build anything.**", look, captions, *video_step, "- Then explain in your own words what you understood (the object, "
-               "its parts, the intent), list open questions and contradictions, and make suggestions. The questions "
-               "below show what usually needs to be clear:", *[f"    {k}. {q}" for k, q in enumerate(CLARIFY, 1)],
-               "- When you suggest a change to a part: state its intent in one sentence and, for a new shape, show a "
-               "quick picture (a section or a view from above). Ask on the level of intent, not about ids.", ""]
-        return md
-    md += ["### First round – before building",
-           look, captions, *video_step, clarify, *[f"    {k}. {q}" for k, q in enumerate(CLARIFY, 1)],
-           "- **Review units:** cut the work into units that are judged as a whole – by function and form, not by the "
-           "scene hierarchy (e.g. a hose system, a roof, a creature's head, a ramp with its bridge); as few as "
-           "readable pictures allow, but split where parts are built differently or checked in different views (e.g. "
-           "rigid housings and a soft membrane or cloth). Show them as one overview picture, each unit in its own "
-           "color with a legend.",
-           "- **Work list:** for each unit, the concrete assignments of this round, one line each: part(s) by id · "
-           "source (note and section, or picture file) · what you build, as a visible result (e.g. „bearing housing "
-           "round the axis of M12, bolted to the plate“ – not „detail pass“) · the view that will show it · status "
-           "(open, done, deferred, replaced). Analysing, testing, review sheets and exports are not lines – they "
-           "serve the lines. Every note with an anchor or an „also meant“ part on the unit's parts appears in a line, or is "
-           "listed as not for this round with the reason. A precise line in the sketch is matched closely, a loose "
-           "gesture only in proportion and character. Keep the list in `review/worklist.md`; new feedback adds "
-           "lines, it never pushes out agreed ones.",
-           "- Send the answers, the units and the work list in one message and wait for the artist's go. After it, "
-           "work through the list on your own until the agreed review; ask again only when the intent contradicts "
-           "itself, something fixed would change, or the work grows beyond the list.", "",
-           "### Working on a unit",
-           "- **Start:** read this core again; open every note with an anchor or an „also meant“ part on the unit's parts (a note usually "
-           "means similar parts too) and the single pictures of those notes, now in full size – those with a caption too – and add each to your "
-           "picture list; write your own strategy first, then look into the workflow bible (see „How to work with the artist“).",
-           "- **Build order:** main form and cross-sections first, then transitions and connections, then the "
-           "working assemblies (mounts, joints, hinges, attachments – for a creature: masses, joints, muscles; for a "
-           "building: volumes, openings, structure), details last. Details on an unfinished main form are not "
-           "progress. Materials go on shapes the artist has approved.",
-           "- Infrastructure (setups, scripts, node networks) only where it makes a concrete modelling step possible; "
-           "keep tool output short – errors, totals, the parts concerned.", "",
-           "### Checking and reporting",
-           "- Before a unit counts as done, a reviewer that does not know how you built it (a sub-agent; if you "
-           "cannot start one, say so and do a separate pass of your own, labelled as self-check) checks in this "
-           "order: 1. the work list – every line done and visible in its view? 2. shape against notes, sketch and "
-           "references; 3. geometry and topology. Passing mesh checks is not a shape judgement. Fix what it finds "
-           "within the list yourself.",
-           "- Report in four groups: done and checked · done but not checkable · open · announced but not built. "
-           "Never report done just because technical checks pass.", ""]
-    return md
 
 
 def _intro(data, recipe=None):
@@ -1663,7 +1593,7 @@ def _surfaces_md(fs):
     """Surfaces of a null in one line: identifiers, kinds, material, colors, overall size (details: brief.json)."""
     from collections import Counter
     kinds = Counter(SURFACE_KINDS.get(f["kind"], f["kind"]) for f in fs)
-    mats = Counter(f.get("material", "papier") for f in fs)
+    mats = Counter(f.get("material", "paper") for f in fs)
     colors = Counter(_hex(f["color"]) if f.get("color") else "no color" for f in fs)
     pts = [np.array([f["bounds"]["min"], f["bounds"]["max"]]) for f in fs if f.get("bounds")]
     size = _size(_bbox(np.vstack(pts))) if pts else "–"
@@ -1678,12 +1608,12 @@ def _components_md(data):
     """Part tree as in the outliner: per null its meshes (name, triangles, size), surfaces (summarized) and
     stroke objects (lines, painting and what on), generators with their settings. Replaces the long lists per
     surface, line group and mesh - those are in brief.json."""
-    hier = {h["id"]: h for h in data.get("hierarchy", [])}
+    here = {h["id"]: h for h in data.get("hierarchy", [])}
     kids = {}
     for key, entries in (("S", data["objects"]), ("F", data["surfaces"]), ("M", data["meshes"])):
         for e in entries:
             kids.setdefault(e.get("parent"), []).append((key, e))
-    for h in hier.values():
+    for h in here.values():
         kids.setdefault(h["parent"], []).append(("H", h))
     lines = {}
     for l in data["lines"]:
@@ -1808,50 +1738,36 @@ def _open_points(data, lang="en"):
     return [de if lang == "de" else en for de, en in out]
 
 
-# Keywords by which the dialog recognizes whether the scene contains information for the look pre-stage (only a hint for
-# the artist, not in the brief - keywords can deceive)
-LOOK_WORDS = ("stimmung", "look", "stil", "style", "mood", "material", "farbe", "referenz")
-
-
 def scene_text(scene, data):
-    """Everything written in the scene (notes, global note, names), lowercase - for the keyword hints."""
+    """Everything written in the scene (notes, global note, names), lowercase - for the hints in the dialog."""
     vis = data["_vis"]
-    parts = [scene.global_note.title, *(data.get("project_note") or {}).get("text", [])]
+    parts = [read.project_note(scene).title, *(data.get("project_note") or {}).get("text", [])]
     for n in data["notes"]:
         parts += [n["title"], *n.get("text", [])]
     parts += [o.name for o in vis["nulls"] + vis["meshes"] + vis["surfaces"] + vis["strokes"]]
     return " ".join(str(x) for x in parts if x).lower()
 
 
-def _mentions(text, words):
-    """Does one of the keywords occur? Short ones (up to 3 characters: uv, rig) only at the start of a word - "Original" is not a rig;
-    longer ones also in the middle of a word (Flügelgelenk)."""
-    return any(re.search(r"\b" + re.escape(w), text) if len(w) <= 3 else w in text for w in words)
-
-
-def part_hints(task, text, images=False):
-    """Hints in the dialog: no goal recognizable, or look pre-stage without information on mood and style."""
+def part_hints(task, text):
+    """Hints in the dialog: no goal recognizable."""
     task = task_clean(task)
     text = " ".join((text, task.get("task", ""), task.get("notes", ""))).lower()
     out = []
     if not task.get("task") and not text.strip():
-        out.append(i18n.tr("Kein Auftragssatz und keine Notizen – die KI kennt das Ziel nicht"))
-    if TASK_LOOK in task.get("parts", []) and not images and not _mentions(text, LOOK_WORDS):
-        out.append(i18n.tr("Look-Vorstufe angekreuzt – keine Notiz nennt Stimmung, Stil oder Materialrichtung"))
+        out.append(i18n.tr("No assignment sentence and no notes – the AI doesn't know the goal"))
     return out
 
 
 def precheck(scene, data):
-    """For the task dialog: open points from the scene (in the language of the interface) and the text for the keyword hints."""
-    images = any(n.get("images") for n in data["notes"] + [data.get("project_note") or {}])
-    return {"points": _open_points(data, i18n.LANG), "text": scene_text(scene, data), "images": images}
+    """For the task dialog: open points from the scene (in the language of the interface) and the text for the hints."""
+    return {"points": _open_points(data, i18n.LANG), "text": scene_text(scene, data)}
 
 
 def _later_notes(data):
     """With focus (build brief, package v4): notes whose anchor and "also meant" parts all lie outside the focus
     belong in context.md (notes of later rounds, intent only). Notes without an anchor stay in the brief."""
     fc = data.get("focus")
-    if not fc or (data.get("task") or {}).get("kind") == "discuss":
+    if not fc:
         return set()
     fid = set(fc.get("ids") or ())
     out = set()
@@ -1885,23 +1801,16 @@ PRECEDENCE = ("**This file is content:** the scene, the artist's notes and the p
 
 
 def write_markdown(data, views, path, scene_name):
-    """Write brief.md (and for "discuss only" core.md, with focus context.md); returns whether context.md exists."""
-    builds = (data.get("task") or {}).get("kind") != "discuss"
+    """Write brief.md (with focus also context.md); returns whether context.md exists."""
     later = _later_notes(data)
     for n in data["notes"]:
         n.pop("later", None)
         if n["id"] in later:
             n["later"] = True
     from . import recipes
-    # build brief: the way of working is the recipe's – also the reading aid, the look procedure and how open points
-    # and later notes are put; "discuss only" keeps Mule's own texts
-    recipe = recipes.get((data.get("task") or {}).get("recipe")) if builds else recipes.default()
-    if builds:
-        core = _v4_head(bool(later), recipe)
-    else:
-        core = _core_md(data)
-        with open(os.path.join(os.path.dirname(path), CORE_FILE), "w", encoding="utf-8") as fh:
-            fh.write("\n".join([f"# Sketch Brief – {scene_name}", "", *core]) + "\n")
+    # the way of working is the recipe's – also the reading aid and how open points and later notes are put
+    recipe = recipes.get((data.get("task") or {}).get("recipe"))
+    core = _v4_head(bool(later), recipe)
     md = [f"# Sketch Brief – {scene_name}", "", *core, *_intro(data, recipe)]
     ctx_head = recipe.render("context_head", {})
     ctx = [f"# Context – notes of later rounds ({scene_name})",
@@ -1955,8 +1864,6 @@ def write_markdown(data, views, path, scene_name):
                    "parts some colours look alike). Use it to tell which part you see where in the hero picture "
                    "(and in generated look images from that camera). Colour → part → notes that point at it: "
                    "`brief.json` → `id_colors`, per camera `cameras[].id_parts`."]
-    if cams and TASK_LOOK in (data.get("task") or {}).get("parts", []):
-        md += ["", *_look_md(cams, recipe)]
     md.append("")
     pn = data.get("project_note") or {}
     if pn.get("text") or pn.get("images") or pn.get("drawings"):
@@ -2026,49 +1933,6 @@ def write_markdown(data, views, path, scene_name):
     if data["planes"]:
         md += ["", "## Helper planes (drawing aids)"]
         md += [f"- {p['name']}: origin {p['origin']}, normal {p['normal']}, size {p['size']}" for p in data["planes"]]
-    task = data.get("task") or {}
-    builds = task.get("kind") != "discuss"
-    # details on the core - what always applies stands there; nothing here that contradicts it
-    steps = [
-        "**Shared names and project file:** keep a short glossary that maps the artist's words for parts to the ids "
-        "in this brief (H#, M#, F# …) and clear up words with more than one meaning. Keep it in a file in the project "
-        "folder, together with your picture list – one line per reference picture once you opened it in full: the part "
-        "ids it is about, what it shows that its caption does not say, what follows for the model – and what you learn about working with the artist.",
-        "**Feedback** often comes as several points in one message: add them to the work list and tick off each. "
-        "Offer this short form: part · view (camera, state) · kind (design or fault) · goal · what stays fixed."]
-    if builds:
-        steps[1:1] = [
-            "**Matters of taste** (thickness, bulge, how far something reaches): keep them easy to change; a parameter "
-            "only where variants or motion need it or the artist asks for one.",
-            # check units: by function and shape - examples deliberately from different worlds
-            "**Review sheets:** at each agreed review, one sheet per unit that changed: a single picture with the same "
-            "labelled views each time – the whole unit, its transitions to its neighbours, one view with wireframe "
-            "and, where it moves or deforms, the extremes – saved as `review/<unit>_v<n>.png`; older versions stay. "
-            "Between reviews, quick views are enough. Keep `review/review.md`: one row per unit – ids, version, what "
-            "changed, a short mesh check (polygon count; open edges where it should be closed, non-manifold edges, "
-            "flipped normals), open points.",
-            "**Strategy and reviewer:** before a unit or a clearly bounded part of one, write down your own best "
-            "strategy, then look up matching entries in the workflow bible, choose and say why. The reviewer checks "
-            "that every work-list line of the step can be checked in its view and whether there is a simpler way; "
-            "afterwards it checks the result (see the core). If a step fails, work out why and choose a new "
-            "strategy; after two failed attempts with similar strategies, change the approach fundamentally, cut "
-            "the step differently or ask the artist.",
-            f"**Workflow bible:** `{BIBLE.replace(os.sep, '/')}` collects workflows, checks and pitfalls from earlier "
-            "Mule projects (protocol at its top). Entries are suggestions, not rules – your own strategy "
-            "comes first. Note in the project file which strategies worked or failed; at the end, add what holds in "
-            "general (not about this object), signed with your model name, the tools and today's date. If you cannot "
-            "open the file, say so and work without it.",
-            "**The final check** in detail: the reviewer gets only this brief, its notes and reference pictures, the "
-            "work list, fresh renders and the latest sheet of every unit – not your build history. Per unit it "
-            "checks **shape** (silhouette, proportions, character of the curves and transitions against sketch, "
-            "notes and references, the views the artist named and the hero cameras), **geometry** (no holes where "
-            "it should be closed, no flipped or doubled faces, no visible intersections or stray points; density "
-            "and scale of detail like its neighbours) and **topology as far as the stage and purpose ask** (edge flow "
-            "following the form and – where it bends – the deformation, resolution suited to size and viewing "
-            "distance). It also checks every state of moving parts. It lists every difference, every work-list line "
-            "not done, every note on the unit's parts that no line covers and every unit without a current sheet."]
-    if not builds:  # build brief: the way of working is in the package (conductor.md, rules.md, roles/)
-        md += ["", "## How to work with the artist"] + [f"{k}. {s}" for k, s in enumerate(steps, 1)]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(md) + "\n")
     cpath = os.path.join(os.path.dirname(path), "context.md")
@@ -2242,7 +2106,7 @@ EXPORT_DIRS = ("views", "notes", "shots")  # written only by the export - emptie
 
 def _clear_old_export(folder):
     """Old export in the same folder: remove its images so that nothing outdated stays behind (a note image or a
-    hero camera that no longer exists). Only if a brief really lies there; gen/ (images of the look pre-stage)
+    hero camera that no longer exists). Only if a brief really lies there; gen/ (generated look images)
     and everything else stay."""
     import shutil
     if not any(os.path.isfile(os.path.join(folder, f)) for f in ("brief.md", "brief.json")):
@@ -2262,9 +2126,17 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         data = analyse(scene, focus=focus)
     else:
         data.pop("task", None)
-        task = task_clean(scene.brief_task)
+        task = task_clean(read.brief(scene.core)[0])
         if task:
             data["task"] = task
+    if not review_round:
+        # a run in progress keeps its recipe (brief_v4.install leaves its files alone): brief.md and project.md are
+        # then written with that recipe's texts too, never another one's – e.g. Mule Default into a running Legacy run
+        from . import brief_v4, recipes
+        own = brief_v4.recipe_of(folder)
+        if own is not None and brief_v4.running(folder, own) and \
+                own.id != recipes.get((data.get("task") or {}).get("recipe")).id:
+            data["task"] = {**(data.get("task") or {}), "recipe": own.id}
     written = []
     views = render_views(viewport, data, os.path.join(folder, "views")) if viewport is not None else []
     if viewport is not None and data.get("focus"):
@@ -2274,10 +2146,10 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         written += render_anchor_views(viewport, data, os.path.join(folder, "views"))
         written += render_heroes(viewport, data, os.path.join(folder, "views"))
     note_dir = os.path.join(folder, "notes")
-    for n in scene.notes + [scene.global_note]:
+    for n in _notes(scene):
         for item in n.board.get("items", []):
             if item.get("kind") == "image":
-                blob = scene.asset_bytes(item["file"])
+                blob = read.board_image(scene, item["file"])
                 if blob is not None:
                     os.makedirs(note_dir, exist_ok=True)
                     with open(os.path.join(note_dir, item["file"]), "wb") as fh:
@@ -2289,7 +2161,7 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         images, files = timing_export.render_images(scene, viewport, folder)
         boards, more = timing_export.render_boards(scene, folder)
         written += files + more
-        data["shots"] = timing_export.brief_data(scene, scene.timing.interp, images, boards)
+        data["shots"] = timing_export.brief_data(scene, read.shots(scene).interp, images, boards)
     else:
         data.pop("shots", None)
     # whole boards as an image (painting over the images is only seen this way by the AI) - needs a running Qt application
@@ -2298,7 +2170,7 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
     if qt:
         from .note_board import render_board
     keys = list(data["_maps"]["nid"].values()) + ["project"]
-    for n, entry, key in zip(scene.notes + [scene.global_note], data["notes"] + [data["project_note"]], keys):
+    for n, entry, key in zip(_notes(scene), data["notes"] + [data["project_note"]], keys):
         img = render_board(scene, n.board) if entry.get("board") and qt else None
         if img is None:
             entry["board"] = None
@@ -2317,22 +2189,22 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         return [rr.write(public, folder, scene_name), "brief.json", "scene.usd"] + written
     has_context = write_markdown(data, views, os.path.join(folder, "brief.md"), scene_name)
     data.pop("_notice", None)
-    if (data.get("task") or {}).get("kind") != "discuss":  # work-method package v4 (rules, roles, hooks, view map)
-        from . import brief_v4, recipes
-        wanted = (data.get("task") or {}).get("recipe")
-        recipe = recipes.get(wanted)
-        brief_v4.remove_old_core(folder)
-        files, notice = brief_v4.install(folder, scene_name, recipe)
-        if wanted and recipe.id != wanted:  # said, never silent (the app asks before; MCP exports read it here)
-            notice = (notice + " " if notice else "") + (f"The recipe „{wanted}“ is not installed or not usable – "
-                                                         "the brief was made with Mule Default.")
-        project = brief_v4.write_project(data, scene_name, folder, has_context, recipe)
-        written += files + ([project] if project else [])
-        if has_context:
-            written.append("context.md")
-        if notice:
-            data["_notice"] = notice
-    clarified = getattr(scene, "brief_clarified", None) or {}
+    # the way of working (recipe: rules, roles, hooks, tools …)
+    from . import brief_v4, recipes
+    wanted = (data.get("task") or {}).get("recipe")
+    recipe = recipes.get(wanted)
+    brief_v4.remove_old_core(folder)
+    files, notice = brief_v4.install(folder, scene_name, recipe)
+    if wanted and recipe.id != wanted:  # said, never silent (the app asks before; MCP exports read it here)
+        notice = (notice + " " if notice else "") + (f"The recipe „{wanted}“ is not installed or not usable – "
+                                                     "the brief was made with Mule Default.")
+    project = brief_v4.write_project(data, scene_name, folder, has_context, recipe)
+    written += files + ([project] if project else [])
+    if has_context:
+        written.append("context.md")
+    if notice:
+        data["_notice"] = notice
+    clarified = read.brief(scene.core)[1]
     if clarified.get("summary") or clarified.get("answers"):  # what was clarified with the AI (MCP) still applies
         from . import brief_ai
         brief_ai.write_clarified(folder, clarified.get("summary", ""), [(a["question"], a["answer"])

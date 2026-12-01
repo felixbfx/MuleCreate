@@ -1,7 +1,7 @@
 """Writes the generated appendix "UI glossary German → English" into AI_HANDBOOK.md (between the two markers).
 
 The program starts in German, so users quote German UI names; the handbook uses the English ones. The glossary is
-taken from sketch_machine/i18n_en.py, so it never falls behind. tests/test_handbook.py checks that it is current.
+taken from sketch_machine/i18n_de.py (inverted), so it never falls behind. tests/test_handbook.py checks that it is current.
 
 Call in the repo root:  .venv/Scripts/python.exe packaging/handbook_glossary.py
 """
@@ -16,12 +16,12 @@ END = "<!-- GLOSSARY:END -->"
 
 
 def _table():
-    """EN dict of i18n_en.py, read from the source (no import, no Qt)."""
-    tree = ast.parse(open(os.path.join(ROOT, "sketch_machine", "i18n_en.py"), encoding="utf-8").read())
+    """German -> English: the DE dict of i18n_de.py inverted, read from the source (no import, no Qt)."""
+    tree = ast.parse(open(os.path.join(ROOT, "sketch_machine", "i18n_de.py"), encoding="utf-8").read())
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "EN" for t in node.targets):
-            return ast.literal_eval(node.value)
-    raise SystemExit("EN not found in i18n_en.py")
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "DE" for t in node.targets):
+            return {de: en for en, de in ast.literal_eval(node.value).items()}
+    raise SystemExit("DE not found in i18n_de.py")
 
 
 def _clean(s):

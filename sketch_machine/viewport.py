@@ -7,12 +7,10 @@ its own camera, perspective or orthographic (axis views).
 
 Structure: this file holds state, Qt events (mouse, keys, tablet), paintGL and the status line. The remaining
 tasks live as mixins in sketch_machine/vp/ (shared imports, constants and helpers in vp/common.py):
-  selection       selection, selection undo, pivot, rectangle, loop and connected selection
+  selection       selection, pivot, rectangle, loop and connected selection
   picking         projection, rays, what lies under the cursor
-  component_edit  edit mode points/edges, bevel
+  component_edit  edit mode points/edges: find, insert, convert, point marks
   free_draw       free mode (Q)
-  tools           extrude, connect
-  point_tools     hardness (K), slide points (S)
   snapping        snapping
   cleanup_ops     weld, fuse, cleanup
   surface_ops     loft, curve surface, fill, split; delete, rename, planes
@@ -29,8 +27,6 @@ from .vp.selection import SelectionMixin
 from .vp.picking import PickingMixin
 from .vp.component_edit import ComponentEditMixin
 from .vp.free_draw import FreeDrawMixin
-from .vp.tools import ToolsMixin
-from .vp.point_tools import PointToolsMixin
 from .vp.snapping import SnapMixin
 from .vp.cleanup_ops import CleanupMixin
 from .vp.surface_ops import SurfaceOpsMixin
@@ -39,17 +35,26 @@ from .vp.visibility import VisibilityMixin
 from .vp.drawing import DrawingMixin
 from .vp.edit_ops import EditOpsMixin
 from .vp.eraser import EraserMixin
+from .vp.value_tools import ValueToolsMixin
+from .vp.extrude_tool import ExtrudeMixin
+from .vp.bevel_tool import BevelMixin
 from .vp.overlay import OverlayMixin
 from .vp.display_lists import DisplayListMixin
 from .vp.nulls import NullMixin
 from .vp.timing_view import TimingViewMixin
-from . import i18n, pictures
+from .vp import key_actions
+from . import i18n, keymap, pictures, prefs
 from .i18n import tr
+from .core import read, model
+from PySide6.QtCore import QObject
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QWidget
 
 NAV_MODES = ("orbit", "pan", "dolly")  # mouse camera modes: change only the view, never the scene
 
 
-class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, ToolsMixin, PointToolsMixin, SnapMixin,
+class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, ValueToolsMixin, ExtrudeMixin, BevelMixin,
+               SnapMixin,
                CleanupMixin,
                SurfaceOpsMixin, NavigationMixin, VisibilityMixin, DrawingMixin, EditOpsMixin, EraserMixin,
                OverlayMixin, DisplayListMixin, NullMixin, TimingViewMixin, QOpenGLWidget):
@@ -74,7 +79,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self.area = None  # ViewArea that shares/closes this viewport (None: single viewport)
         self.notes_tool = NotesTool(self)  # notes mode (N)
 
-        self.fov = FOV
+        self.fov = 2 * math.atan(12.0 / prefs.get("focal_mm"))  # Preferences → Viewport (default: 45°)
         self.cam = Camera()
         self.gizmo = TransformGizmo(self)
         self.renderer = None
@@ -84,13 +89,10 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._tip = None  # smoothed pen tip (screen) while drawing
         self._erase_filter = None  # eraser: None = everything, "lines" (Ctrl: no painting)
         self._erase_whole = False  # Shift when starting: delete touched lines entirely
-        self._erase_checkpointed = False
         self._erase_last = None
         self._select_hover = None  # (ref, points) of the edge/point under the cursor in S mode
-        self._knot_cache = None  # (key, [(ref, line, node)]) of all points for picking
-        self._extrude_undo = None  # (sub-edges, edges) before splitting for X - Esc restores them
-        self._bevel = None  # running rounding: dict(op, start, depth, size)
-        self._free_saved = None  # free stroke running: (active plane, active mesh, multi) - back afterwards
+        self._free_plane = None  # free stroke running: the imagined view plane it is drawn on (read.Plane)
+        self._free_multi = False  # ... and whether multi mode was on before it (back afterwards)
         self._single_saved = False  # multi with only one surface: like isolation during the stroke
         self._free_hover = None  # free mode: start point under the cursor (3D) or None
         self._pressure = None  # pen pressure (0..1) at the last tablet event, None = mouse
@@ -98,10 +100,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._pressure_trace = []  # pressure curve of the running stroke (for the stroke width)
         self._free_start = None  # free stroke: (start point, on a line?) - a node arises there
         self._band_end = None  # corner of the selection rectangle while dragging
-        self._extrude = None  # running drag: dict(curve, origin, axis, axis_name, start_t, length)
-        self._val = None  # running value tool (K hardness, J smoothing)
-        self._slide = None  # running slide (S held)
         self._slide_key = False  # S held: points slide along their line
+        self._val = None  # running hardness/smoothing (vp/value_tools.py)
+        self._slide = None  # running slide (S held)
+        self._extrude = None  # running extrusion (vp/extrude_tool.py)
+        self._bevel = None  # running rounding (vp/bevel_tool.py)
+        self._last_extrude = None  # ({(object id, line id) of the copy}, direction): X on the copy continues the same pull
         self._fill_last = (None, 0)  # (most recently double-clicked line, loop index) for cycling through
 
         self.current = None  # points of the stroke currently being drawn
@@ -114,10 +118,10 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._shift = False  # with Ctrl: fine steps (tenths)
         self._free_move = False  # Alt mid-drag: move without welding
         self._drag_start = None  # (grip, start point, pivot) of the running gizmo drag
+        self._look_sun = None  # (azimuth, height) for one image without controls (clean_image look) instead of the scene's sun
         self._vsnap = False  # V held: pivot snaps to points in axis mode
         self._snap_dot = None  # 3D point where the pen would snap right now (green dot)
         self._arc_end_snap = None  # (point, on_line): snapped end of a recognized arc
-        self._last_extrude = None  # ({ids of the copy}, direction): X on the copy continues the same pull
         self._paste_restore = None  # (tool before pasting,): gizmo after pasting only temporarily
         self._dup_last = None  # (selection key, center when pasting) of the most recently pasted
         self._dup_step = None  # offset for repeating duplicate
@@ -132,7 +136,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._press_pos = None
         self._press_hit = None
         self._press_how = "replace"  # selection on click: replace | add (Shift) | remove (Ctrl)
-        self._mode = None  # pending | draw | orbit | pan | dolly | plane | gizmo | transform
+        self._before_click = None  # what the last click while drawing changed it from (_draw_click, _draw_double_click)
+        self._mode = None  # pending | draw | orbit | pan | dolly | plane | gizmo | transform (… – _gesture)
+        self._press_button = Qt.LeftButton  # the button of the last press (gesture_end: the release that went missing)
+        self._in_input = 0  # a handler of this viewport is running (_in_input): what it opens takes nothing from it
+        self._withdrawal = _Withdrawal(self)
+        QApplication.instance().applicationStateChanged.connect(self._app_active)
         self._space = False
         self._gizmo_hover = None
 
@@ -154,15 +163,18 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         e.ignore()
 
     def event(self, e):
-        """Alt+letter belongs to the viewport (Alt+F curve surface, Alt+D split loft, Alt+A axis mode), not to the
-        menu shortcuts of the menu bar (Alt+D = File ...). After every input: selection change as an undo step."""
+        """Alt+letter of the keymap belongs to the viewport (Alt+F curve surface, Alt+D split loft, Alt+A axis mode),
+        not to the menu mnemonics of the menu bar (Alt+D = File ...). Ctrl+Z/Y also: undo and redo of the window (Edit menu)
+        reach the viewport through its own keyPressEvent – a running tool (bevel, extrude) decides what they do."""
         if e.type() == QEvent.ShortcutOverride and e.modifiers() & Qt.AltModifier and \
-                e.key() in (Qt.Key_F, Qt.Key_D, Qt.Key_A, Qt.Key_H, Qt.Key_K, Qt.Key_G, Qt.Key_C):
+                e.key() in keymap.qt_keys_with("Alt"):
+            e.accept()
+            return True
+        if e.type() == QEvent.ShortcutOverride and \
+                {"edit.undo", "edit.redo"} & set(keymap.matches(e, self.key_mode())):  # (keys from the keymap)
             e.accept()
             return True
         result = super().event(e)
-        if e.type() in (QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.KeyPress, QEvent.KeyRelease):
-            self._commit_selection()
         return result
 
     def focusNextPrevChild(self, forward):
@@ -174,7 +186,6 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self.ws.flip_cache = None
         for vp in self.ws.viewports:
             vp._lists_dirty = True
-            vp._lofts_fresh = None  # reconcile surfaces on the next frame (unless _changed just did it)
             QOpenGLWidget.update(vp)
 
     def update_live(self):
@@ -182,6 +193,18 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         as in the last frame (no surface reconciliation, no re-upload of all strokes) - only the live part is
         rebuilt (_live_draw_list). If the scene does change in the process, it calls update() as usual."""
         for vp in self.ws.viewports:
+            QOpenGLWidget.update(vp)
+
+    def update_transform(self, ids):
+        """Redraw, only the placement of these objects has changed (a gizmo drag of whole objects on the core): The draw
+        lists hold points relative to the object and stay as in the last frame - the renderer gets the new matrices
+        (Lage table), nothing is rebuilt or uploaded. Copies under generators and instances are the exception: they
+        depend on where an object stands relative to its generator - the lists look again (and find the same
+        operations in the object's coordinates when a group moves as a whole: nothing is rebuilt then either)."""
+        ids = set(ids)
+        for vp in self.ws.viewports:
+            if ids & getattr(vp, "_under_copies", frozenset()):
+                vp._lists_dirty = True
             QOpenGLWidget.update(vp)
 
     def update_hover(self):
@@ -203,8 +226,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
     def clean_image(self, select=(), lines=(), aspect=None, look=None, faint=(), faint_lines=(), ids=False):
         """Image of the view as it currently looks (light, X-ray, planes), but without controls: no gizmo,
         no selection, no notes, no drawing aids (planes, helper surfaces, axis crosses), no bars (camera button of the notes). select: these
-        objects (ids) highlighted as selected, lines: these lines colored like selected edges (Sketch Brief: the
-        object or line a note points at), faint/faint_lines: likewise, only weaker (the arms of the
+        objects and surfaces (ids) highlighted as selected, lines: these lines (line ids) colored like selected
+        edges (Sketch Brief: the object or line a note points at), faint/faint_lines: likewise, only weaker (the arms of the
         note octopus: parts also meant). aspect: aspect ratio (width/height) of the image - the same
         vertical field of view as a viewport of this format, without changing the window (wider: field of view
         widened and cropped top/bottom, narrower: cropped left/right). look: display for this
@@ -213,12 +236,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         nothing), row 0 at the top, cropped the same way."""
         ws = self.ws
         if look:
-            shown = (ws.xray, ws.xray_opacity, ws.wireframe, ws.wire_opacity, ws.light_on, self.scene.sun)
+            shown = (ws.xray, ws.xray_opacity, ws.wireframe, ws.wire_opacity, ws.light_on)
             ws.xray, ws.wireframe = bool(look.get("xray")), bool(look.get("wire"))
             ws.xray_opacity = float(look.get("xray") or ws.xray_opacity)
             ws.wire_opacity = float(look.get("wire") or ws.wire_opacity)
             if look.get("sun") is not None:
-                ws.light_on, self.scene.sun = True, tuple(float(x) for x in look["sun"])
+                ws.light_on, self._look_sun = True, tuple(float(x) for x in look["sun"])  # (the scene's sun stays)
         wide = aspect is not None and aspect > self.width() / max(self.height(), 1)
         self._fov_zoom = aspect * self.height() / max(self.width(), 1) if wide else 1.0
         self._want_ids, self._id_map = ids, None
@@ -227,7 +250,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         finally:
             self._fov_zoom, self._want_ids = 1.0, False
             if look:
-                ws.xray, ws.xray_opacity, ws.wireframe, ws.wire_opacity, ws.light_on, self.scene.sun = shown
+                ws.xray, ws.xray_opacity, ws.wireframe, ws.wire_opacity, ws.light_on = shown
+                self._look_sun = None
                 self.update()
         idm = None
         if ids:
@@ -254,10 +278,11 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         weak = QColor(STROKE_COLOR)  # weakly highlighted: between stroke and selection color
         weak.setRgbF(*(a + (b - a) * FAINT_MIX for a, b in zip(QColor(STROKE_COLOR).getRgbF()[:3],
                                                                 QColor(SELECTED_STROKE_COLOR).getRgbF()[:3])))
-        self._extra_tint = {("line", o.id, c.id): weak for c in faint_lines for o in [self.scene.owner_of(c)]
+        core = self.scene.core
+        self._extra_tint = {("line", o.id, lid): weak for lid in faint_lines for o in [read.owner(core, lid)]
                             if o is not None}
-        self._extra_tint.update({("line", o.id, c.id): SELECTED_STROKE_COLOR for c in lines
-                                 for o in [self.scene.owner_of(c)] if o is not None})
+        self._extra_tint.update({("line", o.id, lid): SELECTED_STROKE_COLOR for lid in lines
+                                 for o in [read.owner(core, lid)] if o is not None})
         self._faint = set(faint) - set(select)
         try:
             return self.grabFramebuffer()
@@ -268,91 +293,181 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self.update()
 
     def _draw_lists(self):
-        """(strokes of the scene, live strokes, surfaces, meshes) for this image - scene and surfaces rebuilt only after update() or
-        when scene, mode or Ctrl/Shift have changed, otherwise those of the last frame (rotating, drawing); the
-        live part (running stroke) every time. Surfaces first: their reconciliation (sync_lofts) deforms painting on them."""
+        """(strokes of the scene, live strokes, surfaces, meshes) for this image. After update() the lists look at
+        what has changed (per object: its parts in the core and its view state, vp/display_lists.py) - what is the
+        same stays the same list, the same entries; otherwise (rotating, drawing, a drag of whole objects) nobody
+        looks at all. The live part (running stroke) every time."""
         # Camera modes show the same lists as without a key: starting and releasing rotate/pan rebuilds nothing;
         # likewise the stroke while it is being created (it is itself in the live part)
         mode = None if self._mode in NAV_MODES + ("pending", "draw") else self._mode
-        guard = (id(self.scene), mode, self.select_mode, self._ctrl, self._shift)
+        guard = (self.scene, mode, self.select_mode, self._ctrl, self._shift)
         cached = getattr(self, "_lists_cache", None)
-        if getattr(self, "_lists_dirty", True) or cached is None or cached[0] != guard:
-            surfaces = self._surface_draw_list()
-            cached = self._lists_cache = (guard, self._scene_stroke_list(), surfaces, self._mesh_draw_list())
+        fresh = cached is None or cached[0][0] is not guard[0] or cached[0][1:] != guard[1:]
+        if getattr(self, "_lists_dirty", True) or fresh:
+            surfaces, strokes, meshes = self._surface_draw_list(), self._scene_stroke_list(), self._mesh_draw_list()
+            if not fresh and len(meshes) == len(cached[3]) and all(a[0] is b[0] and a[1] == b[1] for a, b in zip(meshes, cached[3])):
+                meshes = cached[3]
+            if fresh or strokes is not cached[1] or surfaces is not cached[2] or meshes is not cached[3]:
+                cached = self._lists_cache = (guard, strokes, surfaces, meshes)
             self._flip_data = self._flip_draw_data()  # flipbook drawings of all frames (the frame only selects ranges)
             self._lists_dirty = False
-        elif getattr(self, "_hover_dirty", False):
-            strokes = self._scene_stroke_list(reuse=True)
-            if self.VERIFY_LISTS:
-                self._verify_stroke_list(strokes, self._scene_stroke_list())
-            cached = self._lists_cache = (guard, strokes, cached[2], cached[3])
+        elif getattr(self, "_hover_dirty", False):  # only the highlight under the mouse: the strokes look again
+            strokes = self._scene_stroke_list()
+            if strokes is not cached[1]:
+                cached = self._lists_cache = (guard, strokes, cached[2], cached[3])
         self._hover_dirty = False
         return cached[1], self._live_draw_list(), cached[2], cached[3]
 
     def _resolve_pending_paste(self, force=False):
-        """A pasted/duplicated copy only counts once it has been moved. If one turns to something else
-        while it still lies exactly on the original, it disappears again (no duplicate lines)."""
+        """A pasted/duplicated copy of lines only counts once it has been moved. If one turns to something else while
+        it still lies exactly on the original – the kern has not changed since the paste –, it disappears again (no
+        duplicate lines): the paste step is taken back."""
         pending = self.ws.pending_paste
         if not pending or self._mode == "transform":
             return
-        if not force and self.select_mode and set(self.edge_selection) == set(pending):
+        refs, rev = pending
+        if not force and self.select_mode and set(self.edge_selection) == set(refs):
             return
         self.ws.pending_paste = None
-        alive = [r for r in pending if edges.ref_to_curve(self.scene, r) is not None]
-        partners = edges.coupled_all(self.scene, alive)
-        if not alive or not all(any(o not in pending for o in partners[r]) for r in alive):
-            return  # moved (or already gone): the copy stays
-        for r in alive:
-            c = edges.ref_to_curve(self.scene, r)
-            owner = self.scene.owner_of(c)
-            if owner is not None:
-                owner.curves.remove(c)
-        self.ws.detached = frozenset()
-        self.notify(tr("Kopie nicht verschoben – sie lag genau auf dem Original und wurde wieder entfernt"))
+        core = self.scene.core
+        if core.rev != rev or core._open:
+            return  # moved (or something else happened since): the copy stays
+        core.undo()
+        self.edge_selection = [r for r in self.edge_selection if r not in refs]
+        self._changed()
+        self.notify(tr("Copy not moved – it lay exactly on the original and was removed again"))
 
-    def _changed(self, painted=None):
-        """The scene has changed. painted: only these new paint strokes were added (no full surface reconciliation,
-        no new outliner)."""
+    def _changed(self):
+        """The scene has changed."""
         self.ws.flip_cache = None  # drawings of the flipbook planes may have changed
-        self.ws.sync_hold = None  # (eraser: reconciliation was deferred up to here)
-        self._resolve_pending_paste()
-        if painted:
-            self.scene.sync_painted(painted)
-        else:
-            self.scene.sync_lofts(free=self._free_move)
-            self.scene.assign_owners()  # new surfaces: their line object; line object rehung: surfaces follow
-        synced = getattr(self.scene, "_net_sync", None)
-        network.sync(self.scene)  # curve net: reconcile point ids of new/changed lines
-        # Surfaces are reconciled now (if the net reconciliation did not move anything more): the next frame does not
-        # have to do it again - until something else calls update() (e.g. a gizmo drag without _changed)
-        fresh = synced is not None and getattr(self.scene, "_net_sync", None) is synced
+        # (There is nothing to reconcile and nothing to update: every reader reads the core, what it derives from it
+        # hangs on its parts.)
+        core = self.scene.core
+        self._rev_reported = (core, core.rev)
         self.ws.points_cache = None
-        self.ws.seg_cache = None
-        self.selection = [i for i in self.selection if self.scene.object_by_id(i) is not None]
-        if self.edge_selection:
-            existing = {r for r, _ in self._visible_edges(include_paint=True)}
-            self.edge_selection = [r for r in self.edge_selection if r in existing]
-        if self.point_selection:
-            self.point_selection = [r for r, _ in self._valid_points()]
-        if self.seg_selection:
-            self.seg_selection = [r for r, _ in self._valid_segs()]
-        self.ws.paint_only = bool(painted)
+        self.selection = [i for i in self.selection if read.find(core, i) is not None]
+        if self.edge_selection or self.point_selection or self.seg_selection:
+            # What is selected must still exist and be visible: one look into the core per reference (core/selection.py)
+            # – not even across all lines of the scene
+            from .core import selection
+            si = self._vis()
+            self.edge_selection = [r for r in self.edge_selection if selection.line_shown(si, r[1], r[2])]
+            self.point_selection = [r for r in self.point_selection if selection.point_valid(si, r[1], r[2], r[3])]
+            self.seg_selection = [r for r in self.seg_selection if selection.piece_valid(si, r[1], r[2], r[3], r[4])]
         self.scene_changed.emit()
-        self.ws.paint_only = False
         self.emit_status()
         self.update()
-        if fresh:
-            for vp in self.ws.viewports:
-                vp._lofts_fresh = (self.scene, self._free_move)
+
+    def _cancelled(self, pressed=False):
+        """A gesture ends prematurely – an error occurred in the middle of it: whatever was begun (running stroke, drag) is discarded, and what the gesture
+        has already written into the core is taken back (Scene.discard) – nothing is left half-way in the open
+        undo step and merges with the next gesture. pressed: the mouse button is still down – its
+        release belongs to this discarded command (always for a running drag, even if a key aborted it)."""
+        self._hold_timer.stop()
+        self.current, self._segments, self._straight, self._shape = None, [], False, None
+        self._draw_snaps, self._snap_dot, self._tip = [], None, None
+        self._val = self._slide = self._extrude = self._bevel = None
+        if self.gizmo.dragging:
+            self.gizmo.cancel()
+            self.gizmo.point_snap, self._drag_start = None, None
+            self._free_move = False
+            pressed = True
+        core = self.scene.core
+        if core.open:
+            core.discard()
+        if getattr(self, "_rev_reported", None) != (core, core.rev):  # the core is another state than last announced
+            self._changed()
+        if self._mode not in NAV_MODES:
+            self._mode = "consumed" if pressed else None
+
+    # --- The gesture has the input (review G4, N3) --------------------------------------------------------------
+    # Rule: a gesture ends cleanly when the input is withdrawn from it – the viewport loses it to another
+    # window, a dialog or another widget (focus, click, menu shortcut), the application becomes inactive (Alt+Tab),
+    # or a drag sees its mouse button no longer pressed (its release was lost). It then ends the way it
+    # ends by itself: committed – a drag as on release, a modal tool as on the confirming click. As in
+    # Blender only its own end confirms and only Esc/right-click cancels; a withdrawal is no cancellation, what
+    # was dragged stays as the artist last saw it and is one undo step (Ctrl+Z takes it back –
+    # discarded work cannot be brought back). Afterwards no step is open: MCP and note board write.
+    @property
+    def _mode(self):
+        return self.__dict__.get("_modus")
+
+    @_mode.setter
+    def _mode(self, value):
+        self.__dict__["_modus"] = value
+        self._watch()
+
+    def _gesture(self):
+        """What is running? None – or "modal": a tool that follows the mouse without a pressed button until click or
+        Enter (extrude, bevel, hardness/smooth, rotate note); "drag": everything that began with a pressed button
+        (gizmo, stroke, eraser, camera ...). "consumed" (the press is used up, only the
+        release is awaited) is none of them."""
+        m = self._mode
+        if m is None or m == "consumed":
+            return None
+        if (m in ("extrude", "bevel") or m == "value" and not (self._val or {}).get("pressed")
+                or m == "note" and self.notes_tool.rotates):
+            return "modal"
+        return "drag"
+
+    def _watch(self):
+        """While a gesture is running, the viewport watches the input of the whole application (_withdrawal) – otherwise
+        not: no event outside a gesture costs Python anything."""
+        watch = self.__dict__.get("_withdrawal")
+        if watch is None:
+            return
+        users = self._gesture() is not None
+        if users != watch.users:
+            watch.users = users
+            app = QApplication.instance()
+            app.installEventFilter(watch) if users else app.removeEventFilter(watch)
+
+    def _app_active(self, state):
+        if state != Qt.ApplicationActive:  # Alt+Tab, another program: the input is gone
+            self.withdrawn()
+
+    def withdrawn(self):
+        """From outside (the application, another widget): the input is withdrawn from the gesture. Not while a
+        handler of this viewport is running – a dialog that the gesture opens itself withdraws nothing from it."""
+        if not self._in_input:
+            self.gesture_end()
+
+    def gesture_end(self):
+        """The running gesture ends committed (rule above)."""
+        if self._gesture() is None:
+            return
+        m = self._mode
+        try:
+            if m == "extrude":
+                self.finish_extrude(True)
+            elif m == "bevel":
+                self._finish_bevel(True)
+            elif m == "value":
+                self.finish_value(True)
+            elif m == "note" and self.notes_tool.rotates:
+                self.notes_tool._end_rotate(True)
+            else:  # a drag: its release, at the last mouse position
+                pos = QPointF(self._last_pos if self._last_pos is not None else
+                              self._press_pos if self._press_pos is not None else
+                              QPointF(self.width() / 2, self.height() / 2))
+                self.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos, QPointF(self.mapToGlobal(pos)),
+                                                   self._press_button, Qt.NoButton, Qt.NoModifier))
+        except Exception:
+            self._cancelled()
+            raise
+        finally:
+            if self._gesture() is not None:  # (a tool that does not report its own end)
+                self._mode = None
+        self.update()
 
     # --- Drawing on the active surface ----------------------------------
     def _surface_hit(self, pos):
         """Point on the active drawing surface under the cursor or None."""
-        mesh = self.scene.active_mesh
+        mesh = self._draw_surface()
         if mesh is None:
-            return self._ray_plane(pos, self.scene.active_plane)[0]
+            return self._ray_plane(pos, self._draw_plane())[0]
         hit_mesh, point, _ = self._mesh_under(pos, [mesh])  # only the target surface: nothing in front blocks it
-        return point if hit_mesh is mesh else None
+        return point if hit_mesh == mesh else None
 
     # --- Display ------------------------------------------------------
     def initializeGL(self):
@@ -361,27 +476,42 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         except Exception as exc:  # e.g. driver without OpenGL 3.3
             self.renderer, self._gl_error = None, str(exc)
 
-    MARKS_EVERY = 4  # in a gizmo drag: read the occlusion of the points back from the graphics card only every this-many frames
-
-    def _marks_visible(self, shared, free):
-        """(N,) bool: which points (shared + free) are not occluded by surfaces. Reading back stalls the frame
-        until the graphics card is done (harbor scene ~12 ms) - so in a gizmo drag only every MARKS_EVERY-th frame,
-        in between the last result applies (same point count = the same points in the same order; a point
-        that moves behind a surface vanishes at most a few frames later). Otherwise in every frame."""
-        n = len(shared) + len(free)
-        if self.xray:
-            return np.ones(n, bool)
-        last = getattr(self, "_marks_vis", None)
-        dragging = self._mode == "transform" and self.gizmo.dragging
-        if dragging and last is not None and len(last[0]) == n and last[1] < self.MARKS_EVERY - 1:
-            self._marks_vis = (last[0], last[1] + 1)
-            return last[0]
-        vis = self.renderer.points_visible(np.array(shared + free).reshape(-1, 3))
-        self._marks_vis = (vis, 0)
-        return vis
+    def _occlusion(self, ask, listen):
+        """(N,) bool: which of these points the surfaces and meshes of the image just rendered do not cover
+        (renderer.points_visible). Reading back stalls the frame until the graphics card is done - so it is asked only
+        when the answer can be another: the coverage depends on the camera, the state of the core (its counter), the
+        lists the image was drawn from (surfaces, meshes: listen) and the X-ray setting; the answer also on the
+        points. All the same as last time -> the last answer. In a drag (a step of the core is open) the counter does
+        not count – every move gives a new one –, the answer from before holds for the same number of points as long as
+        camera, image size, core and display are the same (G4, N5: zooming with the wheel during a modal tool asks
+        again); after the release the counter is another and it is asked again. ask: {who asks (point marks, notes): points} - each keeps its own answer; what has to be asked is
+        read back in ONE pass (every read back waits for the graphics card). -> {who: (N,) bool}"""
+        r, core = self.renderer, self.scene.core
+        state = (r._frame_vp.tobytes(), tuple(r._frame_size), core, core.rev, self.surface_opacity,
+                 self.xray_opacity if self.xray else None)
+        remember = self.__dict__.setdefault("_verdeckt", {})
+        without_counter = lambda s: s[:3] + s[4:]
+        out, open = {}, []
+        for kind, points in ask.items():
+            pts = np.ascontiguousarray(points, dtype="f4").reshape(-1, 3)
+            last = remember.get(kind)
+            if last is not None and len(last[3]) == len(pts) and (
+                    core.open and without_counter(last[0]) == without_counter(state)
+                    or last[0] == state and all(a is b for a, b in zip(last[1], listen)) and np.array_equal(last[2], pts)):
+                out[kind] = last[3]
+            else:
+                open.append((kind, pts))
+        if open:
+            vis = r.points_visible(np.concatenate([p for _a, p in open]))
+            at = 0
+            for kind, pts in open:
+                out[kind] = vis[at:at + len(pts)]
+                at += len(pts)
+                remember[kind] = (state, tuple(listen), pts, out[kind])
+        return out
 
     def paintGL(self):
-        scene = self.scene
+        core = self.scene.core
         self._track_pick_order()
         p = QPainter(self)
         if self.renderer is not None:
@@ -391,16 +521,17 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             opacity = self.surface_opacity
             # orthographic: light from far behind along the view direction (parallel like the view)
             light = self.cam.eye + self.cam.back * (1e4 if self.cam.ortho else 0.0)
-            sun = self.scene.sun
+            sun = self._look_sun or read.sun(core)
             self.renderer.light = (dict(dir=light_mod.direction(sun), col=light_mod.color(sun), sky=light_mod.SKY_TINT,
                                         away=light_mod.AWAY_DARK, shadow=light_mod.SHADOW_DARK, dome=light_mod.DOME,
-                                        bands=self.scene.light_bands)
+                                        bands=read.light_steps(core))
                                    if self.ws.light_on else None)
             self.renderer.material_scale = self.ws.material_scale
             # (not for images without controls - brief, MCP: they set light and sun themselves)
             self.renderer.shadow_hold = (self._mode == "transform" and self.gizmo.dragging
                                          and not getattr(self, "_clean_frame", False))
             strokes, live, surfaces, meshes = self._draw_lists()  # meshes: the same list when rotating (view-frustum test)
+            self.renderer.transforms = self._transforms()  # (placement per object as a matrix, from the core)
             self.renderer.pictures = [] if getattr(self, "_clean_frame", False) else \
                 pictures.draw_list(self.scene, self.planes_visible)
             self.renderer.render(fbo, self.cam, self._projection(), self._focal(), light, meshes,
@@ -416,31 +547,38 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 self._id_map = self.renderer.id_map()
                 fbo.use()
                 self.renderer.ctx.viewport = (0, 0, *fbo.size)
-            if self.select_mode and self.ws.component in ("point", "edge"):
-                # points in edit: do not show those occluded by surfaces (X-ray: all) - the GPU checks them in the
-                # coverage map of this image, then draw them into the image again
-                shared, free, _ = self._net_marks()
-                vis = self._marks_visible(shared, free)
-                n = len(shared)
-                self._frame_marks = ([q for q, v in zip(shared, vis[:n]) if v], [q for q, v in zip(free, vis[n:]) if v])
-                fbo.use()
-                self.renderer.ctx.viewport = (0, 0, *fbo.size)
-            # notes and their connection lines: parts occluded by geometry as with any line (X-ray: all)
-            self.notes_tool.occlusion = None
+            # points in edit: do not show those occluded by surfaces (X-ray: all) - the GPU checks them in the
+            # coverage map of this image, then they are drawn into the image again; notes and their connection lines:
+            # parts occluded by geometry as with any line (X-ray: all). Both in one read back (_occlusion).
+            ask = {}
+            marks = self._net_marks() if self.select_mode and self.ws.component in ("point", "edge") else None
+            if marks is not None and not self.xray:
+                ask["marken"] = np.array(marks[0] + marks[1], float).reshape(-1, 3)
+            notes = None
             if self.ws.notes_visible and self.note_list() and not self.xray:
-                self.notes_tool.occlusion = self.notes_tool.visibility(self.renderer.points_visible)
+                notes = self.notes_tool.samples()
+                if len(notes[0]):
+                    ask["notizen"] = notes[0]
+            vis = self._occlusion(ask, (surfaces, meshes)) if ask else {}
+            if ask:
                 fbo.use()
                 self.renderer.ctx.viewport = (0, 0, *fbo.size)
-            self.renderer.release_unused([m.geo for m in scene.meshes] +
-                                         [px.geo for s in scene.surfaces
-                                          if (px := s.pick_proxy(build=False)) is not None])
+            if marks is not None:
+                shared, free, _ = marks
+                v_m = vis.get("marken", np.ones(len(shared) + len(free), bool))
+                n = len(shared)
+                self._frame_marks = ([q for q, v in zip(shared, v_m[:n]) if v], [q for q, v in zip(free, v_m[n:]) if v])
+            self.notes_tool.occlusion = None
+            if notes is not None:
+                self.notes_tool.occlusion = self.notes_tool.distribute(vis.get("notizen"), notes[1], notes[2])
+            self.renderer.release_unused(self._mesh_geometries())
             self._unbind_vao()
             p.endNativePainting()
         p.setRenderHint(QPainter.Antialiasing)
         if self.renderer is None:
             p.fillRect(self.rect(), theme.ERROR_BG)
             p.setPen(theme.ERROR_FG)
-            p.drawText(self.rect(), Qt.AlignCenter, tr("OpenGL 3.3 nicht verfügbar:\n{0}").format(self._gl_error))
+            p.drawText(self.rect(), Qt.AlignCenter, tr("OpenGL 3.3 not available:\n{0}").format(self._gl_error))
         self._draw_world_axes(p)
         if getattr(self, "_clean_frame", False):  # clean image (clean_image): no controls
             p.end()
@@ -469,67 +607,85 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._draw_snap_marks(p)
         self._draw_free(p)
         self._draw_surface_snaps(p)
-        self._draw_tool_bar(p)
         self._draw_value_hud(p)
+        self._draw_tool_bar(p)
         self._draw_view_label(p)
         p.end()
 
     # --- Context menu ------------------------------------------------------
+    def _chosen_styles(self):
+        """The styles ("pencil", "brush") of the selected lines: edges, partial pieces (each the whole line) and the
+        lines of selected line objects."""
+        core = self.scene.core
+        lines = [(r[1], r[2]) for r in list(self.edge_selection) + list(self.seg_selection)]
+        chosen = [ln for oid, lid in dict.fromkeys(lines) for o in [core.objects.get(oid)]
+                  if o is not None and o.kind == "lines" for ln in [o.geo.line(lid)] if ln is not None]
+        chosen += [ln for k in self.selection for o in [core.objects.get(k)] if o is not None and o.kind == "lines"
+                   for ln in o.geo.lines]
+        return {read.style(ln) for ln in chosen}
+
     def _context_menu(self, pos, global_pos):
+        core = self.scene.core
+        chosen_ids = [k for k in self.selection if read.find(core, k) is not None]
+        surface_chosen = any(read.kind(core, k) == "surface" for k in chosen_ids)
         menu = QMenu(self)
         if self.select_mode:  # edit: the most important first
-            menu.addAction(tr("Auswahl in eigenes Objekt\tStrg+G"), self.group_selection).setEnabled(
+            menu.addAction(tr("Selection to New Object") + "\t" + keymap.label("object.to_new_object"),
+                           self.group_selection).setEnabled(
                 bool(self.edge_selection or self.seg_selection or self.point_selection))
-            chosen = self._chosen_curves()
-            menu.addAction(tr("In Pinselstrich umwandeln (aktuelle Farbe)"), lambda: self.convert_lines("brush")).setEnabled(
-                any(c.style != "brush" for c in chosen))
-            menu.addAction(tr("In Bleistift umwandeln"), lambda: self.convert_lines("pencil")).setEnabled(
-                any(c.style == "brush" for c in chosen))
+            styles = self._chosen_styles()
+            menu.addAction(tr("Convert to brush stroke (current color)"), lambda: self.convert_lines("brush")).setEnabled(
+                bool(styles - {"brush"}))
+            menu.addAction(tr("Convert to pencil"), lambda: self.convert_lines("pencil")).setEnabled(
+                "brush" in styles)
             menu.addSeparator()
-        menu.addAction("New Plane\tSpace+N", lambda: self.new_plane(pos))
-        menu.addAction("New Stroke	Space+B", self.new_stroke)
+        menu.addAction(tr("New Plane") + "\t" + keymap.label("view.new_plane"), lambda: self.new_plane(pos))
+        menu.addAction(tr("New Stroke") + "\t" + keymap.label("view.new_stroke"), self.new_stroke)
         if not self.select_mode:
-            menu.addAction(tr("Auswahl in eigenes Objekt\tStrg+G"), self.group_selection).setEnabled(bool(self.edge_selection))
-        menu.addAction(tr("Loft durch Querschnitte\tShift+F"), self.do_loft).setEnabled(
-            bool(self.edge_selection) or any(isinstance(o, SurfaceObject) for o in self.selected_objects))
-        aid = menu.addAction(tr("Hilfsfläche (nur zum Draufzeichnen)"), self.toggle_surface_aid)
-        aid.setEnabled(any(isinstance(o, SurfaceObject) for o in self.selected_objects))
-        menu.addAction(tr("Alle Linien löschen"), self.clear_all_curves)
+            menu.addAction(tr("Selection to New Object") + "\t" + keymap.label("object.to_new_object"),
+                           self.group_selection).setEnabled(bool(self.edge_selection))
+        menu.addAction(tr("Loft") + "\t" + keymap.label("surface.loft"), self.do_loft).setEnabled(
+            bool(self.edge_selection) or surface_chosen)
+        aid = menu.addAction(tr("Helper surface (for drawing on only)"), self.toggle_surface_aid)
+        aid.setEnabled(surface_chosen)
+        menu.addAction(tr("Delete all lines"), self.clear_all_curves)
         menu.addSeparator()
-        world = menu.addAction(tr("Stiftgröße in Welteinheiten"))
+        world = menu.addAction(tr("Pen size in world units"))
         world.setCheckable(True)
         world.setChecked(self.pen_world_mode)
-        world.toggled.connect(self.set_pen_world_mode)
-        ext = menu.addAction(tr("Extrudieren erzeugt Flächen"))
+        world.toggled.connect(lambda on: prefs.put("pen_world_mode", on))  # (saved; the main window applies it)
+        ext = menu.addAction(tr("Extruding creates surfaces"))
         ext.setCheckable(True)
         ext.setChecked(self.ws.extrude_surface)
-        ext.toggled.connect(lambda on: setattr(self.ws, "extrude_surface", on))
-        upright = menu.addAction(tr("Frei-Modus: aufrechte Ebene (statt zur Kamera)"))
+        ext.toggled.connect(lambda on: prefs.put("extrude_surface", on))
+        upright = menu.addAction(tr("Free mode: upright plane (instead of facing the camera)"))
         upright.setCheckable(True)
         upright.setChecked(bool(getattr(self.ws, "free_upright", False)))
-        upright.setToolTip(tr("Q: die gedachte Ebene durch den Ansatzpunkt steht senkrecht (zur Kamera gedreht) – nach oben gezogen wird echt senkrecht, auch wenn man schräg von oben schaut"))
-        upright.toggled.connect(lambda on: setattr(self.ws, "free_upright", on))
-        menu.addAction(tr("Einrast-Schritte …"), self.snap_dialog)
-        menu.addAction(tr("Smooth-Maximum …"), self.smooth_dialog)
-        menu.addAction(tr("Maximale Strichbreite …"), self.pen_max_dialog)
-        axis = menu.addAction(tr("Achsenmodus\tAlt+A"))
+        upright.setToolTip(keymap.fmt(tr('{key:draw.free}: the imagined plane through the start point stands upright '
+        '(turned towards the camera) – dragging up draws truly vertical, even when '
+        'looking down at an angle')))
+        upright.toggled.connect(lambda on: prefs.put("free_upright", on))
+        menu.addAction(tr("Preferences: Drawing …"), lambda: self.window().open_settings(prefs.DRAWING))
+        menu.addAction(tr("Preferences: Snapping …"), lambda: self.window().open_settings(prefs.INPUT))
+        axis = menu.addAction(tr("Axis Mode") + "\t" + keymap.label("edit.axis_mode"))
         axis.setCheckable(True)
         axis.setChecked(self.ws.axis_mode)
         axis.toggled.connect(self.set_axis_mode)
-        menu.addAction(tr("Achse zurücksetzen"), self.reset_pivot).setEnabled(self.has_custom_pivot())
+        menu.addAction(tr("Reset axis"), self.reset_pivot).setEnabled(self.has_custom_pivot())
         menu.addSeparator()
-        deletable = [o for o in self.selected_objects if not (isinstance(o, Plane) and o.preset)]
-        menu.addAction(tr("Delete Selection\tEntf"), self.delete_selection).setEnabled(bool(deletable or self.edge_selection))
-        if self.selected is not None:
-            menu.addAction("Focus\tSpace+G", lambda: self.focus(self.selected))
+        deletable = [k for k in chosen_ids if not (core.objects.get(k) is not None and core.objects[k].kind == "plane"
+                                                   and core.objects[k].settings.get("preset"))]
+        menu.addAction(tr("Delete Selection") + "\t" + keymap.label("edit.delete"), self.delete_selection).setEnabled(bool(deletable or self.edge_selection))
+        if len(chosen_ids) == 1:
+            menu.addAction(tr("Focus") + "\t" + keymap.label("view.focus"), lambda: self.focus(chosen_ids[0]))
         if self.area is not None:
             menu.addSeparator()
-            menu.addAction(tr("Split links/rechts"), lambda: self.area.split(self, Qt.Horizontal))
-            menu.addAction(tr("Split oben/unten"), lambda: self.area.split(self, Qt.Vertical))
+            menu.addAction(tr("Split left/right"), lambda: self.area.split(self, Qt.Horizontal))
+            menu.addAction(tr("Split top/bottom"), lambda: self.area.split(self, Qt.Vertical))
             maximized = self.area.is_maximized()
-            menu.addAction((tr("Alle Viewports zeigen") if maximized else tr("Maximieren")) + "\tSpace+F",
+            menu.addAction((tr("Show all viewports") if maximized else tr("Maximize")) + "\t" + keymap.label("view.maximize"),
                            lambda: self.area.toggle_maximize(self)).setEnabled(self.area.count() > 1)
-            menu.addAction(tr("Viewport schließen"), lambda: self.area.close_viewport(self)).setEnabled(self.area.count() > 1)
+            menu.addAction(tr("Close viewport"), lambda: self.area.close_viewport(self)).setEnabled(self.area.count() > 1)
         menu.exec(global_pos)
 
     # --- Input ----------------------------------------------------------
@@ -541,6 +697,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             return
         self.setFocus()
         self._stop_flight()
+        self._before_click = None  # (only a double-click right after a click while drawing takes that click back)
         pos = e.position()
         pressure = self._current_pressure()
         self._pressure_trace = [pressure] if pressure is not None else []
@@ -549,21 +706,18 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._last_pos = self._press_pos = pos
         self._lazy_start = False  # stroke starts only where it reaches the active surface
         b, mods = e.button(), e.modifiers()
-        navigating = bool(mods & Qt.AltModifier) or self._space
+        self._press_button = b
+        navigating = self._nav_held(mods)  # Alt and/or Space (Preferences → Input & Navigation)
         target = self.gizmo_target
 
-        if self._mode == "bevel":  # rounding: left click confirms, right click cancels
-            self._finish_bevel(b == Qt.LeftButton)
+        if self._mode == "extrude":  # running extrusion: left click confirms, right click cancels
+            self.finish_extrude(b == Qt.LeftButton)
+            self._mode = "consumed"
             self.update()
             return
-        if self._mode == "extrude":  # running extrusion: left click confirms, right click cancels
-            if b == Qt.LeftButton:
-                self._finish_extrude()
-                self._extrude = None
-                self._mode = "consumed"
-            else:
-                self.cancel_extrude()
-                self._mode = "consumed"
+        if self._mode == "bevel":  # rounding: left click confirms, right click cancels
+            self._finish_bevel(b == Qt.LeftButton)
+            self._mode = "consumed"
             self.update()
             return
         if self._mode == "value":  # hardness/smoothing: right click cancels, left confirms on release (dragging works)
@@ -581,10 +735,10 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         if hit == "light":
             self._mode = "consumed"
             return self.set_light(not self.ws.light_on)
-        if hit == "sun":
+        if hit == "sun":  # toggle sun editing on/off (operation, writes nothing)
             self._mode = "consumed"
             return self.set_sun_edit(not self.ws.sun_edit)
-        if hit == "disc":
+        if hit == "disc":  # sky disc: drag the sun of the scene – a drag is one undo step (release)
             self._mode = "sun"
             self._sun_from_disc(pos)
             return
@@ -600,38 +754,33 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         if b == Qt.LeftButton and self.erase_mode and not navigating:  # eraser (Alt stays camera)
             self._mode = "erase"
             self._erase_whole = bool(mods & Qt.ShiftModifier and mods & Qt.ControlModifier)  # Ctrl+Shift: delete entirely
-            self._erase_checkpointed = False
             self._erase_last = None  # depth of the frontmost hit (sphere), anew on every drag
+            self._erase_warned = False
             self._erase_filter = self._erase_filter_for(mods)
-            self._erase(pos, pos)
+            self._erase(pos, pos)  # (written into the core; the release closes the undo step)
         elif navigating:
-            self._mode = {Qt.LeftButton: "orbit", Qt.MiddleButton: "pan", Qt.RightButton: "dolly"}.get(b)
-            self._orbit_pivot = self._pick_point(pos) if self._mode == "orbit" else None
+            self._mode = self._nav_mode(b, mods)
+            self._orbit_pivot = self._orbit_point(pos) if self._mode == "orbit" else None
             return self.update_view()  # only the camera moves right away: no rebuild at the start
-        elif b == Qt.RightButton and mods & Qt.ControlModifier and self._width_targets(mods):
+        elif b == Qt.RightButton and mods & Qt.ControlModifier and (widths := self._width_targets(mods)):
             # Ctrl + RMB drag in edge mode: thickness of the selected lines; Ctrl + Shift in drawing: of all lines
             self._mode = "linewidth"
-            self._width_set = self._width_targets(mods)
-            self._width_total = 1.0
-            self.scene.checkpoint()
+            self._width_set, self._width_total = widths, 1.0
         elif b == Qt.RightButton and mods & Qt.ControlModifier:
             self._mode = "pensize"  # Ctrl + RMB drag: pen size (prepared for the Wacom pen)
         elif b == Qt.RightButton and mods & Qt.ShiftModifier:
-            self._mode = "plane"
-            if self.scene.active_mesh is None:
-                self.scene.checkpoint()
+            self._mode = "plane" if self._movable_plane() is not None else "consumed"  # Shift + RMB drag: move the plane
+            self._plane_total = 0.0
         elif b == Qt.RightButton:
             self._context_menu(pos, e.globalPosition().toPoint())
         elif b == Qt.LeftButton and self.select_mode and self.ws.value_tool and not navigating:
-            self._mode = "valpending"  # hardness/smoothing on: click selects, dragging adjusts
+            self._mode = "valpending"  # a click selects as usual, dragging sets the value
             self._press_how = self._how(mods)
         elif (b == Qt.LeftButton and self._slide_key and self.select_mode and self.ws.component == "point"
               and self._valid_points()):
-            self._begin_slide(pos)  # S held: selected points slide along their line
-            if self._mode != "slide":
-                self._mode = "consumed"
+            self._begin_slide(pos)
         elif b == Qt.LeftButton and target is not None and (handle := self.gizmo.hit(pos, target)):
-            self.scene.checkpoint()
+            # (no undo step beforehand: the core remembers the references on the first write, end_rigid closes it)
             self._drag_start = (handle, QPointF(pos), self.ws.selection_pivot)
             self.gizmo.begin(handle, pos, target)
             self._mode = "transform"
@@ -646,6 +795,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         elif b == Qt.LeftButton and self.ws.timing_mode and not self._timing_can_draw():
             self._mode = "consumed"  # timing: drawing only on flipbook planes (the notice comes from there)
         elif b == Qt.LeftButton:
+            # (a click selects the drawing surface or the object, a dragged stroke is written into the core on release:
+            # DrawingMixin._write_strokes / _write_paint_strokes)
             self._mode = "pending"
             self._press_how = self._how(mods)
             if self._free_pen() and self._press_how == "replace":
@@ -656,14 +807,13 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             elif self.multi_mode and len(self._multi_surfaces()) == 1:
                 # only one surface in the set: the stroke arises exactly as in isolation (shapes in the plane etc.)
                 only = self._multi_surfaces()[0]
-                if only is not self.scene.active_surface:
+                if only != self._draw_target():
                     self._activate(only)
                 self._single_saved = True
                 self.ws.multi_mode = False
-            # multi mode: (point, surface), the drag may also start in a gap
+            # multi mode: (point, surface), the drag may also start in a gap (the view ray in the core, no pick image)
             self._press_hit = self._multi_samples([pos])[0] if self.multi_mode else self._surface_hit(pos)
-            if not (self.multi_mode or self._single_saved or self._free_saved is not None):
-                return self.update_live()  # a stroke begins: nothing has changed in the scene yet
+            return self.update_view()
         self.update()
 
     def _hover_key(self):
@@ -672,6 +822,11 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         return self._mode, self._select_hover
 
     def mouseMoveEvent(self, e):
+        if e.buttons() == Qt.NoButton and self._gesture() == "drag":
+            # A drag without a pressed button: its release was lost (Alt+Tab in the middle of dragging, released outside the
+            # window). It ends here, as on release – nothing follows the mouse without a button. (A drag
+            # without a button like G/R/S in Blender does not exist: moving always begins at the gizmo, with a pressed button.)
+            return self.gesture_end()
         before = self._hover_key() if self._mode is None else None
         pos = e.position()
         d = pos - self._last_pos if self._last_pos is not None else QPointF()
@@ -698,8 +853,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             if before != (self.notes_tool.hover, self.notes_tool.sticky and self.notes_tool.sticky[0]):
                 self.update_view(all_views=True)
 
-        if self._mode == "pending" and moved and self._free_pen() and self._free_saved is None:
-            self.notify(tr("Frei-Modus: Strich auf einer Linie oder einer Fläche ansetzen (Q: aus)"))
+        if self._mode == "pending" and moved and self._free_pen() and self._free_plane is None:
+            self.notify(keymap.fmt(tr('Free mode: start the stroke on a line or a surface ({key:draw.free}: off)')))
             self._mode = "consumed"
         if (self._mode == "pending" and moved and self._press_hit is None and not self.multi_mode
                 and not self._free_pen()):
@@ -717,7 +872,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             else:
                 self._segments, self.current, self._exit = [], [self._press_hit], None
             # snapping at the start: nearby line end or point on a line
-            if self._free_saved is not None and self._free_start is not None:
+            if self._free_plane is not None and self._free_start is not None:
                 snap, on_line = self._free_start  # free mode: exactly at the start point (on a line: node)
             elif self._lazy_start:
                 snap, on_line = None, False  # started outside: begins exactly at the border (the connection rule connects)
@@ -736,7 +891,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._hold_anchor = pos
             self._hold_timer.start()
         idle = self._mode is None and not (self.select_mode or self.erase_mode)
-        if self._free_saved is not None and self._mode == "draw":  # free stroke: points/lines at any depth
+        if self._free_plane is not None and self._mode == "draw":  # free stroke: points/lines at any depth
             shape = self._shape
             self._snap_dot = (self._free_end_snap(pos)[0] if shape is None or shape["kind"] == "arc" and not self._ctrl
                               else None)
@@ -757,10 +912,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             alt = bool(e.modifiers() & Qt.AltModifier)
             if alt != self._free_move:  # also detect Alt when the key arrived elsewhere
                 self._set_free_move(alt)
-            self.gizmo.point_snap = self._move_snap(pos)
+            self._drag_snap(pos)
             self.gizmo.update(pos, snap=self._snap_step())
-            self._update_pivot_snap(pos)
             self.emit_status()
+            goal = self.gizmo._drag["target"] if self.gizmo.dragging else None
+            if getattr(goal, "only_transform", False):  # whole objects on the core: only their placement is new
+                return self.update_transform(goal.ids)
         elif self._mode == "erase":
             self._erase_filter = self._erase_filter_for(e.modifiers())  # can also be switched mid-drag
             self._erase(pos - d, pos)
@@ -771,20 +928,19 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         elif self._mode == "pan":
             self.cam.pan(d.x(), d.y(), 2 * math.atan(self._tan_half()), self.height())
         elif self._mode == "dolly":
-            self.cam.dolly((d.x() - d.y()) * 0.006)
+            self.cam.dolly((d.x() - d.y()) * 0.006 * self._zoom_sign())
         if self._mode in ("orbit", "pan", "dolly"):
             return self.update_view()  # only the camera: strokes and surfaces stay
-        if self._mode == "plane":
-            self._shift_plane(-d.y() / PIXELS_PER_STEP * self._plane_step())
-        elif self._mode == "pensize":
+        if self._mode == "pensize":
             self._scale_pen(math.exp((d.x() - d.y()) * 0.01))
-        elif self._mode == "linewidth":
-            self._scale_widths(self._width_set, math.exp((d.x() - d.y()) * 0.01))
-        elif self._mode == "extrude":
-            self._extrude_update(pos)
-            self.emit_status()
         elif self._mode == "value":
             self._value_move(pos)
+        elif self._mode == "slide":
+            self._slide_update(pos)
+        elif self._mode == "extrude":
+            self._extrude_update(pos)
+        elif self._mode == "bevel":
+            self._bevel_update(pos)
         elif self._mode == "valpending" and moved:
             hover = self._component_hover(self._press_pos)
             if hover is not None and hover[0] not in (self.point_selection + self.seg_selection + self.edge_selection):
@@ -792,10 +948,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._value_tool_start(self._press_pos)
             if self._mode == "value":
                 self._value_move(pos)
-        elif self._mode == "slide":
-            self._slide_update(pos)
-        elif self._mode == "bevel":
-            self._bevel_update(pos)
+        elif self._mode == "linewidth":
+            self._width_total *= math.exp((d.x() - d.y()) * 0.01)
+            self._scale_widths(self._width_set, self._width_total, drag=True)
+        elif self._mode == "plane":
+            self._plane_total -= d.y() / PIXELS_PER_STEP * self._plane_step()
+            self._shift_plane(self._plane_total, drag=True)
         elif self._mode == "selpending" and moved:
             self._mode = "band"
             self._band_end = pos
@@ -824,9 +982,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
 
     def mouseReleaseEvent(self, e):
         pos = e.position()
+        if self._mode == "sun":  # sun dragged: the drag is one step
+            self._mode = None
+            return self.drag_end()
         if self._mode == "note":
             self.notes_tool.release(e)
-            self._mode = None
+            self._mode = "note" if self.notes_tool.rotates else None  # (rotating runs until the click)
             self._press_pos = None
             self._changed()
             return
@@ -840,7 +1001,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._trim_exit()
         tip = self._tip  # smoothing: pen tip at the end of the string (the stroke ends there)
         self._tip = None
-        free = self._free_saved is not None
+        free = self._free_plane is not None
         painting = self._mode == "draw" and self._painting()  # paint stroke: does not snap, does not split lines
         free_target = None  # free mode: snapped end -> stroke onto the plane through start and target
         if self._mode == "draw" and free and self._shape is None and not self._draw_ended:
@@ -856,7 +1017,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             free_target = self._arc_end_snap[0]
         runs = self._finished_runs() if self._mode == "draw" else []
         # all other strokes: how each piece begins/ends (on the surface, change, gap) - the connections
-        # themselves are then set by a single rule on the finished geometry (_resolve_stroke)
+        # themselves are then set by a single rule on the finished geometry (core/draw.stroke)
         kinds = self._stroke_kinds(runs, pos) if runs and not free and not painting else None
         hint = self._cursor_point(pos) if runs and not free and not painting and self.smooth > 0 else None
         if runs and getattr(self, "_press_tablet", False) and self._shape is None:  # pen tapped: no mini stroke
@@ -864,11 +1025,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             screen, ok = self.project(pts)
             if ok.any() and float(np.ptp(screen[ok], axis=0).max()) < TABLET_MIN_STROKE_PX:
                 runs = []
-                obj = self._object_under(pos)
-                if obj is not None and self._is_drawing_surface(obj) and obj is not self.scene.active_surface:
-                    self.scene.checkpoint()
-                    self._activate(obj)
-                    self.notify(tr("Zeichnet auf: {0}").format(obj.name))
+                self._draw_click(pos, self._press_how)  # a tap is a click
         if free and free_target is not None and runs:
             self._free_span(runs[-1][0], free_target)
         elif runs and not free and not painting and self._shape is None and kinds and kinds[-1][1] == "hit":
@@ -878,72 +1035,19 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             end = self._end_snap(QPointF(*screen[0])) if ok[0] else None  # from the stroke end, not from the cursor
             if end is not None:
                 runs[-1][0][-1] = end
-        if free:  # imaginary view plane away again, restore the active ones first (before the checkpoint for undo)
+        if free:  # imaginary view plane away again: the stroke is written without a drawing surface
             self._end_free()
             runs = [(points, None) for points, _ in runs]
         if self._single_saved:  # multi with one surface: stroke is finished, a click collects surfaces again
             self._single_saved = False
             self.ws.multi_mode = True
-        painted = []  # new paint strokes, if a light undo step suffices for them (light completion, _changed)
-        if runs:
-            # Timing: if there is no drawing yet at this frame, the current one is copied here (keep painting) -
-            # that belongs in the undo step, hence a full one then
-            flip = self._timing_flip_target() if painting else None
-            copy = flip is not None and self._timing_needs_copy(flip)
-            light = painting and not self.ws.pending_paste and self.scene.can_paint_step() and not copy
-            if not light:
-                self.scene.checkpoint()
-            if copy:
-                self._timing_copy_key(flip)
-            made, made_kinds = [], []  # new lines of this drag and how they begin/end
-            for n_run, (points, surface) in enumerate(runs):  # multi mode: one drag can yield several lines
-                stroke = self.scene.active_stroke
-                before = len(stroke.curves) if stroke is not None else 0
-                self.scene.add_curve(points, surface.id if surface is not None else None,
-                                     self._widths_for(points, pressure=True))
-                stroke = self.scene.active_stroke
-                if self.ws.draw_tool == "brush" and stroke is not None and len(stroke.curves) > before:
-                    stroke.curves[-1].style, stroke.curves[-1].color = "brush", tuple(self.ws.paint_color)
-                if painting and stroke is not None and len(stroke.curves) > before:
-                    c = stroke.curves[-1]
-                    target = surface if surface is not None else self.scene.active_surface
-                    if c.plane_id is None and target is not None:
-                        c.plane_id = target.id
-                    c.paint, c.seq = True, self.scene.next_paint_seq()
-                    if self.ws.timing_mode and getattr(target, "flipbook", False):
-                        c.frame = int(self.scene.timing.frame)  # drawing of this frame (if there is none: new)
-                    c.normals = None
-                    c.normals = np.array(self._paint_normals(c), float)
-                    if isinstance(target, MeshObject):  # on a mesh: flat onto its surface, slightly lifted
-                        self.scene.lift_mesh_paint([c], toward=self.cam.back)
-                    if light:
-                        painted.append(c)
-                elif stroke is not None and len(stroke.curves) > before:
-                    components.knots(stroke.curves[-1])  # fix corners once when drawing (curve net)
-                    made.append(stroke.curves[-1])
-                    made_kinds.append(kinds[n_run] if kinds else ("hit", "hit"))
-            if painted:
-                self.scene.checkpoint_paint(painted)
-            if not painting:  # also free strokes: their ends lie exactly on the target, the rule connects explicitly
-                self._resolve_stroke(made, made_kinds, hint)
+        if runs and painting:
+            self._write_paint_strokes(runs)
+        elif runs:
+            self._write_strokes(runs, kinds, hint)
         elif self._mode == "pending" and clicked:
-            obj = self._object_under(pos)
-            if self.multi_mode and obj is not None and self._is_drawing_surface(obj) and self._press_how == "replace":
-                self._toggle_multi(obj)
-            elif self.multi_mode and obj is None and self._press_how == "replace" and self.scene.multi_ids:
-                self.scene.checkpoint()  # click into empty space: multi set empty (Ctrl+Z brings it back)
-                self.scene.multi_ids = []
-                self.notify(tr("Multi: keine Fläche mehr im Satz – Strg+Z holt die Auswahl zurück"))
-            elif obj is not None and self._press_how == "replace":
-                # draw mode: a click means "I want to draw here" - only activate, select nothing
-                if self._is_drawing_surface(obj) and obj is not self.scene.active_surface:
-                    self.scene.checkpoint()  # activating belongs in the history (Ctrl+Z: previous drawing surface)
-                self._activate(obj)
-                self.notify(tr("Zeichnet auf: {0}").format(obj.name) if not isinstance(obj, StrokeObject) or isinstance(obj, SurfaceObject)
-                            else tr("Neue Linien landen in: {0}").format(obj.name))
-            else:
-                self._select_click(obj, self._press_how)
-        elif self._mode == "extrude":  # mouse button released: continues until the click
+            self._draw_click(pos, self._press_how)  # (session operation – no undo step, not in the core)
+        elif self._mode in ("extrude", "bevel"):  # mouse button released: continues until the click
             return
         elif self._mode == "value":
             if self._val is not None and self._val["pressed"]:
@@ -958,6 +1062,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 self._component_click(pos, self._press_how)
         elif self._mode == "slide":
             self.finish_slide(True)
+        elif self._mode in ("erase", "linewidth", "plane"):
+            self.scene.core.step()  # the whole drag (erase, line thickness, move plane): one undo step
         elif self._mode == "band":
             self._band_select(QRectF(self._press_pos, pos).normalized(), self._press_how)
             self._band_end = None
@@ -969,25 +1075,12 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 self.axis_view(axis)
         elif self._mode == "transform":
             target = self.gizmo._drag["target"]
-            if self.ws.detached:  # the pasted copy is placed: from now on welded as normal
-                self.ws.detached = frozenset()
-                self.ws.target_cache = (None, None)
-            if isinstance(target, PivotHandle):
-                target.end()
-            self.gizmo.end()
-            if self.gizmo.point_snap is not None:  # V: snapped means connected (curve net)
-                self._connect_at(self.gizmo.point_snap[1])
+            if self.gizmo.point_snap is not None and hasattr(target, "connect_at"):
+                target.connect_at(self.gizmo.point_snap[1])  # V: snapped means connected (within the object)
+            self.gizmo.end()  # (CoreTarget.end_rigid: the gesture is one undo step)
             self.gizmo.point_snap = None
             self._drag_start = None
-            self.scene.sync_lofts(free=self._free_move)  # with Alt: detach painted lines before Alt is reset
-            if self.scene.rerest_patches():  # redistribute strongly deformed net surfaces evenly (shape stays)
-                self._changed()
-            free = self._free_move
-            self._free_move = False  # applies only to this drag (rebuild the target without Alt)
-            if free:
-                self.ws.target_cache = (None, None)
-            if self._dup_last is not None and self._dup_last[0] == self._selection_key():
-                self.notify(tr("Kopie verschoben – Strg+Shift+D: nochmal mit demselben Versatz"))
+            self._free_move = False
         self._hold_timer.stop()
         self._end_free()
         if self._single_saved:
@@ -1000,7 +1093,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._draw_snaps = []
         self._snap_dot = None
         self._mode = None
-        self._changed(painted)
+        self._changed()
 
     def mouseDoubleClickEvent(self, e):
         if self.ws.timing_mode and e.button() == Qt.LeftButton and not (e.modifiers() & Qt.AltModifier):
@@ -1023,12 +1116,22 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._mode = "consumed"  # do not count the following release as a click
             self._changed()
             return
+        if (e.button() == Qt.LeftButton and self._before_click is not None and not self.ws.timing_mode
+                and not (e.modifiers() & Qt.AltModifier) and not self._space):
+            # drawing: the double-click follows a click (_draw_click) - it jumps into the object under it and is never
+            # the start of a stroke (Felix 30.11.: before, it reached mousePressEvent as a second click)
+            self._draw_double_click(e.position(), self._how(e.modifiers()))
+            self._mode = "consumed"  # the following release is neither a click nor a stroke
+            self._changed()
+            return
         super().mouseDoubleClickEvent(e)
 
     def enterEvent(self, e):
         """Shortcuts act in the viewport under the mouse (as in Houdini) - unless someone is typing elsewhere."""
         focus = QApplication.focusWidget()
-        if focus is None or isinstance(focus, Viewport):
+        if isinstance(focus, Viewport) and focus is not self and focus._gesture() is not None:
+            pass  # a running tool (extrusion …) keeps the input: crossing into another viewport does not end it
+        elif focus is None or isinstance(focus, Viewport):
             # held keys (Space, P) travel along, otherwise the tool ends at the viewport edge
             held = None
             if isinstance(focus, Viewport) and focus is not self:
@@ -1057,20 +1160,27 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         if self._mode is None and self.select_mode and self.ws.value_tool:
             return self._value_tool_wheel(steps)
         if mods & Qt.ControlModifier:
-            targets = self._width_targets(mods)
-            if targets:  # edge mode: selected lines, drawing + Shift: all lines thicker/thinner
-                if self.scene._burst[0] != "linewidth" or time.monotonic() - self.scene._burst[1] >= 1.0:
-                    self._width_total = 1.0
-                self.scene.checkpoint(burst="linewidth")
-                self._scale_widths(targets, 1.1 ** steps)
-                return
+            widths = self._width_targets(mods)
+            if widths:  # edge mode: selected lines, drawing + Shift: all lines thicker/thinner (a notch: one undo step)
+                return self._scale_widths(widths, 1.1 ** steps)
             self._scale_pen(1.15 ** steps)
             return
-        self._shift_plane(steps * self._plane_step(), burst=("wheel", self.scene.active_plane.id))
-        self.update()
+        if (prefs.get("wheel_mode") == "plane") != bool(mods & Qt.ShiftModifier):  # Shift: the other function
+            self._shift_plane(steps * self._plane_step())
+            self.update()
+            return
+        self._stop_flight()
+        self.cam.dolly(steps * WHEEL_ZOOM * self._zoom_sign())  # the mouse wheel zooms (default since 30.11.)
+        self.update_view()
+
+    def key_mode(self):
+        """The mode the keymap looks the keys up in: draw | edit | notes | shots."""
+        return "shots" if self.ws.timing_mode else "notes" if self.notes_mode else "edit" if self.select_mode else "draw"
 
     def keyPressEvent(self, e):
-        k, mods = e.key(), e.modifiers()
+        """Keys come from the keymap (keymap.py; what they do: vp/key_actions.py). Fixed here: Space (navigation and
+        prefix), Ctrl, Alt, Esc/Enter and the keys of a running tool (extrude, round, hardness/smoothing)."""
+        k = e.key()
         if k == Qt.Key_Space:
             if not e.isAutoRepeat():
                 self._space = True
@@ -1083,176 +1193,51 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 e.accept()
                 return
             return super().keyPressEvent(e)
-        if k == Qt.Key_P:
-            if not e.isAutoRepeat():
-                self._set_penetrate(True)
-            return
+        mode = self.key_mode()
+        found = keymap.matches(e, mode, space=self._space)
+        if "hold.penetrate" in found:  # (also in the middle of a running tool)
+            return key_actions.HANDLERS["hold.penetrate"](self, e)
         if self._mode == "value" and self._value_key(e):
             return
-        if self._mode == "extrude" and k in (Qt.Key_X, Qt.Key_Y, Qt.Key_Z, Qt.Key_N):
-            self._extrude_set_axis({Qt.Key_X: "x", Qt.Key_Y: "y", Qt.Key_Z: "z", Qt.Key_N: "n"}[k])
-            self.emit_status()
-            self.update()
+        if self._mode == "extrude":  # running extrusion: axis keys, Esc cancels; nothing else in between
+            if k in (Qt.Key_X, Qt.Key_Y, Qt.Key_Z, Qt.Key_N):
+                self._extrude_set_axis({Qt.Key_X: "x", Qt.Key_Y: "y", Qt.Key_Z: "z", Qt.Key_N: "n"}[k])
+            elif k == Qt.Key_Escape:
+                self.finish_extrude(False)
             return
-        if self._space:
-            actions = {
-                Qt.Key_G: lambda: self.focus(self.selected or self.scene.active_surface),
-                Qt.Key_H: self.home,
-                Qt.Key_N: lambda: self.new_plane(),
-                Qt.Key_B: self.new_stroke,  # new stroke object (in the current group) - sits well like Space+N
-                Qt.Key_M: self._toggle_space,
-                Qt.Key_F: lambda: self.area and self.area.toggle_maximize(self),  # viewport large (previously Space+B)
-                Qt.Key_1: self.perspective_view,
-                Qt.Key_2: lambda: self.axis_view(np.array([0, 1.0, 0])),  # Top
-                Qt.Key_3: lambda: self.axis_view(np.array([0, 0, 1.0])),  # Front
-                Qt.Key_4: lambda: self.axis_view(np.array([1.0, 0, 0])),  # Right
-            }
-            if k in actions:
-                actions[k]()
-                self._changed()
+        if self._mode == "bevel":  # running rounding: F round/straight, Esc cancels; nothing else in between
+            if k == Qt.Key_F:
+                self.toggle_bevel_flat()
+            elif k == Qt.Key_Escape:
+                self._finish_bevel(False)
             return
-        if mods & Qt.ControlModifier:
-            if k == Qt.Key_Z and mods & Qt.ShiftModifier or k == Qt.Key_Y:
-                self.redo()
-            elif k == Qt.Key_Z:
-                self.undo()
-            elif k in (Qt.Key_Delete, Qt.Key_Backspace):
-                self.delete_selection(hard=True)  # Ctrl+Del: delete points (Del dissolves them)
-            elif k == Qt.Key_L and not mods & Qt.ShiftModifier and self._mode is None:
-                self.select_linked("loop")  # Ctrl+L: loop by net flow (the L branch below is never reached with Ctrl)
-                self._changed()
-            else:
-                return super().keyPressEvent(e)  # Ctrl+S/O/I etc. go to the main window
+        if self._space:  # Space held: camera, new plane, maximize …
+            for aid in found:
+                if aid in key_actions.SPACE:
+                    key_actions.SPACE[aid](self, e)
+                    break
             return
-        if self.ws.timing_mode and self._mode is None:  # Shots: own keys, otherwise only pen/brush/eraser
-            if self._shot_note_key(e) or self._timing_key(e):
+        if mode == "notes" and self.notes_tool.key(e):  # Esc, Enter while rotating
+            return
+        if mode == "shots" and self._mode is None and self._timing_key(e):  # Esc: gizmo, camera, note
+            return
+        for aid in found:
+            handler = key_actions.HANDLERS.get(aid)
+            if handler is not None and handler(self, e) is not False:
                 return
-            if k not in (Qt.Key_A, Qt.Key_D):
-                return super().keyPressEvent(e)
-        if k == Qt.Key_F and self._mode == "bevel" and self._bevel is not None:  # round <-> straight bevel
-            op = self._bevel["op"]
-            op.set_flat(not op.flat)
-            op.apply(self._bevel["size"])
-            self._changed()
-            return
-        if k in (Qt.Key_Tab, Qt.Key_Backtab) and self._mode is None:
-            return self.toggle_edit()
-        if k == Qt.Key_S and not mods and self._mode is None and not self.select_mode and not self.notes_mode:
-            if not e.isAutoRepeat():
-                self.set_paint_mode(not self.ws.paint_mode)  # S in drawing: paint mode on/off
-            return
-        if k == Qt.Key_H and self._mode is None and not self.notes_mode and not e.isAutoRepeat():
-            if mods & Qt.AltModifier:
-                return self.unhide_all()
-            if mods & Qt.ShiftModifier:
-                return self.isolate_selection()
-            if not mods:
-                return self.hide_selection()
-        if k in (Qt.Key_A, Qt.Key_D) and not mods and self._mode is None and not e.isAutoRepeat():
-            if k == Qt.Key_A:  # A: pen or brush; if one of them is already on, A switches between both
-                tool = self.ws.draw_tool
-                if tool in ("pen", "brush") and not self.select_mode and not self.notes_mode:
-                    return self.set_draw_tool("brush" if tool == "pen" else "pen")
-                return self.set_draw_tool(getattr(self.ws, "last_line_tool", "pen"))
-            return self.set_draw_tool("eraser")
-        if k == Qt.Key_N and not mods and self._mode is None:
-            return self.set_notes_mode(not self.notes_mode)
-        if self.notes_mode:  # notes: own keys, otherwise only select/move planes and S
-            if self.notes_tool.key(e):
-                return
-            if k not in (Qt.Key_X, Qt.Key_Y, Qt.Key_Z, Qt.Key_4, Qt.Key_BracketLeft, Qt.Key_BracketRight):
-                return super().keyPressEvent(e)
-        components_keys = {Qt.Key_1: "point", Qt.Key_2: "edge", Qt.Key_3: "face"}
-        # Drawing: base plane by the axis you look at it from - X: side (ZY), Y: ground (XZ), Z: front (XY)
-        planes = {Qt.Key_Y: 0, Qt.Key_Z: 1, Qt.Key_X: 2}
-        tools = {Qt.Key_T: "translate", Qt.Key_R: "rotate", Qt.Key_E: "scale"}
-        step = ("key", self.scene.active_plane.id)
-        if k in components_keys and self.select_mode:  # edit: point / edge / surface as in Houdini
-            return self.set_component(components_keys[k])
-        if k in planes and not self.select_mode and not mods:
-            self.activate_preset(planes[k])
-        elif k == Qt.Key_4:
-            self.activate_last_custom()
-        elif k in tools:
-            self.gizmo.tool = tools[k]
-            self._paste_restore = None  # deliberately chosen: stays
-            self._leave_value_tool()  # transforming ends hardness/smoothing
-            if not self.select_mode:  # transforming exists only in selection mode
-                return self.set_select_mode(True)
-        elif k == Qt.Key_F and mods & Qt.AltModifier:
-            return self.do_patch()
-        elif k == Qt.Key_D and mods & Qt.AltModifier:
-            return self.divide_loft()
-        elif k == Qt.Key_F and not self.select_mode and not self.notes_mode:
-            return self.colorize_surfaces(reset=bool(mods & Qt.ShiftModifier))  # draw mode: tint
-        elif k == Qt.Key_F and mods & Qt.ShiftModifier:
-            return self.do_loft()
-        elif k == Qt.Key_F:
-            return self.do_surface()
-        elif k == Qt.Key_Escape and self._mode == "bevel":
-            self._finish_bevel(False)
-            self._mode = None
-            return
-        elif k == Qt.Key_Escape and self._mode == "extrude":
-            return self.cancel_extrude()
-        elif k == Qt.Key_Escape and self._mode == "slide":
-            return self.finish_slide(False)
-        elif k == Qt.Key_K and not e.isAutoRepeat():
-            if mods & Qt.ShiftModifier:
-                return self.set_hardness(1.0)
-            if mods & Qt.AltModifier:
-                return self.set_hardness(0.0)
-            return self.set_value_tool("hardness")
-        elif k == Qt.Key_J and not mods and not e.isAutoRepeat():
-            return self.set_value_tool("smooth")
-        elif k == Qt.Key_S and not mods:
-            if not e.isAutoRepeat():
-                self._slide_key = True
-                if self.select_mode and self.ws.component == "point":
-                    self.status_changed.emit(tr("S gehalten: gewählte Punkte ziehen – sie gleiten auf ihrer Linie"))
-            return
-        elif k == Qt.Key_Escape and self.select_mode and self.ws.value_tool:
-            return self.set_value_tool(None)
-        elif k == Qt.Key_Escape and self.select_mode:
-            return self.set_select_mode(False)  # Esc always leads back to drawing
-        elif k == Qt.Key_Escape:
+        if k == Qt.Key_Escape and mode in ("draw", "edit"):
+            if self._mode == "slide":
+                return self.finish_slide(False)
+            if self.select_mode and self.ws.value_tool:
+                return self.set_value_tool(None)
+            if self.select_mode:
+                return self.set_select_mode(False)  # Esc always leads back to drawing
             self.gizmo.tool = None
             self._paste_restore = None
-        elif k == Qt.Key_B:
-            return self.set_multi_mode(not self.multi_mode)
-        elif k == Qt.Key_Q and not self.select_mode:
-            return self.set_free_draw(not self.free_draw)
-        elif k in (Qt.Key_Delete, Qt.Key_Backspace):
-            self.delete_selection(hard=bool(mods & Qt.ControlModifier), remove=bool(mods & Qt.ShiftModifier))
-        elif k == Qt.Key_BracketRight:
-            self._shift_plane(self._plane_step(), burst=step)
-        elif k == Qt.Key_BracketLeft:
-            self._shift_plane(-self._plane_step(), burst=step)
-        elif k == Qt.Key_C and mods & Qt.AltModifier:
-            if not e.isAutoRepeat():
-                self.convert_generators()
-            return
-        elif k in (Qt.Key_A, Qt.Key_S, Qt.Key_D) and not mods & Qt.AltModifier:
-            return  # held key (repeat): nothing
-        elif k == Qt.Key_G and mods & Qt.AltModifier:
-            return self.create_null("null")
-        elif k == Qt.Key_G and mods & Qt.ShiftModifier:
-            return self.dissolve_null()
-        elif k == Qt.Key_A and mods & Qt.AltModifier:
-            if not self.select_mode:
-                self.set_select_mode(True)
-            return self.set_axis_mode(not self.ws.axis_mode)
-        elif k == Qt.Key_V:
-            if not e.isAutoRepeat():
-                self._set_vsnap(True)
-            return
-        elif k == Qt.Key_L:  # L: connected in the own object, Shift+L: across object boundaries, Ctrl+L: loop by net flow
-            self.select_linked("loop" if mods & Qt.ControlModifier else "all" if mods & Qt.ShiftModifier else "object")
-        elif k == Qt.Key_X:
-            return self.start_extrude()
-        else:
-            return super().keyPressEvent(e)
-        self._changed()
+            return self._changed()
+        if found and e.isAutoRepeat():
+            return  # held key (repeat) of a bound action: nothing
+        return super().keyPressEvent(e)  # Ctrl+S/O/I etc. go to the main window
 
     def _set_penetrate(self, on):
         self._penetrate = on
@@ -1267,25 +1252,19 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         return 0.1 if self._shift or QApplication.keyboardModifiers() & Qt.ShiftModifier else 1
 
     def _set_free_move(self, on):
-        """Alt mid-drag: only the selection moves, welded neighbors stay put (and
-        the other way round on release). The drag restarts from the initial state for this - up to the current
-        mouse position, you do not notice it."""
+        """Alt mid-drag: only the selection moves – it comes loose from everything else that hangs at its points (and
+        the other way round on release). The gizmo target writes every mouse move from the beginning of the drag
+        (core/gizmo_target.py) and asks for this switch each time: the drag is simply written again, the other way."""
         if self._free_move == on:
             return
         self._free_move = on
-        if self._mode != "transform" or self._drag_start is None or self._last_pos is None:
+        if self._mode != "transform" or not self.gizmo.dragging or self._last_pos is None:
             return
-        handle, press, pivot = self._drag_start
-        self.scene.undo()  # initial state of the drag (checkpoint when starting) ...
-        self.scene.checkpoint()  # ... and secure it as an undo step again
-        self.ws.selection_pivot = pivot
-        target = self.gizmo_target
-        if target is None:
-            return
-        self.gizmo.begin(handle, press, target)
+        if getattr(self.gizmo._drag["target"], "only_transform", True):
+            return  # whole objects: nothing hangs on them that could come loose
         self.gizmo.update(self._last_pos, snap=self._snap_step())
-        self.notify(tr("Alt: nur die Auswahl bewegt sich – verschweißte Linien bleiben stehen") if on
-                    else tr("Verschweißte Linien werden wieder mitgezogen"))
+        self.notify(tr("Alt: only the selection moves – welded lines stay in place") if on
+                    else tr("Welded lines follow again"))
         self.update()
 
     def _set_ctrl(self, on):
@@ -1302,45 +1281,18 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self.emit_status()
         elif self._mode == "extrude":
             self._extrude_update(self._last_pos)
-            self.emit_status()
         elif self._mode == "bevel":
             self._bevel_update(self._last_pos)
         self.update()
 
     def _set_vsnap(self, on):
-        """V held: in axis mode the dragged pivot snaps to points, when moving the
-        grabbed point of the selection (takes effect immediately, also mid-drag)."""
+        """V held: when moving, the grabbed point of the selection snaps to points (takes effect immediately, also
+        mid-drag)."""
         self._vsnap = on
         if self._mode == "transform" and self._last_pos is not None:
-            self._update_pivot_snap(self._last_pos)
-            if not isinstance(self.gizmo._drag["target"], PivotHandle):
-                self.gizmo.point_snap = self._move_snap(self._last_pos)
-                self._snap_dot = None if self.gizmo.point_snap is None else self._snap_dot
-                self.gizmo.update(self._last_pos, snap=self._snap_step())
+            self._drag_snap(self._last_pos)
+            self.gizmo.update(self._last_pos, snap=self._snap_step())
             self.update()
-
-    def _update_pivot_snap(self, pos):
-        target = self.gizmo._drag["target"] if self.gizmo.dragging else None
-        if isinstance(target, PivotHandle):
-            snap = self._vsnap and self.gizmo.tool == "translate"
-            target.set_snap(self._pivot_snap_point(pos) if snap else None)
-
-    def smooth_dialog(self):
-        """Right-click -> Smooth maximum: radius of the string at full smooth slider, in pen radii (saved)."""
-        value, ok = QInputDialog.getDouble(self, tr("Smooth-Maximum"), tr("Smooth-Radius bei vollem Regler (Stiftradien):"),
-                                           self.smooth_max_factor, 0.5, 100000.0, 1)  # practically unlimited
-        if ok:
-            self.smooth_max_factor = value
-            QSettings("SketchMachine", "SketchMachine").setValue("smooth_max_factor", value)
-
-    def pen_max_dialog(self):
-        """Right-click -> Maximum stroke width: upper limit for pen/brush and line thickness in world units (saved)."""
-        from .workspace import PEN_MAX_WORLD_LIMIT
-        value, ok = QInputDialog.getDouble(self, tr("Maximale Strichbreite"), tr("Größte Strichbreite (Meter, höchstens 5000):"),
-                                           self.pen_max_world, 0.01, PEN_MAX_WORLD_LIMIT, 2)
-        if ok:
-            self.set_pen_max_world(value)
-            QSettings("SketchMachine", "SketchMachine").setValue("pen_max_world", value)
 
     def set_pen_max_world(self, value):
         from .workspace import PEN_MAX_WORLD_LIMIT
@@ -1348,35 +1300,6 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         if self.pen_world > self.pen_max_world:  # the pen shrinks along if the limit lies below it
             self.pen_world = self.pen_max_world
             self.emit_status()
-
-    def snap_dialog(self):
-        """Right-click -> Snap steps: step sizes for Ctrl when rotating/straight lines, scaling, moving."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle(tr("Einrast-Schritte (Strg)"))
-        form = QFormLayout(dlg)
-        fields = []
-        for label, attr, lo, hi, decimals, suffix in (
-                (tr("Rotieren und Geraden"), "snap_angle", 0.1, 180.0, 1, " °"),
-                (tr("Skalieren"), "snap_scale", 0.1, 100.0, 1, " %"),
-                (tr("Verschieben"), "snap_move", 0.001, 1000.0, 3, tr(" Einheiten"))):
-            box = QDoubleSpinBox()
-            box.setRange(lo, hi)
-            box.setDecimals(decimals)
-            box.setSuffix(suffix)
-            box.setValue(getattr(self.ws, attr))
-            form.addRow(label, box)
-            fields.append((attr, box))
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        settings = QSettings("SketchMachine", "SketchMachine")
-        for attr, box in fields:
-            setattr(self.ws, attr, box.value())
-            settings.setValue(attr, box.value())
-        self.status_changed.emit(tr("Einrasten (Strg): {0:g}° · {1:g} % · {2:g} Einheiten").format(self.ws.snap_angle, self.ws.snap_scale, self.ws.snap_move))
 
     def _toggle_space(self):
         self.gizmo.space = {"world": "local", "local": "view"}.get(self.gizmo.space, "world")
@@ -1387,8 +1310,6 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         """Toolbar in selection mode: move/rotate/scale (like T/R/E), None = no gizmo."""
         self.gizmo.tool = tool
         self._paste_restore = None
-        if tool is not None:
-            self._leave_value_tool()  # transforming ends hardness/smoothing
         if tool is not None and not self.select_mode:
             self.set_select_mode(True)
         self.toggles_changed.emit()
@@ -1414,12 +1335,9 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         elif e.key() == Qt.Key_Alt and self._free_move:
             self._set_free_move(False)
             e.accept()
-        elif e.key() == Qt.Key_V and not e.isAutoRepeat():
-            self._set_vsnap(False)
-        elif e.key() == Qt.Key_S and not e.isAutoRepeat():
-            self._slide_key = False
-        elif e.key() == Qt.Key_P and not e.isAutoRepeat():
-            self._set_penetrate(False)
+        elif not e.isAutoRepeat() and (held := keymap.released(e)):
+            for aid in held:  # hold keys of the keymap (P through everything, V snap, slide points)
+                key_actions.RELEASE[aid](self)
         else:
             super().keyReleaseEvent(e)
 
@@ -1429,6 +1347,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         self._ctrl = False
         self._penetrate = False
         self._slide_key = False
+        self._vsnap = False
         self.update()
         super().focusOutEvent(e)
 
@@ -1443,7 +1362,10 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         if self.ws.axis_mode:
             tool = TOOLS.get(self.gizmo.tool, "–")
             self.status_changed.emit(
-                tr("ACHSENMODUS – Gizmo bewegt nur den Pivot ({0})  |  T: verschieben · R: Achsen drehen · V halten: auf Linienenden/-mitten und Ebenen-Ecken einrasten · Strg: Schritte · Rechtsklick → Achse zurücksetzen · Alt+A: zurück").format(tool))
+                keymap.fmt(tr('AXIS MODE – gizmo moves only the pivot ({0})  |  {key:edit.translate}: move · '
+                '{key:edit.rotate}: rotate axes · hold {key:hold.vsnap}: snap to line ends/midpoints '
+                'and plane corners · Ctrl: steps · right-click → reset axis · {key:edit.axis_mode}: '
+                'back')).format(tool))
             return
         notice = self.ws.notice
         if notice is not None and time.monotonic() - notice[1] < NOTICE_S:
@@ -1451,57 +1373,123 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             return
         if self.notes_mode:
             self.status_changed.emit(
-                tr("NOTIZEN ({0})  |  Doppelklick: neue Notiz (auf einer Linie: daran angeheftet) · Ziehen: verschieben (Shift: nur senkrecht) · am Ring bzw. mit Strg ziehen: weitere Hinweislinie · Doppelklick: Überschrift · R: drehen · Rechtsklick: Größe, Ausrichtung · ⤢: Notizbrett groß · Entf: löschen · Esc/N: zurück zum Zeichnen").format(len(self.scene.notes)))
+                keymap.fmt(tr('NOTES ({0})  |  double-click: new note (on a line: attached to it) · drag: move '
+                '(Shift: vertical only) · drag at the ring or with Ctrl: another leader line · '
+                'double-click: heading · {key:notes.rotate}: rotate · right-click: size, alignment · '
+                '⤢: note board large · {key:notes.delete}: delete · Esc/{key:mode.notes}: back to '
+                'drawing')).format(len(read.notes(self.scene))))
+            return
+        if self._extrude is not None:
+            self.status_changed.emit(self._extrude_status())
+            return
+        if self._bevel is not None:
+            self.status_changed.emit(self._bevel_status())
             return
         if self.erase_mode:
             self.status_changed.emit(
-                tr("RADIERER – {0:.0f} px  |  Ziehen: Linien und Malerei wegradieren (nur in der Tiefe des vordersten Treffers; P gehalten: durch alles) · Strg: nur Linien · Strg+Shift: ganze Linien löschen · Strg + Mausrad / Strg + RMB: Größe · A: Stift · Tab: Edit").format(self.eraser_px))
-            return
-        if self._extrude:
-            ex = self._extrude
-            axis = {"n": tr("Normale"), "x": "X", "y": "Y", "z": "Z"}[ex["axis_name"]]
-            self.status_changed.emit(
-                tr("EXTRUDIEREN – {0} Linie(n), Länge {1:+.3g} entlang {2}  |  Maus: Länge · X/Y/Z: Achse, N: Normale · Klick: bestätigen · Esc/Rechtsklick: abbrechen").format(len(ex['curves']), ex['length'], axis))
-            return
-        if self._mode == "bevel" and self._bevel is not None:
-            self.status_changed.emit(
-                tr("{0} – {1} Ecke(n)/Kante(n), Größe {2:.3g}  |  Maus vom Ansatzpunkt weg: größer · F: rund/gerade · Strg: einrasten (Strg+Shift fein) · Klick: fertig · Esc/Rechtsklick: abbrechen").format(tr("FASE") if self._bevel['op'].flat else tr("ABRUNDEN"), self._bevel['op'].count, self._bevel['size']))
+                keymap.fmt(tr('ERASER – {0:.0f} px  |  drag: erase lines and paint (only at the depth of the nearest '
+                'hit; hold {key:hold.penetrate}: through everything) · Ctrl: lines only · Ctrl+Shift: '
+                'delete whole lines · Ctrl + wheel / Ctrl + RMB: size · {key:tool.pen}: pen · '
+                '{key:mode.edit}: Edit')).format(self.eraser_px))
             return
         if self.select_mode:
             comp = self.ws.component
             en = i18n.LANG == "en"
-            parts = [(len(self.point_selection), tr("Punkt"), "s" if en else "e"), (len(self.edge_selection) + len(self.seg_selection), tr("Kante"), "s" if en else "n"),
-                     (len(self.selection), tr("Objekt"), "s" if en else "e")]
-            what = ", ".join(f"{n} {name}{plural if n != 1 else ''}" for n, name, plural in parts if n) or tr("nichts")
-            tool = TOOLS.get(self.gizmo.tool, tr("kein Gizmo – T/R/E"))
-            hint = {"point": tr("Klick: Punkt · Strg + Klick auf Linie: Punkt einfügen · Doppelklick: Punkte des Loops/der Fläche"),
-                    "edge": tr("Klick: Kante · Doppelklick: Loop bzw. Linien der Fläche · F: füllen · X: extrudieren"),
-                    "face": tr("Klick: Fläche · Doppelklick: Fläche samt Linien")}[comp]
+            parts = [(len(self.point_selection), tr("Point"), "s" if en else "e"), (len(self.edge_selection) + len(self.seg_selection), tr("Edge"), "s" if en else "n"),
+                     (len(self.selection), tr("Object"), "s" if en else "e")]
+            what = ", ".join(f"{n} {name}{plural if n != 1 else ''}" for n, name, plural in parts if n) or tr("nothing")
+            tool = TOOLS.get(self.gizmo.tool, keymap.fmt(tr('no gizmo – '
+            '{key:edit.translate}/{key:edit.rotate}/{key:edit.scale}')))
+            hint = {"point": tr("Click: point · Ctrl + click on a line: insert point · double-click: points of the "
+            "loop/surface"),
+                    "edge": keymap.fmt(tr('Click: edge · double-click: loop or lines of the surface · '
+                    '{key:surface.fill}: fill · {key:surface.extrude}: extrude')),
+                    "face": tr("Click: surface · double-click: surface with its lines")}[comp]
             self.status_changed.emit(
-                tr("EDIT {0} (1/2/3) – {1} gewählt · Gizmo: {2}  |  {3} · L: Verbundenes · Shift: hinzufügen · Strg: abwählen · Ziehen: Rechteck · Tab/Esc: zurück zum Zeichnen").format(COMPONENT_NAMES[comp].upper(), what, tool, hint))
+                keymap.fmt(tr('EDIT {0} ({key:comp.point}/{key:comp.edge}/{key:comp.face}) – {1} selected · gizmo: '
+                '{2}  |  {3} · {key:select.linked}: connected · Shift: add · Ctrl: deselect · drag: '
+                'rectangle · {key:mode.edit}/Esc: back to drawing')).format(COMPONENT_NAMES[comp].upper(), what, tool, hint))
             return
-        surface = self.scene.active_surface
-        if isinstance(surface, Plane):
-            where = tr("Ebene: {0} (Offset {1:+.2f})").format(surface.name, surface.origin @ surface.normal)
+        core = self.scene.core
+        surface = self._draw_surface()
+        if surface is None:
+            plane = self._draw_plane()
+            where = tr("Plane: {0} (offset {1:+.2f})").format(plane.name, plane.origin @ plane.normal)
         else:
-            where = f"{tr('Fläche') if isinstance(surface, SurfaceObject) else 'Mesh'}: {surface.name}"
+            where = f"{tr('Surface') if read.kind(core, surface) == 'surface' else 'Mesh'}: {read.name(core, surface)}"
         if self._free_pen():
-            where = tr("FREI (Q) – Strich auf einer Linie oder einer Fläche ansetzen, gezeichnet wird in der Ebene zur Kamera durch diesen Punkt")
+            where = keymap.fmt(tr('FREE ({key:draw.free}) – start the stroke on a line or a surface, draws in the '
+            'camera-facing plane through that point'))
         elif self.multi_mode and len(self._multi_surfaces()) > 1:
             n = len(self._multi_surfaces())
-            where = tr("MULTI – {0} Flächen – Klick auf Fläche: dazu/weg · B: Multi aus").format(n)
+            where = keymap.fmt(tr('MULTI – {0} surfaces – click a surface: add/remove · {key:draw.multi}: multi off')).format(n)
         elif self.multi_mode:
-            where = "MULTI – " + where + tr(" – Klick auf weitere Flächen: dazu · B: Multi aus")
+            where = "MULTI – " + where + keymap.fmt(tr(' – click more surfaces: add · {key:draw.multi}: multi off'))
         else:
-            where += tr(" (Klick wechselt die Fläche · B: Multi – auf mehrere Flächen zugleich)")
-        tool = TOOLS.get(self.gizmo.tool, tr("Auswahl"))
-        space = {"world": tr("Welt"), "local": tr("Lokal")}.get(self.gizmo.space, tr("Kamera"))
-        stroke = self.scene.active_stroke.name if self.scene.active_stroke else "–"
+            where += keymap.fmt(tr(' (click switches the surface · {key:draw.multi}: multi – on several surfaces at '
+            'once)'))
+        tool = TOOLS.get(self.gizmo.tool, tr("Selection"))
+        space = {"world": tr("World"), "local": tr("Local")}.get(self.gizmo.space, tr("Camera"))
+        stroke = read.name(core, self.scene.active_object) if self.scene.active_object is not None else "–"
         pen = f"{self.pen_world:.3g} m" if self.pen_world_mode else f"{self.pen_px:.0f} px"
         self.status_changed.emit(
-            tr("{0}  |  Stroke: {1}  |  Stift: {2}  |  Auswahl: {3}  |  Werkzeug: {4} [{5}]  |  A Stift · D Radierer · F: Fläche einfärben · Tab: Edit · N: Notizen · Strg: einrasten · P Gerade durchs Mesh").format(where, stroke, pen, len(self.selection), tool, space)
+            keymap.fmt(tr('{0}  |  Stroke: {1}  |  Pen: {2}  |  Selection: {3}  |  Tool: {4} [{5}]  |  '
+            '{key:tool.pen} pen · {key:tool.eraser} eraser · {key:draw.colorize}: color surface · '
+            '{key:mode.edit}: Edit · {key:mode.notes}: notes · Ctrl: snap · {key:hold.penetrate} '
+            'straight through the mesh')).format(where, stroke, pen, len(self.selection), tool, space)
         )
 
 
 for _name in SHARED:
     setattr(Viewport, _name, _shared(_name))
+
+
+class _Withdrawal(QObject):
+    """Watches the input of the application as long as a gesture is running in the viewport (Viewport._watch): a click
+    or the focus goes to a widget outside the viewport (a panel, a dialog, another window) or a
+    menu shortcut triggers a command -> the gesture ends committed (Viewport.gesture_end) BEFORE the event
+    takes effect: another command never closes the open step of a gesture that would keep writing afterwards (the gap
+    of the modal tools from G3_fixes, K1)."""
+    OTHER = (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.TabletPress, QEvent.FocusIn)
+
+    def __init__(self, vp):
+        super().__init__(vp)
+        self.vp, self.users = vp, False
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QEvent.Shortcut or (t in self.OTHER and isinstance(obj, QWidget) and obj is not self.vp
+                                    and not self.vp.isAncestorOf(obj)):
+            self.vp.withdrawn()
+        return False
+
+
+def _caught(fn, pressed):
+    """Input handling that takes back the begun gesture after an error. (Waiting foreign writers
+    run as soon as the step is closed – the core triggers them: Scene._free_become.)"""
+    def handle(self, e):
+        self._in_input += 1
+        try:
+            return fn(self, e)
+        except Exception as exc:
+            # Review R, A8: an error in the middle of a gesture (updating a surface fails, a line
+            # would collapse to a point ...) takes the gesture back – the core is as before, no open
+            # step remains. The error itself goes on (log, error dialog), the status line names it.
+            self._cancelled(pressed if pressed is not None else e.buttons() != Qt.NoButton)
+            self.notify(tr("Action cancelled, nothing changed: {0}").format(f"{type(exc).__name__}: {exc}"))
+            raise
+        finally:
+            self._in_input -= 1
+    handle.__name__ = fn.__name__
+    return handle
+
+
+# Waiting foreign writers (MCP, note board timer – Scene.when_idle) run after the input that closed the step
+# – whether viewport, panel or menu
+model.TRIGGER = lambda fn: QTimer.singleShot(0, fn)
+
+
+for _name, _pressed in (("mousePressEvent", True), ("mouseMoveEvent", None), ("mouseDoubleClickEvent", True),
+                          ("mouseReleaseEvent", False), ("wheelEvent", False), ("keyPressEvent", False),
+                          ("keyReleaseEvent", False)):
+    setattr(Viewport, _name, _caught(getattr(Viewport, _name), _pressed))

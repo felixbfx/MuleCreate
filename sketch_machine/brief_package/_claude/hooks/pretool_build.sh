@@ -64,11 +64,29 @@ fi
 
 # 2. check reports belong to their role
 re_rep='review[/\\]+(iter|units)[/\\]+([^/\\]+)_(builder|referee|qc|qc_r2|engineer)(_[0-9]+)?\.md$'
-re_round='review[/\\]+round_qc(_r2)?\.md$'
+re_round='review[/\\]+round_qc(_[0-9]+)?(_r2)?\.md$'
 re_targets='review[/\\]+units[/\\]+([^/\\]+)_targets\.md$'
 if (( is_file_tool )) && [[ $fpath =~ $re_round ]] && [[ $role != qc ]]; then
   deny report "the round QC report is written only by ROLE: qc UNIT: ROUND."
 fi
+# v5.5: the goal of a round (review/goal_RR.md) is written by the main chat only; the round report carries the round number
+rr=$(( 1 + $(ls -d "$HOOKDIR/../../review_rounds"/review_[0-9]*/ 2>/dev/null | wc -l) )); RR=$(printf '%02d' "$rr")
+re_goal='review[/\\]+goal_[0-9]+\.md$'
+if (( is_file_tool )) && [[ $fpath =~ $re_goal ]] && [[ $role != main ]]; then
+  deny report "the goal of a round is written by the main chat from the artist's words, and only the artist confirms it."
+fi
+re_rrep='review[/\\]+[^/\\]*(round[^/\\]*(report|summary)|(report|summary)[^/\\]*round)[^/\\]*\.md$'
+shopt -s nocasematch
+if (( is_file_tool )) && [[ $fpath =~ $re_rrep ]]; then
+  # round_report_NN.md: this round, or an earlier round that is closed late (its report does not exist yet)
+  nn=""; [[ $fpath =~ round_report_([0-9]{2})\.md$ ]] && nn="${BASH_REMATCH[1]}"
+  ppath="${fpath//\\\\//}"
+  if [[ -z $nn ]] || (( 10#$nn > 10#$RR )) || { (( 10#$nn < 10#$RR )) && [[ -f $ppath ]]; }; then
+    shopt -u nocasematch
+    deny report "the report of this round is review/round_report_${RR}.md (round ${RR}); an earlier round's report is written once, when that round is closed, and then stays as it is."
+  fi
+fi
+shopt -u nocasematch
 # v4 #14: picture targets only by a QC, and never by the QC that judges the unit (and the reverse)
 if (( is_file_tool )) && [[ $fpath =~ $re_targets ]]; then
   [[ $role == qc ]] || deny report "picture targets are written only by a QC started with STAGE: targets."

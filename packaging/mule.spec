@@ -18,11 +18,13 @@ datas = [(os.path.join(ROOT, "bible", "sketch_machine_bible.md"), "bible"),
            for f in ("person_1m80.usda", "car.usda", "house.usda")],
          # Review: runs as its own program in the Python with faster-whisper, so it must be bundled as a .py file
          (os.path.join(ROOT, "sketch_machine", "review_transcribe.py"), "sketch_machine")]
-# Working-method package of the Sketch Brief (rules, roles, hooks, visibility map) – the export copies it into the brief folder
-for base, _dirs, files in os.walk(os.path.join(ROOT, "sketch_machine", "brief_package")):
-    if os.sep + "tests" in base or "__pycache__" in base:
-        continue
-    datas += [(os.path.join(base, f), os.path.relpath(base, ROOT)) for f in files]
+# Brief recipes that come with Mule – the export copies them into the brief folder: Mule Legacy (brief_package: rules,
+# roles, hooks, measuring tools) and brief_recipes/ (Mule Default = the light brief, which borrows Legacy's tools; Mule Image)
+for folder in ("brief_package", "brief_recipes"):
+    for base, _dirs, files in os.walk(os.path.join(ROOT, "sketch_machine", folder)):
+        if os.sep + "tests" in base or "__pycache__" in base:
+            continue
+        datas += [(os.path.join(base, f), os.path.relpath(base, ROOT)) for f in files]
 binaries = []
 hidden = collect_submodules("sketch_machine") + collect_submodules("glcontext") + collect_submodules("moderngl")
 for package in ("pxr",):  # USD finds its plugins via plugInfo.json next to the libraries
@@ -33,6 +35,7 @@ a = Analysis([os.path.join(SPECPATH, "mule_main.py")], pathex=[ROOT], datas=data
              excludes=["tkinter", "tests", "matplotlib", "IPython", "PySide6.scripts"])
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Mule", console=False,
+          disable_windowed_traceback=True,  # no traceback window: it would keep a worker (and opening) waiting
           icon=ICON if os.path.exists(ICON) else None)
 coll = COLLECT(exe, a.binaries, a.datas, name="Mule")
 sys.path.insert(0, SPECPATH)

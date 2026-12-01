@@ -9,10 +9,13 @@ import shutil
 import tempfile
 import zipfile
 
+from tests import core_build as ka
 from tests.harness import H
 from tests.test_brief_content import _scene
 from sketch_machine import brief, brief_v4, recipes, review_round
+from sketch_machine.core import read
 from sketch_machine.brief_dialog import BriefDialog, autoprompt, summary_text
+from sketch_machine.i18n import tr
 
 TOML = '''id = "lean"
 name = "Lean Test"
@@ -100,9 +103,11 @@ def test_templates_are_a_mustache_subset(h=None):
 
 
 def test_default_recipe_is_complete(h=None):
-    d = recipes.default()
+    """Mule Legacy, the earlier package: complete, still under the id "default" that older lock files name."""
+    d = recipes.legacy()
     assert d.ok, d.problems
-    assert d.id == "default" and d.builtin and d.version == brief_v4.VERSION
+    assert d.id == "default" == recipes.LEGACY_ID and d.builtin and d.version == brief_v4.VERSION
+    assert d.name == "Mule Legacy" and recipes.find("default").path == d.path
     assert set(recipes.TEMPLATES) <= set(d.templates), "Mule's own recipe brings every template"
     assert d.template("start", "de") != d.template("start", "en"), "German and English start sentence"
     targets = [t for _s, t in recipes.plan(d)]
@@ -157,7 +162,7 @@ def test_review_findings_stay_fixed(h: H):
     mk("conf", f"id='conf'\n{base}config='x'\n")
     listed = {x.id: x for x in recipes.available()}
     assert not listed["utf16"].ok and not listed["types"].ok and not listed["conf"].ok
-    assert recipes.find("utf16") is None and recipes.get("types").id == "default"
+    assert recipes.find("utf16") is None and recipes.get("types").id == recipes.DEFAULT_ID
     sj = mk("sj", f"id='sj'\n{base}[files]\n'set.json' = 'brief/.claude/settings.json'\n"
                   "'loc.json' = 'brief/.claude/settings.local.json'\n",
             {"s.md": b"ok\n", "set.json": b"[1, 2]",
@@ -184,29 +189,34 @@ def test_review_findings_stay_fixed(h: H):
     _recipe(root)
     sc = _scene(h)
     folder = os.path.join(tempfile.mkdtemp(), "ship_brief")
-    sc.brief_task = {"task": "x"}
+    ka.task(sc, {"task": "x", "recipe": "default"})  # Mule Legacy: the one with the most files to take away
     brief.export(sc, h.v, folder, "ship")
     local = os.path.join(folder, ".claude", "hooks", "gate.local.conf")
     open(local, "w").write("LEVEL=final\n")
     assert os.path.isfile(os.path.join(folder, "rules.md"))
-    sc.brief_task = {"task": "x", "recipe": "lean"}
+    ka.task(sc, {"task": "x", "recipe": "lean"})
     brief.export(sc, h.v, folder, "ship")
     for gone in ("rules.md", "conductor.md", "levels.md", "roles", ".claude/agents", ".claude/hooks/gate.ps1",
                  ".claude/hooks/gate.conf"):
-        assert not os.path.exists(os.path.join(folder, *gone.split("/"))), f"left from Mule Default: {gone}"
+        assert not os.path.exists(os.path.join(folder, *gone.split("/"))), f"left from Mule Legacy: {gone}"
     assert os.path.isfile(local), "a run's own file (keep) stays"
     assert os.path.isfile(os.path.join(folder, "LEAN_RULES.md")) and os.path.isfile(os.path.join(folder, "brief.md"))
     assert os.path.isdir(os.path.join(brief_v4.work_dir(folder), "tools", "vis_map")), \
         "the work folder is never cleaned (it holds the run's results and may serve two briefs)"
     lock = json.load(open(os.path.join(folder, recipes.LOCK_FILE), encoding="utf-8"))
     assert "brief/LEAN_RULES.md" in lock["files"] and lock["id"] == "lean"
-    sc.brief_task = {"task": "x"}
+    ka.task(sc, {"task": "x", "recipe": "default"})
     brief.export(sc, h.v, folder, "ship")
     assert os.path.isfile(os.path.join(folder, "rules.md")) and not os.path.exists(
         os.path.join(folder, "LEAN_RULES.md")), "and back"
+    ka.task(sc, {"task": "x"})  # Mule Default into a Legacy brief (no run): Legacy's files go, the contract comes
+    brief.export(sc, h.v, folder, "ship")
+    for gone in ("rules.md", "conductor.md", ".claude/hooks/gate.ps1", ".claude/agents"):
+        assert not os.path.exists(os.path.join(folder, *gone.split("/"))), f"left from Mule Legacy: {gone}"
+    assert os.path.isfile(os.path.join(folder, "CONTRACT.md")) and os.path.isfile(local), "keep file stays"
 
     # 6: the brief's recipe is gone – the review round speaks neutrally, never in another recipe's words
-    sc.brief_task = {"task": "x", "recipe": "lean"}
+    ka.task(sc, {"task": "x", "recipe": "lean"})
     brief.export(sc, h.v, folder, "ship")
     shutil.rmtree(os.path.join(root, "lean"))
     target = review_round.next_folder(folder)
@@ -236,7 +246,7 @@ def test_a_lock_file_cannot_make_mule_delete(h=None):
     base = tempfile.mkdtemp()
     b = os.path.join(base, "x_brief")
     os.makedirs(b)
-    brief_v4.install(b, "x")
+    brief_v4.install(b, "x", recipes.legacy())  # Mule Legacy: it has keep files and a run marker
     w = brief_v4.work_dir(b)
     run_files = ["review/gate/agents.log", "export/result.usd", "review/decisions.md"]
     for rel in run_files:
@@ -308,7 +318,7 @@ def test_bad_recipes_are_shown_but_not_usable(h=None):
         open(os.path.join(root, name, "recipe.toml"), "w", encoding="utf-8").write(toml)
         open(os.path.join(root, name, "s.md"), "w", encoding="utf-8").write("ok\n")
         open(os.path.join(root, name, "b.md"), "w", encoding="utf-8").write("{{#a}}open\n")
-    got = {r.path.split(os.sep)[-1]: r for r in recipes.available()[1:] if not r.shipped}
+    got = {r.path.split(os.sep)[-1]: r for r in recipes.available() if not r.own}
     assert set(got) == set(cases)
     for name, r in got.items():
         assert not r.ok, f"{name} should not be usable"
@@ -316,7 +326,7 @@ def test_bad_recipes_are_shown_but_not_usable(h=None):
     assert "already taken" in " ".join(got["dup"].problems)
     assert "belong to Mule's content" in " ".join(got["clash"].problems), "brief.md is Mule's, in any case"
     assert "update Mule" in " ".join(got["future"].problems)
-    assert recipes.find("broken") is None and recipes.get("broken").id == "default"
+    assert recipes.find("broken") is None and recipes.get("broken").id == recipes.DEFAULT_ID
     _user()
 
 
@@ -328,9 +338,10 @@ def test_export_with_an_own_recipe(h: H):
     lean = recipes.find("lean")
     assert lean is not None and lean.ok, lean and lean.problems
     sc = _scene(h)
-    sc.brief_task = {"task": "Build the wing", "recipe": "lean"}
-    assert brief.task_clean(sc.brief_task)["recipe"] == "lean"
-    assert "recipe" not in brief.task_clean({"task": "x", "recipe": "default"}), "Mule's own is not stored"
+    ka.task(sc, {"task": "Build the wing", "recipe": "lean"})
+    assert brief.task_clean(read.brief(sc.core)[0])["recipe"] == "lean"
+    assert "recipe" not in brief.task_clean({"task": "x", "recipe": recipes.DEFAULT_ID}), "Mule Default is not stored"
+    assert brief.task_clean({"task": "x", "recipe": "default"})["recipe"] == "default", "Mule Legacy is a choice"
     parent = tempfile.mkdtemp()
     folder = os.path.join(parent, "wing_brief")
     files = brief.export(sc, h.v, folder, "wing")
@@ -361,10 +372,11 @@ def test_export_with_an_own_recipe(h: H):
     lang = i18n.LANG
     try:
         i18n.LANG = "en"
-        assert autoprompt("wing", folder, sc.brief_task) == f"Lean: read LEAN_RULES.md in {os.path.normpath(folder)} for „wing“."
-        assert autoprompt("wing", folder, dict(sc.brief_task, parts=["look"])).endswith(" Look first.")
+        assert autoprompt("wing", folder, read.brief(sc.core)[0]) == f"Lean: read LEAN_RULES.md in {os.path.normpath(folder)} for „wing“."
+        # an older recipe that still has the section of the removed look pre-stage: it stays empty
+        assert "Look first" not in autoprompt("wing", folder, dict(read.brief(sc.core)[0], parts=["look"]))
         i18n.LANG = "de"
-        assert autoprompt("wing", folder, sc.brief_task).startswith("Schlank:"), "language variant"
+        assert autoprompt("wing", folder, read.brief(sc.core)[0]).startswith("Schlank:"), "language variant"
     finally:
         i18n.LANG = lang
     # running run (the recipe's marker): nothing of the recipe is touched, content is renewed
@@ -470,6 +482,7 @@ def test_new_and_copied_recipes(h: H):
     from PySide6.QtWidgets import QApplication
     root = _user()
     assert recipes.slug("Kleine Requisite!") == "kleine_requisite" and recipes.slug("Default") == "my_default"
+    assert recipes.slug("Mule Light") == "my_mule_light"
     empty = recipes.create_empty("Kreatur Größe")
     assert empty.ok, empty.problems
     assert empty.id == "kreatur_groesse" and empty.name == "Kreatur Größe" and empty.version == "v0.1"
@@ -478,7 +491,7 @@ def test_new_and_copied_recipes(h: H):
     assert "brief_interface" in open(os.path.join(empty.path, "FORMAT.md"), encoding="utf-8").read()
     assert recipes.slug("Kreatur Größe") == "kreatur_groesse_2", "taken ids get a number"
     sc = _scene(h)
-    sc.brief_task = {"task": "Monster", "recipe": empty.id}
+    ka.task(sc, {"task": "Monster", "recipe": empty.id})
     folder = os.path.join(tempfile.mkdtemp(), "m_brief")
     files = brief.export(sc, h.v, folder, "monster")
     assert "CLAUDE.md" in files and "project.md" in files and recipes.LOCK_FILE in files
@@ -489,21 +502,21 @@ def test_new_and_copied_recipes(h: H):
     assert "**In one sentence:** Monster" in project and "{{" not in project
     assert open(os.path.join(folder, "CLAUDE.md"), encoding="utf-8").read().startswith("# Sketch Brief – monster")
 
-    copy = recipes.copy_recipe(recipes.default(), "Mein Default")
+    copy = recipes.copy_recipe(recipes.legacy(), "Mein Default")
     assert copy.ok, copy.problems
     assert copy.id == "mein_default" and copy.version == "v1.0" and copy.forked_from == f"default {brief_v4.VERSION}"
-    assert copy.author == "" and not copy.builtin and copy.description == recipes.default().description
+    assert copy.author == "" and not copy.builtin and copy.description == recipes.legacy().description
     for gone in ("_claude/tests", "LIESMICH.md", "_claude/AENDERUNGEN_HOOKS.md", "tools/vis_map/PILOT_README_de.md"):
         assert not os.path.exists(os.path.join(copy.path, *gone.split("/"))), gone
     assert os.path.isfile(os.path.join(copy.path, "_claude", "hooks", "gate.ps1"))
     about = open(os.path.join(copy.path, "ABOUT_MULE_DEFAULT.md"), encoding="utf-8").read()
     assert about.startswith("# Mule Default – how the recipe works"), "the explanation comes along"
     start = open(os.path.join(copy.path, "START_HERE.md"), encoding="utf-8").read()
-    assert "a copy of **Mule Default" in start and "ABOUT_MULE_DEFAULT.md" in start and "nearly empty" not in start
+    assert "a copy of **Mule Legacy" in start and "ABOUT_MULE_DEFAULT.md" in start and "nearly empty" not in start
     assert "ABOUT_MULE_DEFAULT.md" not in [t.split("/")[-1] for _s, t in recipes.plan(copy)], "not copied into briefs"
     changes = open(os.path.join(copy.path, "PACKAGE_CHANGES.md"), encoding="utf-8").read()
     assert "## v1.0" in changes and "## v5" not in changes, "fresh history: review rounds quote nothing old"
-    assert [t for _s, t in recipes.plan(copy)] == [t for _s, t in recipes.plan(recipes.default())
+    assert [t for _s, t in recipes.plan(copy)] == [t for _s, t in recipes.plan(recipes.legacy())
                                                    if not t.endswith("PILOT_README_de.md")]
 
     dlg = BriefDialog(None, {"task": "x"}, 0, None, "a", "C:/x/a_brief")
@@ -526,18 +539,20 @@ def test_new_and_copied_recipes(h: H):
 
 
 def test_brief_md_holds_only_content_with_an_own_recipe(h: H):
-    """brief.md: Mule's reading aid, the look procedure, „raise with the artist“ and the context head are the recipe's
-    templates. Without them an own recipe gets content only (neutral look and context lines); with them, its own
-    texts. Every build brief says that its way of working wins over reading aids – not over the artist's words."""
+    """brief.md: Mule's reading aid, „raise with the artist“ and the context head are the recipe's templates. Without
+    them an own recipe gets content only (neutral context line); with them, its own texts. Every build brief says that
+    its way of working wins over reading aids – not over the artist's words. A recipe that still names the retired
+    template „look“ stays usable; brief.md has no look section (removed with the look pre-stage, 2026-11-30)."""
     root = _user()
     _recipe(root)
-    from tests.test_brief_task import _text_note
     sc = _scene(h)
-    sc.notes += [_text_note("Later", "Saddle in a later round")]
-    sc.brief_task = {"task": "x", "recipe": "lean", "parts": ["look"]}
+    ka.text_note(h, "Later", "Saddle in a later round")
+    ka.task(sc, {"task": "x", "recipe": "lean", "parts": ["look"]})  # (stored before 2026-11-30: ignored)
     data = brief.analyse(sc)
     data["cameras"] = [{"id": "hero_1", "name": "Hero 1", "image": "views/hero_1.png", "default": False,
                         "prompt": "chrome bike, studio light"}]
+    # (a copy of the analysis to change: the parts of the core in it are immutable and stay the same objects)
+    copied = lambda d: {k: v if k.startswith("_") else copy.deepcopy(v) for k, v in d.items()}
     real_points, real_later = brief._open_points, brief._later_notes
     brief._open_points = lambda d, lang="en": ["Two lines cross without a joint"]
     brief._later_notes = lambda d: {d["notes"][-1]["id"]}
@@ -548,22 +563,19 @@ def test_brief_md_holds_only_content_with_an_own_recipe(h: H):
             ctx = os.path.join(folder, "context.md")
             return (open(os.path.join(folder, "brief.md"), encoding="utf-8").read(),
                     open(ctx, encoding="utf-8").read() if os.path.isfile(ctx) else "")
-        md, ctx = md_of(copy.deepcopy(data))
+        md, ctx = md_of(copied(data))
         assert brief.PRECEDENCE in md and md.index(brief.PRECEDENCE) < md.index(brief.READ_SECTION)
         assert "**Reading notes:**" not in md and "How to read the sketch" not in md, "no reading aid of Mule's"
         assert "The scene contains:" in md and "Units: 1 unit = 1 m" in md, "the content stays"
         assert "## Open points the tool noticed\n- Two lines cross without a joint" in md, "no „raise with the artist“"
-        assert "## Look images (before building)\nThe artist asked for look images" in md
-        assert "`hero_1` – prompt approved by the artist: chrome bike, studio light" in md
-        assert "Generate 2–3 variants" not in md, "no look procedure of Mule's"
+        assert "## Look images" not in md and "prompt approved by the artist" not in md
         assert "no work lines" not in ctx and "not built in this round" in ctx
         # the same with Mule Default: its texts
-        d2 = copy.deepcopy(data)
-        d2["task"] = {"task": "x", "parts": ["look"]}
+        d2 = copied(data)
+        d2["task"] = {"task": "x"}
         md, ctx = md_of(d2)
-        assert "**Reading notes:**" in md and "Raise these with the artist:" in md and "Generate 2–3 variants" in md
-        assert "- `hero_1` – prompt approved by the artist (use it, no need to ask again): chrome bike" in md
-        assert "They give no work lines in this round." in ctx
+        assert "**Reading notes:**" in md and "Raise these with the artist:" in md and "## Look images" not in md
+        assert "Nothing in it is built in this round." in ctx and "rule 9" not in md
         # an own recipe with its own texts
         tpl = os.path.join(root, "lean", "t")
         for name, text in (("reading", "**Read strictly:** every line binds within 1 %.\n"),
@@ -578,9 +590,9 @@ def test_brief_md_holds_only_content_with_an_own_recipe(h: H):
                                                          'context_head = "t/context_head.md"\n')
         open(toml, "w", encoding="utf-8").write(t)
         assert recipes.find("lean").ok, recipes.Recipe(os.path.join(root, "lean")).problems
-        md, ctx = md_of(copy.deepcopy(data))
+        md, ctx = md_of(copied(data))
         assert "**Read strictly:** every line binds within 1 %.\n\nUnits:" in md
-        assert "## Look\n- Hero 1: chrome bike, studio light" in md
+        assert "## Look\n" not in md, "the retired template „look“ is ignored, the recipe stays usable"
         assert "## Open points the tool noticed\nDecide these yourself and log them.\n- Two lines" in md
         assert "Ignore for now." in ctx
     finally:
@@ -591,9 +603,18 @@ def test_brief_md_holds_only_content_with_an_own_recipe(h: H):
 def test_dialog_chooses_the_recipe(h: H):
     root = _user()
     dlg = BriefDialog(None, {"task": "x"}, 0, None, "a", "C:/x/a_brief")
-    n_own = 1 + len([r for r in recipes.available() if r.shipped])  # Mule Default and what else comes with Mule
-    assert dlg.recipe_combo.count() == n_own and dlg.recipe().id == "default" and "recipe" not in dlg.values()
-    assert "Hook" in dlg.recipe_info.text() and "nicht von Mule geprüft" not in dlg.recipe_info.text()
+    n_own = len([r for r in recipes.available() if r.own])  # Mule Default, Mule Legacy and what else comes with Mule
+    assert dlg.recipe_combo.count() == n_own and dlg.recipe().id == recipes.DEFAULT_ID and "recipe" not in dlg.values()
+    assert dlg.recipe_combo.currentIndex() == 0 and dlg.recipe_combo.currentText() == tr("Mule Default ({0})").format(
+        recipes.default().version), "Mule Default is preselected"
+    # one line, what the brief is (Felix 2026-11-30) – the description and the facts are in the tooltip
+    assert dlg.recipe_info.text() == recipes.default().summary and "\n" not in dlg.recipe_info.text()
+    assert "Legacy" not in dlg.recipe_info.text() and "commitments" not in dlg.recipe_info.text()
+    assert recipes.default().description in dlg.recipe_info.toolTip() and "0 Hook" in dlg.recipe_info.toolTip()
+    assert dlg.recipe_combo.itemText(1) == tr("Mule Legacy ({0})").format(brief_v4.VERSION)
+    dlg.recipe_combo.setCurrentIndex(1)  # Mule Legacy can be chosen, and is stored as a choice
+    assert dlg.values()["recipe"] == "default" and "GATE STATUS" in dlg.prompt.toPlainText()
+    assert BriefDialog(None, {"recipe": "default"}, 0, None, "a", "C:/x/a_brief").recipe().id == "default"
     _recipe(root)
     os.makedirs(os.path.join(root, "zz_broken"))
     open(os.path.join(root, "zz_broken", "recipe.toml"), "w").write('id="zz"\n')
@@ -604,11 +625,9 @@ def test_dialog_chooses_the_recipe(h: H):
     assert "One builder, no QC." in info and "Tester" in info and "1 Hook" in info and "Netz" in info
     assert dlg.prompt.toPlainText().startswith("Schlank:"), "the sentence follows the recipe"
     dlg.recipe_combo.setCurrentIndex(0)
-    assert "recipe" not in dlg.values() and "GATE STATUS" in dlg.prompt.toPlainText()
-    dlg.discuss.setChecked(True)
-    assert not dlg.recipe_row.isEnabled() and "Nur besprechen" in dlg.recipe_info.text()
+    assert "recipe" not in dlg.values() and "START_HERE.md" in dlg.prompt.toPlainText()
     missing = BriefDialog(None, {"recipe": "gone"}, 0, None, "a", "C:/x/a_brief")
-    assert missing.recipe().id == "default" and "„gone“" in missing.recipe_info.text()
+    assert missing.recipe().id == recipes.DEFAULT_ID and "„gone“" in missing.recipe_info.text()
     assert missing.values().get("recipe") is None
     # import from the dialog (without the question)
     shutil.rmtree(os.path.join(root, "lean"))
@@ -617,6 +636,22 @@ def test_dialog_chooses_the_recipe(h: H):
     got = missing._import_recipe(z, ask=False)
     assert got is not None and got.id == "lean" and missing.recipe().id == "lean", "imported recipe is chosen"
     _user()
+
+
+def test_summary_is_one_line(h=None):
+    """recipe.toml „summary“: the one line the brief dialog shows; without it the first sentence of the description.
+    Mule's own recipes each have one."""
+    root = tempfile.mkdtemp()
+    path = _recipe(root)
+    assert recipes.Recipe(path).summary == "One builder, no QC.", "first sentence of the description"
+    assert recipes.first_sentence("A light brief: what is built. More here.") == "A light brief: what is built."
+    assert recipes.first_sentence("v1.0 is out") == "v1.0 is out", "a dot inside a word ends nothing"
+    toml = os.path.join(path, "recipe.toml")
+    t = open(toml, encoding="utf-8").read().replace('author = "Tester"\n', 'author = "Tester"\nsummary = "Short one."\n')
+    open(toml, "w", encoding="utf-8").write(t)
+    assert recipes.Recipe(path).summary == "Short one."
+    for own in (r for r in recipes.available() if r.own):
+        assert own.summary and len(own.summary) < 90 and own.summary != own.description, own.id
 
 
 def test_shipped_image_recipe_installs(h=None):
@@ -633,5 +668,31 @@ def test_shipped_image_recipe_installs(h=None):
         assert "image/build_prompts.py" in written and "CLAUDE.md" in written, written
         assert os.path.isfile(os.path.join(b, "image", "parts", "wide.txt"))
         assert (recipes.read_lock(b) or {}).get("id") == "mule_image"
-    for key in ("start", "project", "brief_head", "look"):
+    for key in ("start", "project", "brief_head"):
         assert r.template(key), key
+    assert "look" not in r.templates and r.summary.startswith("Look pictures"), "one line for the dialog"
+
+
+def test_export_with_the_image_recipe(h: H):
+    """A real export with „Mule Image“: the brief folder gets the recipe's files next to Mule's content, and the
+    recipe's script runs there and writes prompts and the step list (no picture is generated, no network)."""
+    import subprocess
+    import sys
+    sc = _scene(h)
+    ka.task(sc, {"task": "Look pictures", "recipe": "mule_image"})
+    folder = os.path.join(tempfile.mkdtemp(), "look_brief")
+    files = brief.export(sc, h.v, folder, "look")
+    for f in ("CLAUDE.md", "image/build_prompts.py", "image/parts/wide.txt", "project.md", "brief.md", "brief.json",
+              recipes.LOCK_FILE):
+        assert f in files and os.path.isfile(os.path.join(folder, f)), f
+    for f in ("rules.md", "conductor.md", "roles"):
+        assert not os.path.exists(os.path.join(folder, f)), f"nothing of Mule's own way of working: {f}"
+    assert brief_v4.recipe_of(folder).id == "mule_image"
+    run = subprocess.run([sys.executable, os.path.join("image", "build_prompts.py")], cwd=folder, capture_output=True,
+                         text=True, encoding="utf-8", errors="replace", timeout=120)
+    said = run.stdout + run.stderr
+    if run.returncode != 0:  # the test scene has no hero camera: the script must say exactly that, not crash
+        assert "no hero cameras" in said and "Traceback" not in said, said[-800:]
+        return "script runs in the exported folder; scene without hero cameras, so no prompts"
+    assert os.path.isfile(os.path.join(folder, "image", "STEPS.md")), said[-800:]
+    return (run.stdout.strip().splitlines() or [""])[-1][:100]

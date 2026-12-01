@@ -1,0 +1,165 @@
+{
+ "verts": 5849,
+ "faces": 5766,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 4,
+  "4": 5675,
+  "5": 4,
+  "b3": 166
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "5": 4,
+  "3": 4
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 2356,
+   "valence": 5,
+   "boundary": false,
+   "bend": 0.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.018,
+    -0.4824,
+    0.3324
+   ]
+  },
+  {
+   "v": 2362,
+   "valence": 5,
+   "boundary": false,
+   "bend": 0.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.018,
+    -0.4535,
+    0.1156
+   ]
+  },
+  {
+   "v": 3141,
+   "valence": 5,
+   "boundary": false,
+   "bend": 0.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3816,
+    -0.4853,
+    0.3344
+   ]
+  },
+  {
+   "v": 3147,
+   "valence": 5,
+   "boundary": false,
+   "bend": 0.1,
+   "hops": 3,
+   "tags": [
+    "hatch",
+    "hull"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.3816,
+    -0.4562,
+    0.1163
+   ]
+  },
+  {
+   "v": 5772,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.1299,
+    -0.4732,
+    0.2537
+   ]
+  },
+  {
+   "v": 5778,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.1299,
+    -0.4655,
+    0.1957
+   ]
+  },
+  {
+   "v": 5788,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.2696,
+    -0.4666,
+    0.1962
+   ]
+  },
+  {
+   "v": 5794,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "hatch"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.2696,
+    -0.4743,
+    0.2543
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "chined hull: corners as held columns, hatch between them"
+}

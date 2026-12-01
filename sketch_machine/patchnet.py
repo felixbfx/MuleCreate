@@ -33,6 +33,29 @@ def arc_at(pts, point):
     return float(arc(pts)[i] + t[i] * np.linalg.norm(ab[i]))
 
 
+def closest_on(pts, p):
+    """Nearest point on the polyline pts to p."""
+    pts = np.asarray(pts, float)
+    a, ab = pts[:-1], np.diff(pts, axis=0)
+    t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18), 0, 1)
+    q = a + ab * t[:, None]
+    return q[int(np.argmin(np.linalg.norm(q - p, axis=1)))]
+
+
+def project_many(pts, P):
+    """For each point in P (N, 3): distance to the polyline pts and arc length of the nearest place (like arc_at)."""
+    pts = np.asarray(pts, float)
+    if not len(P):
+        return np.zeros(0), np.zeros(0)
+    a, ab = pts[:-1], np.diff(pts, axis=0)
+    rel = P[:, None, :] - a[None]
+    t = np.clip(np.einsum("nij,ij->ni", rel, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-18)[None], 0, 1)
+    d = np.linalg.norm(a[None] + ab[None] * t[..., None] - P[:, None, :], axis=2)
+    i = np.argmin(d, axis=1)
+    n = np.arange(len(P))
+    return d[n, i], arc(pts)[i] + t[n, i] * np.linalg.norm(ab[i], axis=1)
+
+
 def cut(pts, s0, s1):
     """Piece of the polyline between arc lengths s0 and s1 (backwards if s1 < s0)."""
     pts = np.asarray(pts, float)

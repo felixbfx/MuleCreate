@@ -1,0 +1,165 @@
+{
+ "verts": 1296,
+ "faces": 1248,
+ "quad_pct": 100.0,
+ "tris": 0,
+ "ngons": 0,
+ "nonmanifold_edges": 0,
+ "valence": {
+  "3": 4,
+  "4": 1192,
+  "5": 4,
+  "b3": 96
+ },
+ "poles": 8,
+ "poles_by_valence": {
+  "5": 4,
+  "3": 4
+ },
+ "poles_bad": 0,
+ "hard_angle": 30.0,
+ "pole_list": [
+  {
+   "v": 339,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 9,
+   "tags": [
+    "hull",
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.1053,
+    -0.4602,
+    1.1112
+   ]
+  },
+  {
+   "v": 381,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 9,
+   "tags": [
+    "hull",
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.1053,
+    0.4602,
+    1.1112
+   ]
+  },
+  {
+   "v": 602,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 4,
+   "tags": [
+    "hull",
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.0526,
+    -0.4602,
+    1.1112
+   ]
+  },
+  {
+   "v": 644,
+   "valence": 5,
+   "boundary": false,
+   "bend": 7.1,
+   "hops": 4,
+   "tags": [
+    "hull",
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    2.0526,
+    0.4602,
+    1.1112
+   ]
+  },
+  {
+   "v": 1247,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.8739,
+    0.0734,
+    1.838
+   ]
+  },
+  {
+   "v": 1253,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.8739,
+    -0.0734,
+    1.838
+   ]
+  },
+  {
+   "v": 1259,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.984,
+    -0.0734,
+    1.7745
+   ]
+  },
+  {
+   "v": 1265,
+   "valence": 3,
+   "boundary": false,
+   "bend": 0.0,
+   "hops": 3,
+   "tags": [
+    "pipe"
+   ],
+   "ok": true,
+   "box_corner": false,
+   "co": [
+    1.984,
+    0.0734,
+    1.7745
+   ]
+  }
+ ],
+ "pass": true,
+ "note": "pipe at 30 degrees on a hull: oval footprint, filleted root"
+}

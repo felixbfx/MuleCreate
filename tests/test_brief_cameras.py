@@ -6,10 +6,11 @@ import tempfile
 
 import numpy as np
 
+from tests import core_build as ka
 from tests.harness import H, expected_failure
 from tests.test_brief_content import _scene
 from sketch_machine import brief
-from sketch_machine.scene import Scene
+from sketch_machine.core import read, notes
 
 
 def _export(sc, h):
@@ -34,8 +35,11 @@ def test_standard_angles_and_clean_views(h: H):
     assert front.width() / front.height() <= brief.CROP_MAX_ASPECT + 0.05
     assert "## Hero cameras" in md and "Standard angles – the artist set none" in md
     assert "`views/clean/*.png`" in md and "- `views/clean/" not in md, "clean views summarized"
-    project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()
-    assert "the artist set none – the brief has standard angles" in project and "Propose hero cameras" in project
+    project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()  # Mule Default (light brief)
+    assert "the artist set none; the brief has standard angles" in project and "Propose hero cameras in your first message" in project
+    ka.task(sc, {"recipe": "default"})  # Mule Legacy keeps its own wording
+    project = open(os.path.join(_export(sc, h)[0], "project.md"), encoding="utf-8").read()
+    assert "the artist set none – the brief has standard angles" in project and "Propose hero cameras in the first round" in project
 
 
 def _hero_shot(h, sc, name, ortho=False):
@@ -51,11 +55,13 @@ def _hero_shot(h, sc, name, ortho=False):
     img.fill(0x808080)
     buf.open(QIODevice.WriteOnly)
     img.save(buf, "JPG")
-    sc.assets["shot.jpg"] = bytes(buf.data())
-    sc.notes[0].board = {"items": [{"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "shot.jpg", "view": view,
-                                    "hero": True, "hero_name": name},
-                                   {"kind": "image", "x": 0, "y": 500, "scale": 1.0, "file": "shot.jpg",
-                                    "view": view}]}
+    core = sc.core
+    notes.asset_stored(core, "shot.jpg", bytes(buf.data()))
+    notes.set_values(core, read.notes(sc)[0].id, board={"items": [
+        {"kind": "image", "x": 0, "y": 0, "scale": 1.0, "file": "shot.jpg", "view": view, "hero": True, "hero_name": name},
+        {"kind": "image", "x": 0, "y": 500, "scale": 1.0, "file": "shot.jpg", "view": view}]})
+    core.step()
+    h.v._changed()
     return view
 
 
@@ -64,9 +70,7 @@ def test_screenshot_as_hero_camera_and_usd_camera(h: H):
     from PySide6.QtGui import QImage
     sc = _scene(h)
     view = _hero_shot(h, sc, "Wing from the front")
-    base = tempfile.mkdtemp()
-    again = Scene.from_dict(sc.to_dict(base), base)
-    assert brief.board_heroes(again)[0]["name"] == "Wing from the front", "tick and name saved"
+    assert brief.board_heroes(ka.reopened(sc))[0]["name"] == "Wing from the front", "tick and name saved"
     folder, files, md, data = _export(sc, h)
     cam = data["cameras"][0]
     assert len(data["cameras"]) == 1, "only the marked screenshot – no standard angles"
@@ -99,12 +103,13 @@ def test_hero_tick_on_the_board(h: H):
         shot = next(i for i in board.gscene.items() if isinstance(i, ImageItem))
         view = board.view
         assert view._hero_at(view._hero_rects(shot)[0].center()) is None or not shot.hero
-        other = next(n for n in h.sc.notes if n.id != note.id) if len(h.sc.notes) > 1 else None
+        core = h.sc.core
+        other = next((n.id for n in read.notes(h.sc) if n.id != note.id), None)
         if other is None:
-            from sketch_machine.scene import Note
-            other = Note("Other", np.zeros(3))
-            h.sc.notes.append(other)
-        other.board = {"items": [{"kind": "image", "file": "x.jpg", "view": {}, "hero": True, "hero_name": "Hero 1"}]}
+            other = notes.created(core, "Other", np.zeros(3))
+        notes.set_values(core, other, board={"items": [{"kind": "image", "file": "x.jpg", "view": {}, "hero": True,
+                                                      "hero_name": "Hero 1"}]})
+        core.step()
         view.toggle_hero(shot)
         assert shot.hero and view._hero_edit is not None, "on: name field open"
         assert shot.hero_name == "Hero 2", "default does not repeat a name from another note"
@@ -114,7 +119,7 @@ def test_hero_tick_on_the_board(h: H):
         view.edit_hero_name(shot)
         view._hero_edit[1].setText("Cockpit slanted")
         view._end_hero_edit()
-        item = next(i for i in note.board["items"] if i.get("kind") == "image")
+        item = next(i for i in read.note(h.sc, note.id).board["items"] if i.get("kind") == "image")
         assert item["hero"] and item["hero_name"] == "Cockpit slanted"
         shot.setSelected(False)
         view._hover_shot = None
@@ -135,46 +140,44 @@ def test_hero_tick_on_the_board(h: H):
         view.scale(5, 5)
         view.toggle_hero(shot)
         view._end_hero_edit()
-        assert "hero" not in next(i for i in note.board["items"] if i.get("kind") == "image")
+        assert "hero" not in next(i for i in read.note(h.sc, note.id).board["items"] if i.get("kind") == "image")
     finally:
         _close(h, board)
 
 
-def test_look_preliminary_stage(h: H):
-    """Package F: "Look-Vorstufe" ticked – section with workflow (prompt OK, variants per hero camera into gen/,
-    never orthos, selection before building, ranking) and input and output files per camera."""
+def test_hero_cameras_in_the_brief(h: H):
+    """Hero cameras: listed once with their picture, camera data only in scene.usd and brief.json. Until 2026-11-30
+    this test covered the look pre-stage of the brief dialog; look pictures first are now the recipe Mule Image, and an
+    older scene that still stores the pre-stage exports without it."""
     sc = _scene(h)
-    sc.brief_task = {"parts": ["geometry", "look"]}
+    ka.task(sc, {"parts": ["geometry", "look"]})  # as stored before 2026-11-30
     folder, files, md, data = _export(sc, h)
-    project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()
-    task = project[project.index("## Task"):project.index("## First round")]
-    assert "**Look images first:** before anything is built" in task
-    look = md[md.index("## Look images (before building)"):]
-    assert "never orthographic views" in look and "the sketch geometry wins over the notes" in look
-    assert "every hero camera above – input `views/<camera>.png` → `gen/<camera>_a.png`" in look
-    heroes = md[md.index("## Hero cameras"):md.index("## Look images")]
+    project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()  # Mule Default (light brief)
+    assert "Look pictures first" not in project and "## Look images" not in md
+    contract = open(os.path.join(folder, "CONTRACT.md"), encoding="utf-8").read()
+    assert "Never take position, size or outline from a picture" in contract
+    heroes = md[md.index("## Hero cameras"):]
+    heroes = heroes[:heroes.find("\n## ", 1)]
     for name, _ in brief.DEFAULT_HEROES:
-        assert f"`views/{name}.png`" in heroes and f"`{name}` – input" not in look, "cameras listed only once"
+        assert heroes.count(f"`views/{name}.png`") == 1, "cameras listed once"
     assert "eye [" not in heroes and "looking at" not in heroes, "camera data in scene.usd and brief.json"
     assert all("eye" in c and "fov_vertical_deg" in c for c in data["cameras"])
-    assert brief.part_hints({"parts": ["look"]}, "fuselage", images=True) == []
-    assert brief.part_hints({"parts": ["look"]}, "fuselage") != []
-    sc.brief_task = {"parts": ["geometry"]}
-    assert "## Look images" not in _export(sc, h)[2], "without the tick no section"
 
 
 def test_duplicate_hero_names_on_loading(h: H):
-    """Older scenes with duplicate hero names: numbered on loading (the brief and set_hero_prompt need
-    unique names)."""
-    sc = _scene(h)
-    from sketch_machine.scene import Note
-    sc.notes.append(Note("Second", np.zeros(3)))
-    for note in sc.notes[-2:]:
-        note.board = {"items": [{"kind": "image", "file": "x.jpg", "view": {}, "hero": True,
-                                 "hero_name": "cockpit main"}]}
-    base = tempfile.mkdtemp()
-    again = Scene.from_dict(sc.to_dict(base), base)
-    names = [i["hero_name"] for n in again.notes for i in n.board.get("items", []) if i.get("hero")]
+    """Older scenes (file version 6) with duplicate hero names: numbered on opening (the brief and set_hero_prompt
+    need unique names)."""
+    from sketch_machine import scenefile
+    from sketch_machine.core import file
+    from tests.harness import SCENES
+    data = scenefile.read(os.path.join(SCENES, "topology.mule"))
+    assert data.get("format") == file.OLD_FORMAT and len(data["notes"]) >= 2, "a scene of file version 6 with notes"
+    for nd in data["notes"][-2:]:
+        nd["board"] = {"items": [{"kind": "image", "file": "x.jpg", "view": {}, "hero": True, "hero_name": "cockpit main"}]}
+    path = os.path.join(tempfile.mkdtemp(), "old.mule")
+    scenefile.write(path, data)
+    again = file.open_scene(path)[0]
+    names = [i["hero_name"] for n in read.notes(again) for i in n.board.get("items", []) if i.get("hero")]
     assert names == ["cockpit main", "cockpit main_1"], names
 
 
@@ -202,12 +205,15 @@ def test_color_id_per_hero_camera(h: H):
     """Color ID: one picture per hero camera, every mesh flat in its own colour (the same in all cameras), copies of the
     symmetry in the colour of the original, legend colour -> part -> notes in brief.json."""
     from PySide6.QtGui import QImage
-    from tests.test_brief_content import _box
-    from sketch_machine.scene import MeshObject
+    from tests.test_brief_content import _box, _obj_file
+    from sketch_machine.core import hierarchy
     sc = _scene(h)
-    sc.meshes.append(MeshObject("Fuselage", "fuselage.usd", _box([-1, 0, -6], [1, 0.5, -4])))
-    sym = sc.new_null("symmetry")
-    sc.set_parent([next(n for n in sc.nulls if n.name == "Wing")], sym)
+    core = sc.core
+    h.v.import_mesh(_obj_file(_box([-1, 0, -6], [1, 0.5, -4]), "Fuselage"))
+    sym = ka.CoreNull(h, ka.null(h, "Symmetry", kind="symmetry"))
+    hierarchy.reparented(core, [next(o.id for o in core.objects.values() if o.kind == "null" and o.name == "Wing")], sym.id)
+    ka.done(h)
+    h.v.selection = []
     h.v._changed()
 
     def pixels(folder, data):
@@ -234,9 +240,11 @@ def test_color_id_per_hero_camera(h: H):
     h.v._changed()
     folder2, _, _, data2 = _export(sc, h)
     alone = pixels(folder2, data2)
-    wing = legend["M1"]["color"]
-    # (the standard angles frame only the originals – the copy is not in the picture at every angle)
-    assert any(seen[k][wing] > 1.3 * alone[k][wing] for k in seen), "mirrored copy in the colour of the original"
+    wing, body = legend["M1"]["color"], legend["M2"]["color"]
+    # (the frame includes the copies of generators – lesen.mit_kopien – so the picture zooms out with the copy: the
+    # wing is compared against the fuselage, which no generator copies)
+    share = lambda px, k: px[k].get(wing, 0) / max(px[k].get(body, 0), 1)
+    assert any(share(seen, k) > 1.3 * share(alone, k) for k in seen), "mirrored copy in the colour of the original"
 
 
 def test_mcp_config_in_the_brief_folder(h: H):

@@ -7,13 +7,17 @@ import sys
 import tempfile
 import traceback
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QTimer
 
 
 def use_throwaway_settings():
     """Before the first read of the settings: throwaway file instead of the machine's real settings."""
-    QSettings.setDefaultFormat(QSettings.IniFormat)
-    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, tempfile.mkdtemp(prefix="mule_selftest_settings_"))
+    from . import prefs
+    folder = tempfile.mkdtemp(prefix="mule_selftest_settings_")
+    prefs.use_throwaway(os.path.join(folder, "settings.ini"))
+    # user folders that hold settings as files: the self-test gets its own, too
+    os.environ["MULE_RECIPES"] = os.path.join(folder, "recipes")
+    os.environ["MULE_KEYMAPS"] = os.path.join(folder, "keymaps")
 
 
 def _usd_file(folder):
@@ -32,6 +36,7 @@ def _usd_file(folder):
 def run(window, app, out):
     """Checks one after another; a failure does not stop the later ones."""
     from . import brief, paths
+    from .core import file
     result = {"frozen": paths.FROZEN, "checks": {}}
     folder = tempfile.mkdtemp(prefix="mule_selftest_")
 
@@ -53,8 +58,9 @@ def run(window, app, out):
         return f"{image.width()}x{image.height()}"
 
     def usd():
-        tree = window.viewport.import_mesh(_usd_file(folder))
-        parts = [tree] if hasattr(tree, "geo") else [o for o in window.viewport.scene.descendants(tree) if hasattr(o, "geo")]
+        core = window.viewport.scene.core
+        top = window.viewport.import_mesh(_usd_file(folder))
+        parts = [i for i in [top] + core.below(top) if core.objects[i].kind == "mesh"]
         assert parts, "no meshes from the USD file"
         return len(parts)
 
@@ -76,7 +82,7 @@ def run(window, app, out):
 
     def scene_file():
         path = os.path.join(folder, "selftest.sketch.json")
-        window.viewport.scene.save(path)
+        file.save(window.viewport.scene, path)
         window.load_path(path)
         assert window.path == path
         return os.path.getsize(path)

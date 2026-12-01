@@ -1,10 +1,12 @@
-# Brief recipe: Mule's own working method. Format and the facts Mule offers: docs/recipes.md
+# Brief recipe: Mule's earlier working method, "Mule Legacy" since v0.99.305 (the light brief brief_recipes/mule_light
+# is Mule Default now). The id stays "default": lock files of older briefs name it. Format: docs/recipes.md
 # Changing the package: raise `version`, add a section to PACKAGE_CHANGES.md, run _claude/tests/run_tests.sh.
 id = "default"
-name = "Mule Default"
-version = "v5.1"
+name = "Mule Legacy"
+version = "v5.5.1"
 author = "Mule Create"
-description = "Mule's own method: a conducting main chat, builder / referee / QC / viewer / engineer / stand-in agents, gate hooks, levels scout · study · final, visibility map and sketch overlay."
+summary = "The earlier method: a conducting main chat, agents, gate hooks and levels."
+description = "Mule's earlier method (package v5.5): a conducting main chat, builder / referee / QC / viewer / engineer / stand-in agents, gate hooks, levels scout · study · final, visibility map, sketch overlay and a subdivision-topology kit for hard surfaces."
 made_for = ["objects", "creatures", "vehicles", "buildings", "environments"]
 size = "any"
 harness = "claude-code"
@@ -21,7 +23,6 @@ review_start = "templates/review_start.md"
 review_intro = "templates/review_intro.md"
 package_update = "templates/package_update.md"
 reading = "templates/reading.md"
-look = "templates/look.md"
 open_points = "templates/open_points.md"
 context_head = "templates/context_head.md"
 
@@ -34,6 +35,7 @@ context_head = "templates/context_head.md"
 "_claude/agents/" = "brief/.claude/agents/"
 "_claude/hooks/" = "brief/.claude/hooks/"
 "_claude/settings.json" = "brief/.claude/settings.json"
+"_claude/skills/" = "brief/.claude/skills/"
 "tools/" = "work/tools/"
 
 # gate.conf: written fresh for a new brief; in a running run the artist's values stay and only new keys are added.

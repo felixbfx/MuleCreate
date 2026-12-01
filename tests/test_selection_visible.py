@@ -5,6 +5,8 @@ import numpy as np
 from PySide6.QtGui import QColor
 
 from sketch_machine import theme
+from sketch_machine.core import draw
+from tests import core_build as ka
 from tests.harness import H, line
 
 
@@ -18,24 +20,22 @@ def _near(img, target, tol=28):
     return int((np.abs(buf[..., :3].astype(int) - want).max(axis=2) <= tol).sum())
 
 
-def _scene(h):
+def _scene(h, color=(1.0, 1.0, 1.0), plane=True):
+    """A white brush line, a helper plane between camera and line (the camera looks from +z). -> (object id, Ref)"""
     h.new_scene()
-    sc = h.sc
-    st = sc.new_stroke()
-    sc.add_curve(line([-1.5, 0, 0], [1.5, 0, 0], 16), None)
-    c = st.curves[-1]
-    c.style, c.color = "brush", (1.0, 1.0, 1.0)
-    c.widths = np.full(len(c.points), 0.08)
-    # helper plane between camera and line (the camera looks from +z)
-    sc.new_plane(np.array([0.0, 0.0, 1.0]), np.array([1.0, 0, 0]), np.array([0, 1.0, 0]))
+    oid = ka.object(h)
+    c = ka.Ref(h, oid, ka.line(h, oid, line([-1.5, 0, 0], [1.5, 0, 0], 16), width=0.08, style="brush", color=color))
+    if plane:
+        draw.plane_created(h.sc.core, "Ebene", [0.0, 0.0, 1.0], [1.0, 0, 0], [0, 1.0, 0], 10.0)
+    ka.done(h)
     h.camera([0.0, 0.0, 0.0], 6, [0.0, 0.0, 1.0])
-    return sc, st, c
+    return oid, c
 
 
 def test_selected_line_glows_even_behind_a_plane(h: H):
-    sc, st, c = _scene(h)
+    oid, c = _scene(h)
     h.edit_mode("edge")
-    h.v.edge_selection = [("line", st.id, c.id)]
+    h.v.edge_selection = [("line", oid, c.id)]
     h.v._changed()
     img = h.grab()
     n = _near(img, QColor(theme.SELECTED_STROKE_COLOR))
@@ -46,12 +46,12 @@ def test_selected_line_glows_even_behind_a_plane(h: H):
 
 
 def test_selected_line_glows_in_light_mode(h: H):
-    sc, st, c = _scene(h)
+    oid, c = _scene(h)
     on = h.v.ws.light_on
     try:
         h.v.ws.light_on = True
         h.edit_mode("edge")
-        h.v.edge_selection = [("line", st.id, c.id)]
+        h.v.edge_selection = [("line", oid, c.id)]
         h.v._changed()
         n = _near(h.grab(), QColor(theme.SELECTED_STROKE_COLOR))
         assert n > 150, f"light and shadow do not darken the selection colour ({n} pixels)"
@@ -60,9 +60,8 @@ def test_selected_line_glows_in_light_mode(h: H):
 
 
 def test_points_in_edge_mode_have_a_halo(h: H):
-    sc, st, c = _scene(h)
-    sc.custom.clear()
-    c.color = tuple(theme.rgb(theme.STROKE_COLOR))  # line in stroke colour: exactly the colour of the small points
+    oid, c = _scene(h, color=tuple(theme.rgb(theme.STROKE_COLOR)), plane=False)  # line in stroke colour: exactly the
+    # colour of the small points, no plane
     h.edit_mode("edge")
     h.v.edge_selection = []
     h.v._changed()

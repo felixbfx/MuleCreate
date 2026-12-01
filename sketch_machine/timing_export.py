@@ -12,6 +12,7 @@ import numpy as np
 
 from . import timing
 from .camera import _mat_to_quat
+from .core import read
 
 INTERPS = ("step", "linear")
 IMAGES_PER_CAMERA = 24  # at most this many images per camera in the brief
@@ -21,11 +22,10 @@ SENSOR_H = timing.SENSOR_W / timing.GATE
 def has_timing(scene):
     """Does anything happen in Shots at all? Only then is there a Shots part in the brief: a camera, a flipbook drawing
     or a shot note with content on the board. Empty notes and unpainted flipbook planes do not count."""
-    t = scene.timing
+    t = read.shots(scene)
     if t.cams or any(_note_matters(n) for n in t.all_notes()):
         return True
-    planes = {p.id for p in timing.flipbook_planes(scene)}
-    return any(c.frame is not None and c.plane_id in planes for s in scene.strokes for c in s.curves)
+    return bool(read.painted_images(scene.core))
 
 
 def _note_matters(n):
@@ -40,7 +40,7 @@ def note_text(n):
 
 
 def has_cameras(scene):
-    return bool(scene.timing.cameras())
+    return bool(read.shots(scene).cameras())
 
 
 def _slug(text):
@@ -51,7 +51,7 @@ def _slug(text):
 def cam_ids(scene):
     """{camera id: prim/file name} - stable in note order, unambiguous (e.g. S1_Kamera_1, G_Kamera_2)."""
     out, used = {}, set()
-    tm = scene.timing
+    tm = read.shots(scene)
     for k, note in enumerate(tm.all_notes()):
         prefix = "G" if note is tm.global_note else f"S{k}"
         for cam in tm.cams_of(note):
@@ -83,14 +83,14 @@ def usd_header(scene):
     """Lines for the header of the USD layer (time range, fps) - only with timing cameras."""
     if not has_cameras(scene):
         return []
-    t = scene.timing
+    t = read.shots(scene)
     return [f"    startTimeCode = {t.start}", f"    endTimeCode = {t.end}", f"    timeCodesPerSecond = {t.fps}",
             f"    framesPerSecond = {t.fps}"]
 
 
 def usd_lines(scene, depth, interp="step"):
     """Scope "shots" with all shot cameras: translate/orient/focalLength as time samples (USD: camera looks along -Z)."""
-    tm = scene.timing
+    tm = read.shots(scene)
     cams = tm.cameras()
     if not cams:
         return []
@@ -136,15 +136,11 @@ def _esc(s):
 def brief_data(scene, interp="step", images=None, boards=None):
     """Shots for brief.json: range, shot notes with their cameras and poses, flipbook planes and their drawings.
     images: {camera id: [(frame, file)]} from render_images; boards: {note id: file} (board as image)."""
-    tm = scene.timing
+    tm = read.shots(scene)
     names = cam_ids(scene)
-    keys = timing.flip_keys(scene)
-    planes = {p.id: p for p in timing.flipbook_planes(scene)}
-    filled = {}
-    for s in scene.strokes:
-        for c in s.curves:
-            if c.frame is not None and c.plane_id in planes:
-                filled.setdefault(c.plane_id, set()).add(int(c.frame))
+    keys = read.drawing_images(scene.core)
+    planes = {p.id: p for p in read.flipbook_planes(scene.core)}
+    filled = read.painted_images(scene.core)
     images = images or {}
 
     def cam(c):
@@ -162,7 +158,7 @@ def brief_data(scene, interp="step", images=None, boards=None):
 
     def note(n, nid):
         return {"id": nid, "title": n.title, "text": note_text(n),
-                "layers": [p.name for p in timing.note_layers(scene, n)],
+                "layers": [p.name for p in read.note_planes(scene.core, n)],
                 "cameras": [cam(c) for c in tm.cams_of(n)],
                 **({"board": boards[n.id]} if n.id in boards else {})}
 
@@ -178,10 +174,10 @@ def brief_data(scene, interp="step", images=None, boards=None):
 def _image_frames(scene, note, cam):
     """Frames for the images of a camera: its poses and the drawing changes of the planes of its note (without
     planes: of all) - shows what happens when. At most IMAGES_PER_CAMERA, thinned out evenly."""
-    tm = scene.timing
+    tm = read.shots(scene)
     lo, hi = tm.start, tm.end
-    keys = timing.flip_keys(scene)
-    layers = [p.id for p in timing.note_layers(scene, note)] or list(keys)
+    keys = read.drawing_images(scene.core)
+    layers = [p.id for p in read.note_planes(scene.core, note)] or list(keys)
     frames = {p.frame for p in cam.poses if lo <= p.frame <= hi} | {f for pid in layers for f in keys.get(pid, [])
                                                                   if lo <= f <= hi}
     frames = sorted(frames) or [max(lo, cam.poses[0].frame)]
@@ -200,7 +196,7 @@ def render_images(scene, viewport, folder):
     out_dir = os.path.join(folder, "shots")
     os.makedirs(out_dir, exist_ok=True)
     images, written = {}, []
-    for note, cam in scene.timing.cameras():
+    for note, cam in read.shots(scene).cameras():
         for f in _image_frames(scene, note, cam):
             rel = f"shots/{names[cam.id]}_F{f}.jpg"
             with open(os.path.join(folder, rel), "wb") as fh:
@@ -218,7 +214,7 @@ def render_boards(scene, folder):
         return {}, []
     from .note_board import render_board
     out, written = {}, []
-    tm = scene.timing
+    tm = read.shots(scene)
     for k, n in enumerate(tm.all_notes()):
         if not _note_matters(n):
             continue
