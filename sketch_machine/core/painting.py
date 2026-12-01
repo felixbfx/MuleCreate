@@ -52,7 +52,9 @@ def bound(fl, geo, points):
 
 def paint_stroke(o, sid, points, width, fid=None, data=None, normals=None):
     """A new paint stroke of object o (points relative to o). fid: painted on this surface of the object – if all points
-    lie on it, it carries only its location on it; otherwise its points (and normals, relative to the object). -> stroke"""
+    lie on it, it carries only its location on it; otherwise its points (and normals, relative to the object). normals
+    may also be a function that gives them: asked only when the stroke carries its points (on its surface it needs
+    none - computing them cost the most when putting down a stroke on a fine net). -> stroke"""
     pts = np.asarray(points, float).reshape(-1, 3)
     width = np.full(len(pts), float(width)) if np.ndim(width) == 0 else np.asarray(width, float)
     data = dict(data or {})
@@ -65,6 +67,8 @@ def paint_stroke(o, sid, points, width, fid=None, data=None, normals=None):
             return Stroke(sid, width, (fl.id, b[0]), None, data)
         if model.frozen(fl):
             data["surface"] = fl.id  # lies on it like on a drawing plane
+    if callable(normals):
+        normals = normals()
     if normals is not None:
         data["normals"] = np.asarray(normals, float).reshape(-1, 3)
     return Stroke(sid, width, None, pts, data)

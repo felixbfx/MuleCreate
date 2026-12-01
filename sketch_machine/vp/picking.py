@@ -33,7 +33,7 @@ class PickingMixin:
         return projection_matrix(2 * math.atan(self._tan_half()), aspect, self._near(), self._far())
 
     def _focal(self):
-        """Pixel scale for the stroke width in the shader (see RIBBON_VS)."""
+        """Pixel scale for the stroke width in the shader (see RIBBON_GS)."""
         return 1.0 / self._half_height() if self.cam.ortho else 1.0 / self._tan_half()
 
     def project(self, points):

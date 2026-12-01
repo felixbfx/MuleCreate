@@ -172,16 +172,75 @@ class Line:
         return len(self.idx) > 2 and self.idx[0] == self.idx[-1]
 
 
+def with_width(part, width):
+    """A line or paint stroke with other widths - everything else the SAME objects (rows, nodes, binding, points,
+    data). A width is not a shape: what is derived of the part carries over (its points relative to the object, in the
+    world, on its surface, the normals of the display) - the display then sees the same points and uploads only the
+    widths. Rule for derived values of a part: whoever reads its width names the width among the sources (derived
+    then computes anew)."""
+    width = readonly(width)
+    assert width.shape == part.width.shape, "with_width: one width per position"
+    new = object.__new__(type(part))
+    d = new.__dict__
+    d.update(part.__dict__)
+    d["width"] = width
+    if "_abg" in d:
+        d["_abg"] = dict(d["_abg"])
+    return new
+
+
+def only_widths(a, b):
+    """Do a and b differ at most in widths? Two lines or two paint strokes (with_width), two geometry blocks (the same
+    points, lines of the same form: Lines.with_widths) or two sequences of them (a paint layer). Everything but the
+    widths compared by identity - what the display built from them (points, normals) still holds."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Line):
+        return a.id == b.id and a.idx is b.idx and a.node is b.node and a.on_surface is b.on_surface and a.data is b.data
+    if isinstance(a, Stroke):
+        return a.id == b.id and a.points is b.points and a.on_surface is b.on_surface and a.data is b.data
+    if isinstance(a, Geo):
+        return a.P is b.P and a.A is b.A and a.net is b.net and a.lines.form() is b.lines.form()
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(only_widths(x, y) for x, y in zip(a, b))
+    return False
+
+
 class Lines(tuple):
     """The lines of a geometry block - a part of its own, immutable: the tuple of lines, and derived from it everything
     that depends ONLY on the lines and not on the locations of the points: who hangs on which row (user), the
     directory by identifier (line), who lies on which surface (on_surface), at which rows nodes sit (node_at). A block with
     displaced points (offset) carries on the SAME part - a drag that only displaces points rebuilds none of it
     (review R, C1: previously this hung on the block and was rebuilt in loops over every position of the object on
-    every write)."""
+    every write).
+    A part whose lines differ from another only in their widths (with_widths) has the same FORM: the same rows, nodes,
+    bindings and data - it carries on everything derived here that names no line object (users, numbers, nodes, inputs of
+    the surfaces), and a change between the two moves no point and hangs nothing anew (change, touched)."""
+
+    _WIDTH_FREE = ("nutzer", "zahl", "knoten_an")  # derived from the lines part alone, without naming a line object
 
     def line(self, lid):
         return derived(self, "verzeichnis", (self,), lambda: {ln.id: ln for ln in self}).get(lid)
+
+    def form(self):
+        """The lines part this one differs from at most in widths (itself if it was not made by with_widths)."""
+        return self.__dict__.get("_form", self)
+
+    def with_widths(self, lines):
+        """The lines part with these lines - each the same line as here or the same with other widths (with_width).
+        It keeps the form of this part and carries on what is derived of it and independent of widths."""
+        new = Lines(lines)
+        assert len(new) == len(self) and all(only_widths(a, b) for a, b in zip(new, self))
+        d, old = new.__dict__, self.__dict__
+        d["_form"] = self.form()
+        cache = old.get("_abg", {})
+        d["_abg"] = {name: ((new,), cache[name][1]) for name in self._WIDTH_FREE
+                     if name in cache and len(cache[name][0]) == 1 and cache[name][0][0] is self}
+        if "_eingaben" in old:
+            d["_eingaben"] = dict(old["_eingaben"])
+        return new
 
     def user(self):
         """Per row: [(line id, position)] - who hangs on this point?"""
@@ -273,7 +332,9 @@ class Geo:
     net: object = None
 
     def __post_init__(self):
-        object.__setattr__(self, "P", readonly(np.asarray(self.P, float).reshape(-1, 3)))
+        P = np.asarray(self.P, float)
+        # (a block that takes over the point table of another keeps the same field: reshape only where needed)
+        object.__setattr__(self, "P", readonly(P if P.ndim == 2 and P.shape[1] == 3 else P.reshape(-1, 3)))
         if type(self.lines) is not Lines:
             object.__setattr__(self, "lines", Lines(self.lines))
         if self.A is not None:
@@ -682,8 +743,10 @@ def change(prior, geo):
     This is the same question as Scene.changed_since, one level deeper; each surface asks again with its inputs
     (Lines.inputs), nobody compares values per surface."""
     L0, L1 = prior.lines, geo.lines
-    if L0 is L1:
-        return ((geo.P != prior.P).any(axis=1), None, frozenset()) if len(geo.P) == len(prior.P) else None
+    if L0.form() is L1.form():  # the same lines (at most other widths: they shape no surface)
+        if len(geo.P) != len(prior.P):
+            return None
+        return (np.zeros(len(geo.P), bool) if geo.P is prior.P else (geo.P != prior.P).any(axis=1)), None, frozenset()
     hangs, moved, bindings = np.zeros(len(geo.P), bool), np.ones(len(geo.P), bool), set()
     pairs, old_items, sequence_0 = [], [], []
     for ln in L1:
@@ -735,10 +798,13 @@ def touched(fl, prior, geo, chg):
     record and its computation result remain valid on the new block."""
     if chg is None:
         return True
-    own, all_items, ids = geo.lines.inputs(fl)
-    if prior.lines is not geo.lines and prior.lines.inputs(fl)[2] != ids:
-        return True  # an input line was added or removed
     moved, hangs, bindings = chg
+    same = prior.lines.form() is geo.lines.form()
+    if same and not moved.any():
+        return False  # the same lines, no point moved (a write of widths): no input is another
+    own, all_items, ids = geo.lines.inputs(fl)
+    if not same and prior.lines.inputs(fl)[2] != ids:
+        return True  # an input line was added or removed
     return bool(moved[all_items].any()) or (hangs is not None and bool(hangs[own].any()))         or any(lid in ids and fid == fl.id for lid, fid in bindings)
 
 

@@ -400,33 +400,35 @@ def lines_tinted(core, lines, rgb=None, style=None):
 def widths_scaled(core, targets, factor, at_most):
     """Scale stroke widths: targets = [(object id, id of a line or paint stroke, mask of its positions)].
     Ratios within a line stay; no width becomes larger in the world than at_most. Shape and connections stay, no
-    surface recomputes. -> count of changed lines and paint strokes."""
+    surface recomputes: a changed part is the same part with other widths (with_width) - its points and everything
+    derived from them stay, the display uploads only the widths. Per object one pass in arrays over all its parts.
+    -> count of changed lines and paint strokes."""
     je = {}
     for oid, tid, mask in targets:
-        je.setdefault(oid, {})[tid] = np.asarray(mask, bool)
+        je.setdefault(oid, {})[tid] = mask
     n = 0
     for oid, masks in je.items():
         o = core.objects.get(oid)
         if o is None or o.kind != "lines":
             continue
         bottom, top = 1e-4 / o.transform.size, max(float(at_most), 1e-4) / o.transform.size
-
-        def new(part):
-            mask = masks.get(part.id)
-            if mask is None or len(mask) != len(part.width):
-                return part
-            width = np.where(mask, np.clip(part.width * factor, bottom, top), part.width)
-            return part if np.array_equal(width, part.width) else replace(part, width=width)
-
-        lines, paint = tuple(new(ln) for ln in o.geo.lines), tuple(new(s) for s in o.paint)
-        changed_l = sum(a is not b for a, b in zip(lines, o.geo.lines))
-        changed_m = sum(a is not b for a, b in zip(paint, o.paint))
-        parts = {}
-        if changed_l:
-            parts["geo"] = replace(o.geo, lines=lines)
-        if changed_m:
-            parts["paint"] = paint
-        if parts:
-            core.write(oid, **parts)
-            n += changed_l + changed_m
+        parts = [p for p in (*o.geo.lines, *o.paint) if p.id in masks and len(masks[p.id]) == len(p.width)]
+        if not parts:
+            continue
+        old = np.concatenate([p.width for p in parts])
+        mask = np.concatenate([np.asarray(masks[p.id], bool) for p in parts])
+        width = np.where(mask, np.clip(old * factor, bottom, top), old)
+        ends = np.cumsum([len(p.width) for p in parts])
+        starts = ends - np.array([len(p.width) for p in parts])
+        other = np.add.reduceat(width != old, starts) > 0 if len(old) else np.zeros(len(parts), bool)
+        new = {p.id: model.with_width(p, width[a:e]) for p, a, e, x in zip(parts, starts, ends, other) if x}
+        if not new:
+            continue
+        written = {}
+        if any(ln.id in new for ln in o.geo.lines):
+            written["geo"] = replace(o.geo, lines=o.geo.lines.with_widths(tuple(new.get(ln.id, ln) for ln in o.geo.lines)))
+        if any(s.id in new for s in o.paint):
+            written["paint"] = tuple(new.get(s.id, s) for s in o.paint)
+        core.write(oid, **written)
+        n += len(new)
     return n

@@ -92,6 +92,16 @@ class Strokes:
         return self._list() + list(other)
 
 
+def _paint_scale(n):
+    """Painting lies at the depth of its order: stroke of rank r (0 = the oldest) at (r + 1) / scale, scale a power of
+    two above n (at least 1024) - a new stroke on top moves no other one (only crossing a power of two does). Only the
+    order of the depths counts (painting pass: depth test among the painting strokes), exact in single precision."""
+    scale = 1024
+    while scale <= n:
+        scale *= 2
+    return scale
+
+
 def _same(a, b):
     """Two flat sequences of parts: the same objects (numbers, names and None by value)?"""
     return len(a) == len(b) and all(x is y or (type(x) in (int, bool, str) and x == y) for x, y in zip(a, b))
@@ -280,7 +290,7 @@ class DisplayListMixin:
         st = self.__dict__.get("_stroke_memo")
         if st is None or st.core is not core:
             st = self._stroke_memo = types.SimpleNamespace(
-                core=core, rev=None, shared=None, vis={}, copies=None, memo={}, je={}, rank={}, entry_list=None, log={}, nr=0)
+                core=core, rev=None, shared=None, vis={}, copies=None, memo={}, je={}, rank={}, scale=1, entry_list=None, log={}, nr=0)
         # view state per object (only objects that have one): what the entries of an object depend on besides its parts
         special = set(v.selected) | set(v.faint) | set(v.glow_objs) | set(v.tint_of) | set(v.seg_of)
         vis = {i: (i in v.selected, i in v.faint, v.glow_objs.get(i), v.tint_of.get(i), v.seg_of.get(i))
@@ -312,6 +322,12 @@ class DisplayListMixin:
             parts = (o.geo, o.surfaces, o.paint, o.settings)
             memo = st.memo.get(oid)
             counters.C["strich_objekte_geprueft"] += 1
+            if memo is not None and memo[0] == key and here_ids is None and not _same(memo[1], parts):
+                swapped = self._widths_swapped(memo, parts)  # a write of widths: the same entries with the new widths
+                if swapped is not None:
+                    st.memo[oid] = (key, parts, *swapped, memo[4])
+                    other.add(oid)
+                    continue
             if memo is None or memo[0] != key or not _same(memo[1], parts):
                 counters.C["strich_objekte"] += 1
                 lines, painted = self._owner_entries(o, base, v, hidden_ids, copies, keysets, here_ids)
@@ -330,13 +346,18 @@ class DisplayListMixin:
                     f"remembered stroke entries of \"{o.name}\" are stale"
                 assert _same(memo[1], (o.geo, o.surfaces, o.paint, o.settings)), \
                     f"the kern did not name \"{o.name}\" as changed, but its parts are others"
-        if rank_new:  # painting: depth by order over all objects - another set of strokes, other depths for all
+        if rank_new:  # painting: depth by order over all objects - another set of strokes: look which depths moved
             all_items = sorted(k for m in st.memo.values() for k in m[4])
+            old, old_scale = st.rank, st.scale
             st.rank = {k: i for i, k in enumerate(all_items)}
-            other.update(i for i, m in st.memo.items() if m[4])
+            st.scale = _paint_scale(len(all_items))
+            # a new stroke on top (the usual case: painting) moves no other one - only the objects whose strokes now
+            # lie at another depth get new entries (before: every object with painting, ~2000 strokes at the harbor)
+            other.update(i for i, m in st.memo.items() if m[4] and (
+                st.scale != old_scale or any(old.get(k) != st.rank[k] for k in m[4])))
         if not other and st.entry_list is not None:
             return st.entry_list
-        je, n = dict(st.je), len(st.rank)
+        je, n = dict(st.je), st.scale
         if any(oid in st.memo and oid not in je for oid in other):  # objects came: the list in the order of the core
             je = {o.id: je.get(o.id) for o in core.objects.values() if o.id in st.memo}
         for oid in other:
@@ -344,13 +365,30 @@ class DisplayListMixin:
             if memo is None:
                 je.pop(oid, None)
                 continue
-            paint = tuple((*e[:5], (e[5], (st.rank[(order, sid)] + 1) / (n + 1)), *e[6:]) for order, sid, e in memo[3])
+            paint = tuple((*e[:5], (e[5], (st.rank[(order, sid)] + 1) / n), *e[6:]) for order, sid, e in memo[3])
             je[oid] = (memo[2], paint)
         st.je, st.nr = je, st.nr + 1
         st.log[st.nr] = frozenset(other)
         st.log.pop(st.nr - 256, None)
         st.entry_list = Strokes(je, st.nr, st.log)
         return st.entry_list
+
+    @staticmethod
+    def _widths_swapped(memo, parts):
+        """The remembered entries of a line object (memo of _scene_stroke_list) for its parts now, if these differ from the
+        remembered ones only in widths (a width drag; core: only_widths) - the same entries with the new width arrays:
+        (lines, painted). None if not, or if an entry does not carry the widths of its part itself (pieces of a line in
+        edge selection) - then the object is assembled anew."""
+        old = memo[1]
+        if old[1] is not parts[1] or old[3] is not parts[3] or not model.only_widths(old[0], parts[0])                 or not model.only_widths(old[2], parts[2]):
+            return None
+        swap = {id(a.width): b.width for a, b in zip((*old[0].lines, *old[2]), (*parts[0].lines, *parts[2]))}
+        try:
+            lines = tuple((e[0], swap[id(e[1])], *e[2:]) for e in memo[2])
+            painted = [(order, sid, (e[0], swap[id(e[1])], *e[2:])) for order, sid, e in memo[3]]
+        except KeyError:
+            return None
+        return lines, painted
 
     def _stroke_basis(self, o, v):
         """Base color of the lines of a line object by its view state (selected, weakly highlighted, note, edge mode)."""
@@ -568,8 +606,9 @@ class DisplayListMixin:
                 found = self._surface_normals_at(net, lp, None)
                 if found is not None:
                     return True, found
-            else:
-                found = self._surface_normals_at((o2.transform.world(net[0]), net[1]), o.transform.world(lp), None)
+            else:  # (the net in the world: derived at its object - the same array, the same search tree each time)
+                world = read.net_world(o2, _fl, self.ws.display_res, self.ws.auto_res)
+                found = self._surface_normals_at(world, o.transform.world(lp), None) if world is not None else None
                 if found is not None:
                     return False, found
         on = self.scene.core.objects.get(read.plane(s))

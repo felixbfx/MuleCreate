@@ -467,30 +467,25 @@ CALM_FULL, CALM_NONE = 5.0, 30.0  # light steps: up to 5 steps fully smoothed, f
 _CALM_OPS = {}  # meshing -> factorized smoothing matrix (when deforming only the positions change, not the meshing)
 
 
-RIBBON_FMT = ("3f 3f 3f 1f 1f 1f 4f 4f 3f 1f 1f", "in_pos", "in_prev", "in_next", "in_width", "in_side", "in_arc",
-              "in_color", "in_owner", "in_normal", "in_layer", "in_lage")
+# Strokes on the graphics card (render/strokes.py): per point its shape ...
+SHAPE_FMT = ("3f 4f 4f 3f 1f 1f 1f", "in_pos", "in_color", "in_owner", "in_normal", "in_layer", "in_lage", "in_style")
 
 
-RIBBON_FLOATS = 25
+SHAPE_FLOATS = 17
 
 
-RIBBON_COLOR = slice(12, 16)  # where in_color stands in a ribbon vertex
+SHAPE_COLOR = slice(3, 7)  # where in_color stands in a point
 
 
-CAP_FMT = ("3f 1f 4f 4f 1f 3f 1f 1f", "in_pos", "in_width", "in_color", "in_owner", "in_style", "in_normal", "in_layer",
-           "in_lage")
+SHAPE_POS_LAGE = "3f 48x 1f 4x"  # only place and row of the transform table (shadow map)
 
 
-CAP_FLOATS = 18
+# ... and its width, in a buffer of its own: a write of widths uploads only this (with the arc length in stroke widths,
+# the coordinate of the grain along the stroke - it scales with the width)
+WIDTH_FMT = ("1f 1f", "in_width", "in_arc")
 
 
-CAP_COLOR = slice(4, 8)  # where in_color stands in an end point
-
-
-_DEAD_END = np.zeros(CAP_FLOATS, "f4")
-
-
-_DEAD_END[3] = -1.0  # width -1: CAP_VS puts the point outside the image
+WIDTH_FLOATS = 2
 
 
 def _mat_bytes(m):

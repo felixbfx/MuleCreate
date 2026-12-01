@@ -56,7 +56,7 @@ def test_different_layout_rebuilds(h: H):
     h.grab()
     new = r._lines.ranges[oid]
     assert new is not region, "one more stroke: new layout"
-    assert (new.v0, new.i0, new.c0) == (region.v0, region.i0, region.c0), "it fits into the air of its region"
+    assert (new.v0, new.i0, new.e0) == (region.v0, region.i0, region.e0), "it fits into the air of its region"
     assert r._lines.ranges[other] is region_other, "the other object keeps its region"
     _write(h, oid, lambda g: wz.point_pasted(g, lids[0], 3, 0.5)[0])
     h.grab()
@@ -80,3 +80,36 @@ def test_nothing_changed_no_new_state(h: H):
     h.v.update()
     h.grab()
     assert r._stroke_rev == rev, "same strokes: nothing uploaded (shadow map stays)"
+
+
+def test_width_write_uploads_only_widths(h: H):
+    """A write of widths (width drag, Ctrl+Shift+RMB) keeps the points of the lines: only the width buffer of the strokes
+    is written, the shape buffer stays as it is - and the image (with light: the shadow of the lines from the same
+    buffers) is the one of a full rebuild."""
+    from sketch_machine.core import hierarchy, read
+    oid, lids, other = _scene(h)
+    h.v.ws.light_on = True
+    h.v._changed()
+    h.grab()
+    r = h.v.renderer
+    region = r._lines.ranges[oid]
+    o = h.sc.core.objects[oid]
+    shape = np.frombuffer(r._lines.bufs.pts.read(size=region.shape.nbytes, offset=region.v0 * renderer.SHAPE_FLOATS * 4), "f4").copy()
+    points = [read.local(o, ln) for ln in o.geo.lines]
+    with counters.measure() as got:
+        hierarchy.widths_scaled(h.sc.core, [(oid, ln.id, np.ones(len(ln.width), bool)) for ln in o.geo.lines], 2.5, 1e9)
+        ka.done(h)
+        part = h.grab()
+    o = h.sc.core.objects[oid]
+    assert all(read.local(o, ln) is p for ln, p in zip(o.geo.lines, points)), "a write of widths keeps the points"
+    assert r._lines.ranges[oid] is region, "same layout: its region"
+    assert got["strich_breite"] == len(lids) and got["strich_upload"] == len(lids), f"only the widths: {dict(got)}"
+    after = np.frombuffer(r._lines.bufs.pts.read(size=region.shape.nbytes, offset=region.v0 * renderer.SHAPE_FLOATS * 4), "f4")
+    assert np.array_equal(after, shape), "the shape buffer is not written"
+    r._lines.empty()  # full rebuild of the same state
+    r._stroke_list = None
+    r._shadow_key = None
+    h.v.update()
+    full = h.grab()
+    assert h.diff(part, full, threshold=2) == 0, "width buffer written alone shows the same image as the full rebuild"
+    h.v.ws.light_on = False

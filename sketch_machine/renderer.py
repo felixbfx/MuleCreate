@@ -16,11 +16,10 @@ import numpy as np
 from . import theme
 from . import counters, lru
 from .render.common import (  # noqa: F401
-    _CALM_OPS, _DEAD_END, _mat_bytes, _SHARED_MESH_DATA, BLEND_OVER, CALM_FULL, CALM_NONE, CAP_COLOR, CAP_FLOATS,
-    CAP_FMT, CULL_PX, FLAT_FS, FLAT_VS, GL_DEPTH_BUFFER_BIT, GL_MULTISAMPLE, GL_POINT_SPRITE, INFINITE_FS, NOISE,
+    _CALM_OPS, _mat_bytes, _SHARED_MESH_DATA, BLEND_OVER, CALM_FULL, CALM_NONE, CULL_PX, FLAT_FS, FLAT_VS, GL_DEPTH_BUFFER_BIT, GL_MULTISAMPLE, GL_POINT_SPRITE, INFINITE_FS, NOISE,
     OCCL_LIB, OCCL_VIEW, ortho_matrix, OUTLINE_VS, PAPER_FS, PAPER_LIB, PAPER_VS, PICTURE_FS, PICTURE_UNIT,
-    PLANE_DEPTH_BIAS, projection_matrix, RIBBON_COLOR, RIBBON_FLOATS, RIBBON_FMT, SHADOW_LIB, SURF_COLS, SURF_DATA,
-    SURF_ROWS, SURF_UNIT, TRANSFORM_COLS, TRANSFORM_LIB, TRANSFORM_UNIT, view_matrix)
+    PLANE_DEPTH_BIAS, projection_matrix, SHADOW_LIB, SHAPE_COLOR, SHAPE_FLOATS, SHAPE_FMT, SHAPE_POS_LAGE, SURF_COLS,
+    SURF_DATA, SURF_ROWS, SURF_UNIT, TRANSFORM_COLS, TRANSFORM_LIB, TRANSFORM_UNIT, view_matrix, WIDTH_FLOATS, WIDTH_FMT)
 from .render.surfaces import (  # noqa: F401
     _calm_normals, _corner_normals, _CORNER_TOPO, _NORMALS_CACHE, _POOL, _pool, _rigid_rotation, _smooth_normals,
     calm_for_bands, CALM_TIME, MATERIAL_FS, MATERIAL_LIB, PARALLEL_MIN, SURFACE_VS)
@@ -28,11 +27,11 @@ from .render.occlusion import (  # noqa: F401
     MESH_OCCL_RADIUS, OCCL_ACC_MESH_FS, OCCL_ACC_SURF_FS, OCCL_ACC_UNIT, OCCL_MESH_FS, OCCL_MIN_COVER, OCCL_SURF_FS,
     OCCL_TOL, OCCL_UNIT, PICK_FS, PICK_VS, POINT_VIS_FS, POINT_VIS_VS, SURFACE_OCCL_RADIUS, XRAY_BEHIND)
 from .render.shadow import (  # noqa: F401
-    SHADOW_BIAS, SHADOW_LINE_FS, SHADOW_LINE_PX, SHADOW_LINE_VS, shadow_ribbons, SHADOW_SIZE, SHADOW_UNIT)
+    SHADOW_BIAS, SHADOW_LINE_FS, SHADOW_LINE_GS, SHADOW_LINE_PX, SHADOW_LINE_VS, SHADOW_SIZE, SHADOW_UNIT)
 from .render.strokes import (  # noqa: F401
-    _air, _fit, _only_color, _owner4, _Range, _ribbon_indices, _same_layout, _stroke_arrays, _stroke_same, _Track,
-    CAP_FS, cap_vertices, CAP_VS, LIGHT_EDGE_GAIN, PENCIL_GRAIN, RIBBON_FS, ribbon_vertices, RIBBON_VS, STROKE_BIAS,
-    stroke_buffers)
+    _air, _Buffers, _fit, _owner4, _Range, _same_layout, _same_shape, _segment_indices, _stroke_arrays, _stroke_same,
+    _Track, CAP_FS, CAP_VS, LIGHT_EDGE_GAIN, PENCIL_GRAIN, RIBBON_FS, RIBBON_GS, RIBBON_VS, STROKE_BIAS, stroke_data,
+    width_data)
 from .render.meshes import (  # noqa: F401
     _box_corners, _mesh_data, _MeshBlock, _MeshBuffers, _release_mesh_data, BLOCK_MESH_FS, BLOCK_MIN,
     BLOCK_OCCL_ACC_FS, BLOCK_OCCL_FS, BLOCK_PICK_FS, BLOCK_REBUILD, BLOCK_TAB, BLOCK_UNIT, BLOCK_VS, MESH_FS,
@@ -42,6 +41,11 @@ from .render.occlusion import OcclusionMixin
 from .render.shadow import ShadowMixin
 from .render.strokes import StrokesMixin
 from .render.surfaces import SurfacesMixin
+
+
+def _same_frame(a, b):
+    """Two keys of _scene_frame_key: the same objects (identity) and the same values."""
+    return b is not None and len(a[0]) == len(b[0]) and all(x is y for x, y in zip(a[0], b[0])) and a[1] == b[1]
 
 
 class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowMixin):
@@ -54,6 +58,10 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._gl = gl
         self._depth_mask = gl.glDepthMask
         self._msaa_fbo, self._msaa_size = None, None
+        # the image of the scene without the running stroke, kept while drawing (render: keep / live_only): a copy of
+        # the multisample target (color and depth) right before the running stroke, and what it was made of
+        self._scene_fbo, self._scene_size, self._scene_key = None, None, None
+        self._flip_solid_ids = set()  # flipbook planes whose painting writes its depth this frame (_draw_live)
         self.mesh_prog = ctx.program(vertex_shader=MESH_VS, fragment_shader=MESH_FS)
         self.pick_prog = ctx.program(vertex_shader=PICK_VS, fragment_shader=PICK_FS)
         self.wire_prog = ctx.program(vertex_shader=WIRE_VS, fragment_shader=WIRE_FS)
@@ -61,7 +69,7 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self.outline_prog = ctx.program(vertex_shader=OUTLINE_VS, fragment_shader=FLAT_FS)
         self.inf_prog = ctx.program(vertex_shader=FLAT_VS, fragment_shader=INFINITE_FS)
         self._infinite = []  # infinite planes of this frame (base grid, active plane), see viewport
-        self.ribbon_prog = ctx.program(vertex_shader=RIBBON_VS, fragment_shader=RIBBON_FS)
+        self.ribbon_prog = ctx.program(vertex_shader=RIBBON_VS, geometry_shader=RIBBON_GS, fragment_shader=RIBBON_FS)
         self.material_prog = ctx.program(vertex_shader=SURFACE_VS, fragment_shader=MATERIAL_FS)
         self.occl_surf_prog = ctx.program(vertex_shader=SURFACE_VS, fragment_shader=OCCL_SURF_FS)
         self.occl_acc_surf_prog = ctx.program(vertex_shader=SURFACE_VS, fragment_shader=OCCL_ACC_SURF_FS)
@@ -88,13 +96,13 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._picture_textures = {}
         self.picture_prog = ctx.program(vertex_shader=FLAT_VS, fragment_shader=PICTURE_FS.replace("%OCCL%", OCCL_LIB))
         self._occl_dense_on = True  # check the opacity of the frontmost layer (off while it is being created)
-        self.shadow_line_prog = ctx.program(vertex_shader=SHADOW_LINE_VS, fragment_shader=SHADOW_LINE_FS)
+        self.shadow_line_prog = ctx.program(vertex_shader=SHADOW_LINE_VS, geometry_shader=SHADOW_LINE_GS,
+                                           fragment_shader=SHADOW_LINE_FS)
         self.light = None  # light mode: dict(dir, col, sky, away, shadow) or None
         self._shadow = None  # (fbo, depth texture, size)
         self._shadow_key = None
         self._shadow_vp = np.eye(4)
         self._shadow_bias = 0.002
-        self._shadow_lines = None  # (vbo, vao, number of vertices, key)
         self._stroke_rev = 0  # counts every re-upload of the strokes
         self._transform_rows, self._transform_seen = {}, {}  # key of an object -> row of the transform table; row -> matrix written last
         self._transform_data, self._transform_tex = None, None
@@ -119,12 +127,12 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._shadow_box = {}  # key of an object -> (its entries, transform, box in the world) for the extent of the shadow map
         self._surface_ranges = []  # (first vertex, count) per drawing surface of this frame
         self._line_buf = None  # (vbo, vao, capacity) for outlines of the drawing surfaces
-        self._live = (None, None, (0, 0))  # live strokes (running stroke): (ribbon, caps, counts) as above, small
+        self._live = (None, (0, 0))  # live strokes (running stroke): (_Buffers, (segment indices, ends)), small
         # flipbook drawings (Timing) of all frames: own buffer, rebuilt only when drawings change; per frame
         # only the ranges of the current drawings are drawn (a frame change uploads nothing)
-        self._flip_buf = (None, None)  # (ribbon, caps)
+        self._flip_buf = None  # _Buffers
         self._flip_key = None
-        self._flip_ranges = {}  # (plane, frame) -> (first index, indices, first end, ends)
+        self._flip_ranges = {}  # (plane, frame) -> (first segment index, segment indices, first end, ends)
         self._flip_jobs = []  # [(range, opacity)] of this frame
         self._meshes = {}  # id(Geometry) -> _MeshBuffers
         self._flat_buf, self._flat_vao, self._flat_cap = None, None, 0
@@ -145,14 +153,14 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
 
     # --- Visible image ---
     def render(self, fbo, cam, proj, focal, light_eye, meshes, planes, strokes, opacity, min_px=1.0, surfaces=(),
-               view_tan=0.414, infinite=(), xray=None, wire=None, live=(), flip=None):
+               view_tan=0.414, infinite=(), xray=None, wire=None, live=(), flip=None, keep=False, live_only=False):
         """meshes: [(mesh entry of the display lists (geo, xform, id, missing, original), tint_rgba)],
         planes: [(plane (origin, axis_u, axis_v, size_u, size_v, id), fill_rgba, line_rgba, highlighted)]
         (sorted back to front), strokes: [(points, widths, rgba, side, surface ids)], opacity: opacity
         of the meshes, xray: None or opacity of the front layer in X-Ray (hidden: XRAY_BEHIND of it; meshes
         show each of their layers), wire: None or opacity of the wireframe (edges of the meshes added, only in
         X-Ray - then all; opaque meshes without X-Ray stay without edges).
-        proj: projection matrix, focal: pixel scale of the strokes (see RIBBON_VS), light_eye: light source of the
+        proj: projection matrix, focal: pixel scale of the strokes (see RIBBON_GS), light_eye: light source of the
         mesh shading.
 
         surfaces: surfaces with material (dicts, see _upload_surfaces).
@@ -161,12 +169,24 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         flip: flipbook drawings (Timing) as (entries like painting strokes, fingerprint, {group: (first entry,
         count)}, [(group, opacity)]) - own buffer, only the named groups are drawn.
 
+        keep: while drawing - keep the image of the scene without the running stroke (color and depth of the multisample
+        target right before it). live_only: only the running stroke has changed since the last image (the caller
+        knows: update_live) - if the kept image is of the same scene (same lists, camera, size, display), it is
+        copied back and only the running stroke is drawn onto it: the same pixels as a whole image, the cost
+        independent of the scene. Otherwise the whole image as always.
+
         What is in front is decided by the coverage map (surfaces + meshes, _update_occlusion) - not by the order
         in which things were drawn. Order in the image: meshes -> drawing aids behind -> surfaces opaque with material
         (only the frontmost layer) -> drawing aids in front (hide nothing) -> painting -> strokes on top (on
         their surface always, behind it not)."""
         ctx = self.ctx
         w, h = fbo.size
+        vp = proj @ view_matrix(cam)
+        key = self._scene_frame_key((w, h), vp, focal, min_px, strokes, surfaces, meshes, opacity, xray, wire, flip,
+                                    light_eye, planes, infinite)
+        if live_only and key is not None and _same_frame(key, self._scene_key):
+            return self._render_live_only(fbo, vp, focal, min_px, live)
+        self._scene_key = None  # a whole image: what was kept is of another frame
         target = self._msaa_target((w, h))  # Qt provides no MSAA -> own multisample buffer
         target.use()
         ctx.viewport = (0, 0, w, h)
@@ -174,13 +194,13 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._gl.glEnable(GL_MULTISAMPLE)  # Qt's painter turns it off, moderngl does not turn it back on
         self._depth_mask(True)
         target.clear(*theme.rgb(theme.PAPER), 1.0, depth=1.0)
-        vp = proj @ view_matrix(cam)
         self._view = (cam.eye, cam.back, getattr(cam, "ortho", False))
         self._frame_vp, self._frame_size = vp, (w, h)  # for points_visible after the frame
         self._draw_paper((w, h), cam, view_tan)
 
         self._upload_transforms()
         self._upload_surfaces(surfaces)
+        self._upload_strokes(strokes)  # (before the shadow map: it draws the lines from their buffers)
         meshes = self._blockify(meshes, build=not self.shadow_hold)  # imported meshes: one block instead of one per mesh
         self._update_shadow(strokes, meshes)  # light mode: shadow map (only on changes)
         meshes = self._in_view(vp, meshes, (w, h))  # everything after this sees only this camera: do not draw meshes outside
@@ -194,7 +214,6 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._frame_meshes = meshes  # for id_map after the frame
         target.use()
         ctx.viewport = (0, 0, w, h)
-        self._upload_strokes(strokes)
         self._upload_live(live)
         self._upload_flip(flip)
         self._infinite = list(infinite or ())
@@ -267,18 +286,17 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
             self._draw_strokes(vp, (w, h), focal, min_px, part="paint")
             self._gl.glClear(GL_DEPTH_BUFFER_BIT)
         if self._flip_jobs:  # flipbook: per plane the current drawing (onion skin faint in front)
-            ribbon, capbuf = self._flip_buf
             for (f_idx, n_idx, f_cap, n_cap), fade in self._flip_jobs:
                 self._gl.glClear(GL_DEPTH_BUFFER_BIT)
                 self._draw_strokes(vp, (w, h), focal, min_px, fade=fade,
-                                   only=[(ribbon, capbuf, f_idx, n_idx, f_cap, n_cap)])
+                                   only=[(self._flip_buf, f_idx, n_idx, f_cap, n_cap)])
             self._gl.glClear(GL_DEPTH_BUFFER_BIT)
         # Flipbook painting lies on planes, and planes are not in the coverage map: without its depth the strokes after it
         # would lie on top of it wherever they are in space (a drawn house showed through the figure painted on a
         # card in front of it). So the opaque drawings (not the onion skin) write their real depth before the strokes,
         # and the strokes test against it: behind the painting gone, in front of it (or in its plane: their depth lead,
         # STROKE_BIAS) on top.
-        solid = [(ribbon, capbuf, *rng) for rng, fade in self._flip_jobs if fade >= 0.999] if self._flip_jobs else []
+        solid = [(self._flip_buf, *rng) for rng, fade in self._flip_jobs if fade >= 0.999] if self._flip_jobs else []
         if solid:
             target.color_mask = (False, False, False, False)
             target.use()  # moderngl applies the mask only on activation
@@ -287,15 +305,93 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
             target.use()
         # the running stroke on a flipbook plane (a band toward the camera with the depth of its centre line) would
         # sink halfway into the painting of its own slanted plane: it comes on top afterwards, as before
-        flip_ids = {float(g[0]) for g in self._flip_ranges} if solid else set()
-        apart = bool(solid) and any(flip_ids.intersection(float(i) for i in s[4]) for s in live if len(s) > 4)
-        self._draw_strokes(vp, (w, h), focal, min_px, live=not apart)
-        if apart:
-            self._gl.glClear(GL_DEPTH_BUFFER_BIT)
-            self._draw_strokes(vp, (w, h), focal, min_px, live="only")
+        self._flip_solid_ids = {float(g[0]) for g in self._flip_ranges} if solid else set()
+        self._draw_strokes(vp, (w, h), focal, min_px, live=False)
+        if keep and key is not None:  # the scene without the running stroke: kept for the next images while drawing
+            ctx.copy_framebuffer(self._scene_target((w, h)), target)
+            self._scene_key = key
+            target.use()
+        self._draw_live(vp, (w, h), focal, min_px, live)
         ctx.enable_only(moderngl.NOTHING)
         ctx.copy_framebuffer(fbo, target)  # resolve multisample
         fbo.use()
+
+    def _draw_live(self, vp, size, focal, min_px, live):
+        """The running stroke on top of the strokes of the scene (state as after them: depth test, blending, the depth of
+        the strokes). On a flipbook plane it would sink halfway into the painting of its own slanted plane: there it
+        comes on top afterwards (without the depth of the scene)."""
+        ids = self._flip_solid_ids
+        if ids and any(ids.intersection(float(i) for i in s[4]) for s in live if len(s) > 4):
+            self._gl.glClear(GL_DEPTH_BUFFER_BIT)
+        self._draw_strokes(vp, size, focal, min_px, live="only")
+
+    def _render_live_only(self, fbo, vp, focal, min_px, live):
+        """Only the running stroke changed: the kept image of the scene back into the multisample target, the running
+        stroke onto it, resolved into fbo - the same steps as at the end of a whole image (render)."""
+        ctx = self.ctx
+        w, h = fbo.size
+        target = self._msaa_target((w, h))
+        ctx.copy_framebuffer(target, self._scene_fbo)
+        target.use()
+        ctx.viewport = (0, 0, w, h)
+        ctx.scissor = None
+        self._gl.glEnable(GL_MULTISAMPLE)
+        self._upload_live(live)
+        ctx.enable_only(moderngl.DEPTH_TEST | moderngl.BLEND)
+        ctx.blend_func = BLEND_OVER
+        self._depth_mask(True)
+        self._draw_live(vp, (w, h), focal, min_px, live)
+        ctx.enable_only(moderngl.NOTHING)
+        ctx.copy_framebuffer(fbo, target)  # resolve multisample
+        fbo.use()
+        counters.C["bild_nur_strich"] += 1
+
+    def _scene_frame_key(self, size, vp, focal, min_px, strokes, surfaces, meshes, opacity, xray, wire, flip, light_eye,
+                         planes=(), infinite=()):
+        """What the kept image of the scene was made of -> (objects compared by identity, values compared by value):
+        the lists, the transform table and the images of the planes by identity (the viewport keeps them while only the
+        running stroke changes; the key holds them, so an id cannot be reassigned), camera, size and display by value.
+        None when something cannot be compared (then always a whole image)."""
+        try:
+            light = repr(sorted((k, np.asarray(v).tolist()) for k, v in self.light.items())) if self.light else None
+            flip_key = None if not flip else (flip[1], tuple((g, float(a)) for g, a in flip[3]))
+            pics = tuple((a, m.astype("f8").tobytes() if hasattr(m, "astype") else repr(m),
+                          np.asarray(c, float).tobytes(), o) for a, _d, m, c, o in (self.pictures or ()))
+            pl = tuple((getattr(p, "id", None), *(np.asarray(getattr(p, k), float).tobytes() for k in ("origin", "axis_u", "axis_v")),
+                        float(p.size_u), float(p.size_v), tuple(map(float, fill)), tuple(map(float, line)), int(em))
+                       for p, fill, line, em in planes)
+            vals = (size, vp.astype("f8").tobytes(), float(focal), float(min_px), float(opacity), xray, wire, flip_key,
+                    light, np.asarray(light_eye, float).tobytes(), float(self.material_scale), pics, pl, repr(infinite))
+        except Exception:  # noqa: BLE001 - something that cannot be compared: always a whole image
+            return None
+        refs = (strokes, surfaces, meshes, self.transforms, *(d for _a, d, _m, _c, _o in (self.pictures or ())))
+        return refs, vals
+
+    def drop_scene_image(self):
+        """No more drawing in sight (edit, notes): the kept image of the scene gives back its graphics memory (a second
+        multisample target)."""
+        self._scene_key = None
+        if self._scene_fbo is not None:
+            for att in self._scene_fbo.color_attachments:
+                att.release()
+            self._scene_fbo.depth_attachment.release()
+            self._scene_fbo.release()
+            self._scene_fbo, self._scene_size = None, None
+
+    def _scene_target(self, size):
+        """Multisample buffer (color and depth like the target) for the kept image of the scene."""
+        if self._scene_size != size:
+            if self._scene_fbo is not None:
+                for att in self._scene_fbo.color_attachments:
+                    att.release()
+                self._scene_fbo.depth_attachment.release()
+                self._scene_fbo.release()
+            samples = min(self.MSAA_SAMPLES, self.ctx.max_samples)
+            self._scene_fbo = self.ctx.framebuffer(
+                [self.ctx.renderbuffer(size, 4, samples=samples)],
+                self.ctx.depth_renderbuffer(size, samples=samples))
+            self._scene_size = size
+        return self._scene_fbo
 
     def _draw_paper(self, size, cam, view_tan):
         """Drawing paper as background: blotches, fibers, grain on a sphere around the camera

@@ -4,6 +4,7 @@ import moderngl
 import numpy as np
 
 from .. import counters
+from .common import TRANSFORM_LIB
 
 
 SHADOW_SIZE = 4096  # resolution of the shadow map
@@ -18,12 +19,53 @@ SHADOW_LINE_PX = 2.0  # lines cast shadows at this width (pixels of the shadow m
 SHADOW_UNIT = 5  # texture unit of the shadow map
 
 
+# Lines cast shadows as ribbons, laid by the geometry shader from the stroke buffers (render/strokes.py): per segment a
+# ribbon across the sun at the stroke width (min. min_w), extended by half the width at both ends (no gaps at kinks) -
+# thick strokes cast thick shadows. The ribbon lies half the width behind the line (away from the sun, like the back of
+# a tube): this way a thick stroke does not shadow itself.
 SHADOW_LINE_VS = """
 #version 330
-uniform mat4 svp;
+""" + TRANSFORM_LIB + """
 in vec3 in_pos;
+in float in_lage;
+in float in_width;
+out vec3 g_pos;
+out float g_width;
 void main() {
-    gl_Position = svp * vec4(in_pos, 1.0);
+    int row = int(in_lage + 0.5);
+    g_pos = row > 0 ? lage_point(row, in_pos) : in_pos;
+    g_width = row > 0 ? in_width * lage_size(row) : in_width;
+}
+"""
+
+
+SHADOW_LINE_GS = """
+#version 330
+layout(lines_adjacency) in;
+layout(triangle_strip, max_vertices = 4) out;
+uniform mat4 svp;
+uniform vec3 sun;     // direction to the sun (unit)
+uniform float min_w;  // minimum width (a few texels of the map)
+uniform vec3 across;  // across the ribbon where the segment points at the sun
+in vec3 g_pos[];
+in float g_width[];
+void main() {
+    if (g_width[1] < 0.0) return;  // unused segment of a region
+    float ha = max(g_width[1], min_w) * 0.5, hb = max(g_width[2], min_w) * 0.5;
+    vec3 a = g_pos[1] - sun * ha, b = g_pos[2] - sun * hb;
+    vec3 t = b - a;
+    t /= max(length(t), 1e-12);
+    a -= t * ha;
+    b += t * hb;
+    vec3 side = cross(t, sun);
+    float ls = length(side);
+    side = ls > 1e-9 ? side / max(ls, 1e-12) : across;
+    vec3 sa = side * ha, sb = side * hb;
+    gl_Position = svp * vec4(a + sa, 1.0); EmitVertex();
+    gl_Position = svp * vec4(b + sb, 1.0); EmitVertex();
+    gl_Position = svp * vec4(a - sa, 1.0); EmitVertex();
+    gl_Position = svp * vec4(b - sb, 1.0); EmitVertex();
+    EndPrimitive();
 }
 """
 
@@ -33,37 +75,6 @@ SHADOW_LINE_FS = """
 void main() {
 }
 """
-
-
-def shadow_ribbons(lines, sun, min_w, r):
-    """Triangles of the lines for the shadow map: per segment a ribbon across the sun at the stroke width (min. min_w),
-    extended by half the width at both ends (no gaps at kinks) - thick strokes cast thick shadows.
-    The ribbon lies half the width behind the line (away from the sun, like the back of a tube): this way
-    a thick stroke does not shadow itself. lines: [(points, widths)] - per point or one number."""
-    # all lines in one go (before, one by one per line: harbor scene 12.11., 9,000 strokes, ~0.5 s per change with light)
-    sun = np.asarray(sun, float)
-    lines = [(np.asarray(pts, float), w) for pts, w in lines if len(pts) >= 2]
-    if not lines:
-        return np.zeros((0, 3), "f4")
-    counts = np.array([len(pts) for pts, _ in lines])
-    pts = np.concatenate([pts for pts, _ in lines])
-    hw = np.concatenate([np.broadcast_to(np.asarray(w, float), (len(p),)) for p, w in lines])
-    hw = np.maximum(hw, min_w) * 0.5
-    pts = pts - sun * hw[:, None]
-    seg = np.ones(len(pts) - 1, bool)
-    seg[np.cumsum(counts)[:-1] - 1] = False  # no segment between two lines
-    i = np.flatnonzero(seg)
-    a, b, ha, hb = pts[i], pts[i + 1], hw[i, None], hw[i + 1, None]
-    t = b - a
-    lt = np.linalg.norm(t, axis=1, keepdims=True)
-    t = t / np.maximum(lt, 1e-12)
-    a, b = a - t * ha, b + t * hb
-    side = np.cross(t, sun)
-    ln = np.linalg.norm(side, axis=1, keepdims=True)
-    side = np.where(ln > 1e-9, side / np.maximum(ln, 1e-12), r)
-    sa, sb = side * ha, side * hb
-    q = [a - sa, a + sa, b + sb, b - sb]
-    return np.stack([q[0], q[1], q[2], q[0], q[2], q[3]], axis=1).reshape(-1, 3).astype("f4")
 
 
 class ShadowMixin:
@@ -136,39 +147,18 @@ class ShadowMixin:
         fbo.clear(depth=1.0)
         ctx.enable_only(moderngl.DEPTH_TEST)
         svp = common_mod._mat_bytes(self._shadow_vp)
-        # lines as ribbons at their stroke width (across the sun), at least SHADOW_LINE_PX texels wide
-        # (the map is drawn from the sun: its ribbons are built in the world, once per change - not during a drag)
-        size = lambda s: 1.0 if len(s) <= 6 or self._transform_matrix(s[6]) is None else \
-            float(self._transform_data[self._transform_row(s[6]), 3, 0])
-        # per object (the key its entries stand relative to): its ribbons of last time apply as long as its entries
-        # carry the same arrays and its transform, the sun and the width of a texel are the same - a write into one object
-        # builds the ribbons of this object, an object moved those of this object
-        how = (tuple(d), self._shadow_texel * SHADOW_LINE_PX, tuple(r))
-        remembered, self._shadow_groups = getattr(self, "_shadow_groups", {}), {}
-        chunk_parts = []
-        for key, (lines, _paint) in je.items():
-            m = self._transform_matrix(key)
-            hit = remembered.get(key)
-            if not (hit is not None and hit[0] == how and hit[1] is m and hit[2] is lines):
-                counters.C["schatten_objekte"] += 1
-                ents = [e for e in lines if len(e[0]) >= 2]
-                g = size(ents[0]) if ents else 1.0
-                hit = (how, m, lines, shadow_ribbons(
-                    [(self._world_points(e), e[1] if g == 1.0 else np.asarray(e[1], float) * g) for e in ents], d, how[1], r))
-            self._shadow_groups[key] = hit
-            if len(hit[3]):
-                chunk_parts.append(hit[3])
-        if chunk_parts:
-            data = np.concatenate(chunk_parts) if len(chunk_parts) > 1 else chunk_parts[0]
-            if self._shadow_lines is None or data.nbytes > self._shadow_lines[0].size:
-                if self._shadow_lines is not None:
-                    self._shadow_lines[1].release()
-                    self._shadow_lines[0].release()
-                vbo = ctx.buffer(reserve=max(data.nbytes * 2, 1 << 14), dynamic=True)
-                self._shadow_lines = (vbo, ctx.vertex_array(self.shadow_line_prog, [(vbo, "3f", "in_pos")]))
-            self._shadow_lines[0].write(data)
-            self.shadow_line_prog["svp"].write(svp)
-            self._shadow_lines[1].render(moderngl.TRIANGLES, vertices=len(data))
+        # lines as ribbons at their stroke width (across the sun), at least SHADOW_LINE_PX texels wide - from the stroke
+        # buffers of the lines (geometry shader): a write of widths or points casts its shadow without building anything
+        job = self._lines.job()
+        if job is not None:
+            prog = self.shadow_line_prog
+            prog["svp"].write(svp)
+            prog["sun"].value = tuple(float(x) for x in d)
+            prog["min_w"].value = self._shadow_texel * SHADOW_LINE_PX
+            prog["across"].value = tuple(float(x) for x in r)
+            self._transform_uniforms(prog)
+            bufs, f_idx, c_idx, _, _ = job
+            bufs.shadow().render(moderngl.LINES_ADJACENCY, vertices=c_idx, first=f_idx)
         # surfaces
         if self._surfaces:
             prog = self.shadow_surf_prog

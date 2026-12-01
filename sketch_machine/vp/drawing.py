@@ -6,6 +6,17 @@ from ..core import read, model
 
 
 class DrawingMixin:
+    VERIFY_UNDER = False  # tests: _paint_pieces asks the view rays also for the points whose surface was seen when dragging
+
+    def _seen_on(self, point, surface):
+        """While dragging: this point of the running stroke is the hit of a view ray on surface (the id) - when the
+        stroke is put down, _paint_pieces knows the surface under it without asking the ray again."""
+        seen = self.__dict__.get("_under_seen")
+        if seen is None:
+            seen = self._under_seen = {}
+        seen[id(point)] = (point, surface)
+        return point
+
     def set_pen_world_mode(self, on):
         self.pen_world_mode = on
         self._changed()
@@ -145,6 +156,7 @@ class DrawingMixin:
             self._multi_freehand(pos)
         elif not self._draw_ended:
             hit = self._surface_hit(pos)
+            on = self._draw_surface()  # (the surface the point is a hit on)
             if hit is not None:
                 self._exit = None  # back on the active surface: a detour over the edge stays (Z stroke)
             elif self._draw_surface() is not None and self.current:
@@ -156,7 +168,7 @@ class DrawingMixin:
                         last = getattr(self, "_last_hit_pos", None)
                         edge = self._edge_point(last, pos) if last is not None else None
                         self._exit = (len(self.current), edge)
-                    hit = point  # the clicked surface stays active
+                    hit, on = point, other  # the clicked surface stays active
             if hit is None:
                 # stroke ends at the mesh border – single misses (stroke grazes the silhouette,
                 # pick inaccuracy) do not end it, though, only a stretch of END_GAP_PX away from it
@@ -166,7 +178,7 @@ class DrawingMixin:
                     last = getattr(self, "_last_hit_pos", None)
                     edge = self._edge_point(last, pos) if last is not None and self.current else None
                     if edge is not None and np.linalg.norm(edge - self.current[-1]) > 1e-9:
-                        self.current.append(edge)
+                        self.current.append(self._seen_on(edge, self._draw_surface()))
                 elif (pos - self._miss_start).manhattanLength() > END_GAP_PX:
                     if self._lazy_start and self._screen_span(self.current) < 2 * SNAP_PX:
                         # only a corner grazed: discard tiny piece, wait for the proper entry
@@ -178,7 +190,7 @@ class DrawingMixin:
                 self._miss_start = None
                 self._last_hit_pos = QPointF(pos)
                 if np.linalg.norm(hit - self.current[-1]) > 0.001 * self.cam.dist:
-                    self.current.append(hit)
+                    self.current.append(self._seen_on(hit, on))
 
     def _screen_span(self, pts):
         """Length of a drag on screen (pixels)."""
@@ -454,12 +466,15 @@ class DrawingMixin:
                 dist = painting.RAISE * float(np.mean(width)) if len(width) else 1e-3
                 pts = pts + normals * dist  # on a mesh: flat on it, raised a little (once, when painting)
                 data["lift"] = dist
-            else:
-                found = self._surface_net(target)
-                normals = self._surface_normals_at(found[2] if found is not None else None, pts,
-                                                    np.tile(self.cam.back, (n, 1)))
+            else:  # on a surface: only needed if the stroke does not lie on it entirely (paint_stroke asks)
+                def normals(target=target, pts=pts, n=n, transform=transform):
+                    found = self._surface_net(target)
+                    return painting.normals_local(transform, self._surface_normals_at(
+                        found[2] if found is not None else None, pts, np.tile(self.cam.back, (n, 1))))
+            if not callable(normals):
+                normals = painting.normals_local(transform, normals)
             stroke = painting.paint_stroke(o, core.new_id(), transform.local(pts), width / transform.size, fid, data,
-                                     normals=painting.normals_local(transform, normals))
+                                           normals=normals)
             new_items.setdefault(oid, []).append(stroke)
         for oid, strokes in new_items.items():
             core.write(oid, paint=core.objects[oid].paint + tuple(strokes))
@@ -483,6 +498,18 @@ class DrawingMixin:
         px = self._world_per_px((pts - self.cam.eye) @ -self.cam.back)
         under = [target] * len(pts)
         question = [int(i) for i in np.flatnonzero(ok)]
+        # a point that is itself the hit of a ray while dragging (_seen_on) lies on that surface: the same ray again
+        # gives the same answer - it is not asked (on a fine net or among many surfaces the rays cost the most when
+        # putting down). Only the others (a snapped start, the points of a shape) ask.
+        seen = self.__dict__.get("_under_seen") or {}
+        known = {}
+        for i in question:
+            hit = seen.get(id(points[i]))
+            if hit is not None and hit[0] is points[i] and hit[1] is not None:
+                known[i] = hit[1]
+        if not self.VERIFY_UNDER:
+            under = [known.get(i, k) for i, k in enumerate(under)]
+            question = [i for i in question if i not in known]
         for only in ([target], None):  # first only the drawing surface, then everything shown for the remaining points
             if not question:
                 break
@@ -495,6 +522,8 @@ class DrawingMixin:
                 else:
                     rest.append(i)
             question = rest
+        for i, k in known.items():  # tests: the remembered surface is what the ray gives now
+            assert under[i] == k, f"point {i}: seen on {k} while dragging, the ray now gives {under[i]}"
         if all(k == target for k in under):
             return [(points, target)]
         out, start = [], 0

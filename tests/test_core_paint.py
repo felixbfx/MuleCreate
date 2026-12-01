@@ -130,3 +130,40 @@ def test_points_remove_and_delete(h=None):
     o3 = sz3.objects[obj.id]
     br = [ln.id for ln in o3.geo.lines if len(ln.idx) == delete.BRIDGE_POINTS]
     assert br and br[0] in [i for e in o3.surface(fl.id).border for i in (e if isinstance(e, tuple) else (e,))]
+
+
+def test_binding_to_a_fine_grid_is_the_same_with_the_search_tree(h=None):
+    """loft.bind on a grid with many triangles takes its candidates from a search tree over the boxes of the triangles
+    (painting binds every stroke to its surface when it is put down): exactly the same (row, column) and on/off as the
+    full comparison of every point with every triangle - also beside and beyond the border. A stroke that lies on its
+    surface never asks for normals (a function: computed only for a stroke that carries its points)."""
+    from sketch_machine import loft
+    u, v = np.meshgrid(np.linspace(0, 6, 60), np.linspace(0, 3, 30), indexing="ij")
+    g = np.stack([u, 0.3 * np.sin(2 * u) * np.cos(3 * v), v], axis=2)  # wavy, 3422 triangles
+    rng = np.random.default_rng(7)
+    pts = g.reshape(-1, 3)[rng.integers(0, g.shape[0] * g.shape[1], 500)] + rng.normal(0, 0.02, (500, 3))
+    pts = np.vstack([pts, [[-1.0, 0, 1], [7.0, 0.2, 2], [3, 2.0, 1.5]]])  # beyond the border, far above
+    results = []
+    old = loft.BIND_TREE_MIN
+    try:
+        for limit in (10 ** 9, 0):  # full comparison, search tree
+            loft.BIND_TREE_MIN = limit
+            loft._BIND_TRIANGLES.clear()
+            results.append(loft.bind(pts, None, False, 0.01, g=g))
+            results.append(loft.bind(pts, None, False, 0.01, g=g))  # (second time: the remembered triangles)
+    finally:
+        loft.BIND_TREE_MIN = old
+        loft._BIND_TRIANGLES.clear()
+    for uv, on in results[1:]:
+        assert np.array_equal(uv, results[0][0]) and np.array_equal(on, results[0][1]), "bind differs"
+    assert 0 < results[0][1].sum() < len(pts)
+    from tests.test_core import quad
+    sz = Scene()
+    obj, fl, ids = quad(sz, net=False)
+    asked = []
+    s = painting.paint_stroke(obj, sz.new_id(), [[0.5, 0, 0.5], [1.0, 0, 1.0]], 0.03, fid=fl.id,
+                              normals=lambda: asked.append(1) or [[0, 1, 0], [0, 1, 0]])
+    assert s.on_surface is not None and not asked, "a stroke on its surface asked for normals"
+    s = painting.paint_stroke(obj, sz.new_id(), [[5, 0, 5], [6, 0, 5]], 0.03, fid=fl.id,
+                              normals=lambda: asked.append(1) or [[0, 1, 0], [0, 1, 0]])
+    assert s.on_surface is None and asked and s.data["normals"].shape == (2, 3)

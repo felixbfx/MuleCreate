@@ -173,12 +173,28 @@ def outline(fl, geo):
     return out
 
 
+_WORLD_NETS = {}  # id(points of a net relative to its object) -> (those points, transform, the net in the world)
+
+
 def net_world(o, fl, quality=1.0, fine=True):
-    """The net of the surface in the world (points, triangles, uv) or None - derived, once per transform."""
+    """The net of the surface in the world (points, triangles, uv) or None - derived, once per transform: the same
+    net and the same transform give the same arrays, also for the next version of the object (a stroke painted
+    into it changes neither - what is derived from the world net, like the search tree of its normals, stays)."""
     local = net(fl, o.geo, quality, fine)
     if local is None:
         return None
-    return model.derived(o, ("netz_welt", fl.id), (local, o.transform), lambda: (o.transform.world(local[0]), *local[1:]))
+
+    def compute():
+        hit = _WORLD_NETS.get(id(local[0]))
+        if hit is not None and hit[0] is local[0] and hit[1] is o.transform:
+            return hit[2]
+        out = (o.transform.world(local[0]), *local[1:])
+        if len(_WORLD_NETS) >= 256:
+            for k in list(_WORLD_NETS)[:128]:
+                del _WORLD_NETS[k]
+        _WORLD_NETS[id(local[0])] = (local[0], o.transform, out)
+        return out
+    return model.derived(o, ("netz_welt", fl.id), (local, o.transform), compute)
 
 
 def grid_world(o, fl):

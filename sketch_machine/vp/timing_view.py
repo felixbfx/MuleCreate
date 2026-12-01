@@ -348,6 +348,7 @@ class TimingViewMixin:
             if vp._look is not None:
                 vp._apply_look()
             vp._frame_painted = False
+            vp._whole_image = True
             QOpenGLWidget.update(vp)
         self.ws.frame_changed.emit(frame)
         return True

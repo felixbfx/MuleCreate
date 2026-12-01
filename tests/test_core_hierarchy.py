@@ -216,3 +216,29 @@ def test_merge_redirects_all_notes(h=None):
     core.undo()
     assert notes.snapshot(core, 90)["anchors"][1]["obj"] == 2, "Undo"
     return "space, project, shot and Global redirected"
+
+
+def test_width_write_is_not_a_shape(h=None):
+    """Scaling widths (width drag) replaces only the widths: the point table, the form of the lines, the surfaces part and
+    what is derived of the lines (their points relative to the object) stay the same objects; no surface follows up; the
+    parts differ only in widths (only_widths) - the display uploads only widths. Undo puts everything back."""
+    from sketch_machine.core import model, read
+    core = _scene()
+    o = core.objects[1]
+    geo, surfaces = o.geo, o.surfaces  # (the object is written in place: its parts before)
+    before = _snapshot(core)
+    points = {ln.id: read.local(o, ln) for ln in geo.lines}
+    n0 = model.COUNTER["eingaben"]
+    n = gl.widths_scaled(core, [(1, ln.id, np.ones(len(ln.width), bool)) for ln in geo.lines], 2.0, 10.0)
+    core.step()
+    new = core.objects[1]
+    assert n == 4
+    assert new.geo is not geo and new.geo.P is geo.P and new.geo.lines.form() is geo.lines.form()
+    assert new.surfaces is surfaces, "no surface followed up: the surfaces part stays"
+    assert model.COUNTER["eingaben"] == n0, "no input of a surface asked anew"
+    assert model.only_widths(geo, new.geo) and not model.only_widths(geo, _quad(Geo(), [11, 12, 13, 14], z=1.0))
+    for a, b in zip(geo.lines, new.geo.lines):
+        assert np.allclose(b.width, 2 * a.width) and b.idx is a.idx and b.data is a.data
+        assert read.local(new, b) is points[a.id], "the points relative to the object are the same field"
+    core.undo()
+    assert _equal(_snapshot(core), before)

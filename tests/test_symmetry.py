@@ -236,13 +236,39 @@ def test_generator_takes_over_position_and_rotation_of_the_null(h: H):
 
 
 def test_thick_lines_cast_wide_shadows(h: H):
-    from sketch_machine.renderer import shadow_ribbons
-    pts = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 0, 1.0]])
-    sun, r = np.array([0.0, 1, 0]), np.array([1.0, 0, 0])
-    thin = shadow_ribbons([(pts, 0.001)], sun, 0.01, r)
-    thick = shadow_ribbons([(pts, np.array([0.2, 0.2, 0.2]))], sun, 0.01, r)
-    assert np.ptp(thin[:6, 2]) == np.float32(0.01), "thin line: minimum width"
-    assert abs(np.ptp(thick[:6, 2]) - 0.2) < 1e-6, "shadow ribbon as wide as the stroke"
+    """Lines cast shadows as ribbons at their stroke width - laid by the geometry shader from the stroke buffers: a thick
+    line covers a wider strip of the shadow map than a thin one (a thin one at least the minimum width), and a write
+    of widths alone changes the shadow."""
+    from sketch_machine.core import hierarchy
+    h.new_scene()
+    oid = ka.object(h)
+    ka.line(h, oid, line([-1.0, 0.5, 0], [1.0, 0.5, 0], 9))
+    ka.line(h, oid, line([-1.0, 0.0, 0.5], [1.0, 0.0, 0.5], 9))  # (extent of the map: not only the line itself)
+    ka.done(h)
+    h.v.ws.light_on = True
+    h.v._changed()
+
+    def covered():
+        h.v.update()
+        h.grab()
+        r = h.v.renderer
+        assert r._shadow is not None, "light on: shadow map"
+        depth = np.frombuffer(r._shadow[1].read(), "f4")
+        return int((depth < 1.0).sum())
+
+    def widths(w):
+        o = h.sc.core.objects[oid]
+        hierarchy.widths_scaled(h.sc.core, [(oid, ln.id, np.ones(len(ln.width), bool)) for ln in o.geo.lines],
+                                w / float(o.geo.lines[0].width[0]), 1e9)
+        ka.done(h)
+
+    widths(1e-4)
+    thin = covered()
+    widths(0.2)
+    thick = covered()
+    h.v.ws.light_on = False
+    assert thin > 0, "a thin line casts a shadow (minimum width)"
+    assert thick > 4 * thin, f"a thick line casts a wide shadow ({thin} -> {thick} texels)"
 
 
 def test_generator_off_shows_original_uncut(h: H):

@@ -287,3 +287,63 @@ def test_paint_on_mesh_read_flat_and_slightly_lifted(h: H):
     assert s.data.get("lift", 0) > 0 and abs(s.data["lift"] - lift) < 1e-9
     assert np.allclose(s.data["normals"], [0, 1, 0], atol=1e-6), "normal of the mesh, towards the camera"
     assert np.allclose(c.points[:, 1], 0.5 + lift, atol=1e-4), "just above the surface"
+
+
+def _image_bytes(img):
+    from PySide6.QtGui import QImage
+    img = img.convertToFormat(QImage.Format_RGB888)
+    return np.frombuffer(bytes(img.constBits()), np.uint8).reshape(img.height(), img.bytesPerLine())
+
+
+def test_running_stroke_drawn_onto_the_kept_scene_is_the_whole_image(h: H):
+    """While painting, an image that only the running stroke asks for (update_live) copies the kept image of the scene
+    and draws just the stroke onto it (renderer: live_only) - pixel for pixel what a whole image gives: on a surface
+    with other painting and lines, with light, with a stroke that grows (only its new points go up) and on a plane."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtTest import QTest
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from sketch_machine import counters
+    oid, surf, lids = _patch_to_paint(h)
+    _do_paint(h, 1.0)
+    for light in (False, True):
+        h.v.set_light(light)
+        h.grab()
+        pts = [h.scrf([x, 1.8 + 0.4 * np.sin(3 * x), 0]) for x in np.linspace(-1.5, 1.5, 16)]
+        h.move(QPointF(pts[0]))
+        h.v.update_view()
+        QOpenGLWidget.grabFramebuffer(h.v)  # (hovering: the image of the scene is kept)
+        with counters.measure() as got:
+            QTest.mousePress(h.v, Qt.LeftButton, Qt.NoModifier, pts[0].toPoint())
+            touched = QOpenGLWidget.grabFramebuffer(h.v)
+        assert got["bild_nur_strich"] == 1, "touching down draws onto the kept image"
+        assert np.array_equal(_image_bytes(touched), _image_bytes(h.grab())), "touching down: image differs"
+        compared = 0
+        with counters.measure() as got:
+            for k, p in enumerate(pts[1:]):
+                h.move(QPointF(p), Qt.LeftButton)
+                live = QOpenGLWidget.grabFramebuffer(h.v)  # (only update_live asked: the running stroke alone)
+                if k % 5 == 4:
+                    whole = h.grab()  # (grabFramebuffer of the viewport: a whole image)
+                    assert np.array_equal(_image_bytes(live), _image_bytes(whole)), \
+                        f"image of the running stroke differs from the whole image (move {k}, light {light})"
+                    compared += 1
+        QTest.mouseRelease(h.v, Qt.LeftButton, Qt.NoModifier, pts[-1].toPoint())
+        h.pump(0.02)
+        assert compared == 3 and got["bild_nur_strich"] >= 10, f"the running stroke alone: {got['bild_nur_strich']}"
+        assert got["strich_live_anhang"] >= 10, "a growing stroke sends only its new points"
+    h.v.set_light(False)
+    # on a plane: also a line (pen, not painting)
+    h.v._activate(read.planes(h.sc.core)[0].id)
+    h.v.set_paint_mode(False)
+    h.v.set_draw_tool("pen")
+    h.camera([0, 0, 0], 9, [0, 0.8, 0.6])
+    pts = [h.scrf([x, 0, 0.5 * np.cos(2 * x)]) for x in np.linspace(-2, 2, 12)]
+    h.move(QPointF(pts[0]))
+    QTest.mousePress(h.v, Qt.LeftButton, Qt.NoModifier, pts[0].toPoint())
+    QOpenGLWidget.grabFramebuffer(h.v)
+    for p in pts[1:]:
+        h.move(QPointF(p), Qt.LeftButton)
+    live = QOpenGLWidget.grabFramebuffer(h.v)
+    assert np.array_equal(_image_bytes(live), _image_bytes(h.grab())), "line on a plane: image differs"
+    QTest.mouseRelease(h.v, Qt.LeftButton, Qt.NoModifier, pts[-1].toPoint())
+    h.pump(0.02)

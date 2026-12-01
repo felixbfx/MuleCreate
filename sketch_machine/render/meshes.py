@@ -90,16 +90,18 @@ void main() {
 """
 
 
-# --- Mesh block: all imported meshes in one buffer (position included), per point the number of its part ---
-# Per part three texels in the block table: 0 tint (rgba) · 1 (id, drawn, -, -) · 2 (picking number, triangle
-# start high, low, -). Highlighting and hiding change only the table, not the buffer.
+# --- Mesh block: all imported meshes in one buffer (points relative to their mesh), per point the number of its part ---
+# Per part BLOCK_TEXELS texels in the block table: 0 tint (rgba) · 1 (id, drawn, -, -) · 2 (picking number, triangle
+# start high, low, -) · 3, 4, 5 the rows of its placement (3x4 of the 4x4 matrix, local -> world). Highlighting,
+# hiding and moving change only the table, never the buffer: a pure placement change costs the same for any triangle count.
 BLOCK_UNIT = 11  # texture unit of the block table
+BLOCK_TEXELS = 6
 
 
 BLOCK_TAB = """
 uniform sampler2D block_tab;
-vec4 tab(int s, int j) { int k = s * 3 + j; return texelFetch(block_tab, ivec2(k % 1024, k / 1024), 0); }
-"""
+vec4 tab(int s, int j) { int k = s * %d + j; return texelFetch(block_tab, ivec2(k %% 1024, k / 1024), 0); }
+""" % BLOCK_TEXELS
 
 
 BLOCK_VS = """
@@ -115,10 +117,11 @@ flat out int v_slot;
 """ + BLOCK_TAB + """
 void main() {
     v_slot = int(in_slot + 0.5);
-    v_world = in_pos;
+    vec4 p = vec4(in_pos, 1.0);
+    v_world = vec3(dot(tab(v_slot, 3), p), dot(tab(v_slot, 4), p), dot(tab(v_slot, 5), p));  // placement of the part
     v_color = in_color;
     bool shown = vis_col == 2 ? tab(v_slot, 2).x > 0.5 : tab(v_slot, 1).y > 0.5;
-    gl_Position = shown ? mvp * vec4(in_pos, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);  // hidden: outside, discarded
+    gl_Position = shown ? mvp * vec4(v_world, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);  // hidden: outside, discarded
 }
 """
 
@@ -148,7 +151,7 @@ assert "tab(v_slot, 0)" in BLOCK_MESH_FS and "t.x" in BLOCK_PICK_FS and "tab(v_s
 BLOCK_MIN = 64  # from this many imported meshes a block is drawn instead of one per mesh
 
 
-BLOCK_REBUILD = 64  # this many meshes outside the block (new, moved) -> rebuild as soon as nothing is being dragged
+BLOCK_REBUILD = 64  # this many meshes outside the block (new geometry) -> rebuild as soon as nothing is being dragged
 
 
 def _mesh_data(ctx, geo):
@@ -199,13 +202,16 @@ def _box_corners(m):
 
 
 class _MeshBlock:
-    """All (at build time) imported meshes in one buffer: points in world coordinates, per point the number
-    (slot) of its mesh. An entry (block, None) in the renderer's mesh lists stands for all parts in it."""
+    """All (at build time) imported meshes in one buffer: points relative to their mesh, per point the number (slot)
+    of its mesh; where each mesh stands is its matrix in the block table (rows 3-5 of its slot). An entry
+    (block, None) in the renderer's mesh lists stands for all parts in it. A slot belongs to a mesh (display id) with
+    its triangles (geo): moving it changes only its matrix in the table - the buffer is built once per set of
+    geometries, never for a placement."""
 
     def __init__(self, ctx, meshes, progs):
-        self.meshes = list(meshes)
-        self.slot = {id(m): k for k, m in enumerate(self.meshes)}
-        self.baked = [(m.geo, m.xform.tobytes()) for m in self.meshes]
+        self.meshes = list(meshes)  # per slot the display entry whose matrix is in the table
+        self.slot = {m.id: k for k, m in enumerate(self.meshes)}
+        self.geos = [m.geo for m in self.meshes]
         nv = np.array([len(m.geo.vertices) for m in self.meshes], np.int64)
         nt = np.array([m.geo.triangle_count for m in self.meshes], np.int64)
         voff, toff = np.concatenate([[0], np.cumsum(nv)]), np.concatenate([[0], np.cumsum(nt)])
@@ -213,16 +219,17 @@ class _MeshBlock:
         col = np.empty((voff[-1], 3), "f4")
         idx = np.empty((toff[-1], 3), "u4")
         for k, m in enumerate(self.meshes):
-            a = np.asarray(m.xform, float)
-            pos[voff[k]:voff[k + 1]] = m.geo.vertices @ a[:3, :3].T.astype("f4") + a[:3, 3].astype("f4")
+            pos[voff[k]:voff[k + 1]] = m.geo.vertices
             col[voff[k]:voff[k + 1]] = m.geo.colors
             idx[toff[k]:toff[k + 1]] = m.geo.faces + np.uint32(voff[k])
         slot = np.repeat(np.arange(len(self.meshes), dtype="f4"), nv)
-        self.bbox = (pos.min(axis=0).astype(float), pos.max(axis=0).astype(float))  # (as a geometry: geo is self)
+        # per slot the 8 corners of its box relative to it (homogeneous): the block's box in the world follows its matrices
+        self._corners = np.array([[[x, y, z, 1.0] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+                                  for lo, hi in (m.geo.bbox for m in self.meshes)], float).reshape(-1, 8, 4)
         self.triangle_count = int(toff[-1])
-        self.geo = self  # (the mesh lists ask geo.triangle_count)
+        self.geo = self  # (the mesh lists ask geo.triangle_count and geo.bbox)
         self.xform = np.eye(4)
-        self.vis_rev = 0  # counts changes, what is drawn (shadow map)
+        self.vis_rev = 0  # counts changes of what is drawn and where it stands (shadow map)
         self._bufs = [ctx.buffer(pos.tobytes()), ctx.buffer(col.tobytes()), ctx.buffer(slot.tobytes()),
                       ctx.buffer(idx.tobytes())]
         self.vaos = {}
@@ -233,24 +240,42 @@ class _MeshBlock:
             attrs.append((self._bufs[2], "1f", "in_slot"))
             self.vaos[name] = ctx.vertex_array(prog, attrs, index_buffer=self._bufs[3], index_element_size=4)
         n = len(self.meshes)
-        self.table = np.zeros((max(-(-n * 3 // 1024), 1) * 1024, 4), "f4")
-        rows = self.table[:n * 3].reshape(n, 3, 4)
+        self.table = np.zeros((max(-(-n * BLOCK_TEXELS // 1024), 1) * 1024, 4), "f4")
+        rows = self.rows()
         rows[:, 1, 0] = [float(m.id) for m in self.meshes]
         rows[:, 2, 1], rows[:, 2, 2] = toff[:-1] // 65536, toff[:-1] % 65536
+        self._xforms = np.array([np.asarray(m.xform, float) for m in self.meshes]).reshape(n, 4, 4)
+        rows[:, 3:6] = self._xforms[:, :3, :]
+        self._bbox = None
         self.tex = ctx.texture((1024, len(self.table) // 1024), 4, dtype="f4")
         self.tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self._sent = None
 
     def rows(self):
-        return self.table[:len(self.meshes) * 3].reshape(len(self.meshes), 3, 4)
+        return self.table[:len(self.meshes) * BLOCK_TEXELS].reshape(len(self.meshes), BLOCK_TEXELS, 4)
+
+    @property
+    def bbox(self):
+        """(smallest, largest corner) in the world of all parts where they stand now (shadow extent, view test)."""
+        if self._bbox is None:
+            w = np.einsum("nij,nkj->nki", self._xforms, self._corners)[..., :3].reshape(-1, 3)
+            self._bbox = (w.min(axis=0), w.max(axis=0))
+        return self._bbox
 
     def current(self, m):
-        """Slot of m if m sits unchanged in the block (same geometry and matrix), otherwise None."""
-        k = self.slot.get(id(m))
-        if k is None or self.meshes[k] is not m:
+        """Slot of m if its triangles sit in the block (the same mesh with the same geometry), otherwise None. Where
+        it stands now is brought into the table on the way: a moved mesh stays in the block."""
+        k = self.slot.get(m.id)
+        if k is None or self.geos[k] is not m.geo:
             return None
-        geo, xf = self.baked[k]
-        return k if geo is m.geo and xf == m.xform.tobytes() else None
+        if self.meshes[k] is not m:
+            if self.meshes[k].xform is not m.xform and not np.array_equal(self._xforms[k], m.xform):
+                self._xforms[k] = m.xform
+                self.rows()[k, 3:6] = self._xforms[k, :3, :]
+                self._bbox = None
+                self.vis_rev += 1
+            self.meshes[k] = m
+        return k
 
     def bind(self, prog, vis_col):
         if self._sent is None or not np.array_equal(self._sent, self.table):
@@ -284,8 +309,9 @@ class MeshesMixin:
 
     def _blockify(self, meshes, build=True):
         """Mesh list [(mesh, tint)] -> the same list with one entry (block, None) instead of the imported meshes
-        that sit unchanged in the block (tint and visibility into its table). New or moved meshes
-        stay individual until there are BLOCK_REBUILD of them (then rebuild, except build=False: gizmo drag)."""
+        whose triangles sit in the block (tint, visibility and placement into its table - a moved mesh stays in
+        it). Meshes with new geometry stay individual until there are BLOCK_REBUILD of them (then rebuild, except
+        build=False: gizmo drag)."""
         memo = self._block_memo
         if memo is not None and memo[0] is meshes and memo[2] is self._block:
             return memo[1]

@@ -1,4 +1,5 @@
-"""Strokes: ribbon and cap geometry of lines and paint strokes, their buffers and partial upload, and drawing.
+"""Strokes: lines and paint strokes on the graphics card (points, widths apart, segments, ends), their partial upload,
+and drawing - the ribbons are laid by the geometry shader.
 (Part of the renderer: sketch_machine/renderer.py assembles Renderer from these mixins.)"""
 import moderngl
 import numpy as np
@@ -17,25 +18,74 @@ LIGHT_EDGE_GAIN = 0.25  # light edge of the lines: this much lighter than the li
 STROKE_BIAS = 3e-5  # depth lead of the strokes (they lie visibly on surfaces)
 
 
+# Ribbons are laid by the graphics card (GPU widths, 01.12.): per point its shape (place, colour, surfaces, normal, order,
+# row in the transform table, style) and - apart, in its own buffer - its width; per segment four indices (the segment
+# with its neighbours: lines with adjacency). The vertex shader puts each point into the world once, the geometry shader
+# lays the ribbon across the segment, at both ends with the direction of the neighbours (so two segments meet in the
+# same two corners). A write of widths uploads only the width buffer.
 RIBBON_VS = """
 #version 330
 """ + TRANSFORM_LIB + """
+in vec3 in_pos;
+in vec4 in_color;
+in vec4 in_owner;         // drawing surfaces the stroke belongs to (-1 = none)
+in vec3 in_normal;        // paint stroke: surface normal (otherwise 0)
+in float in_layer;        // paint stroke: order 0..1 (newer = higher = on top)
+in float in_lage;         // row of the stroke's object in the Lage table (0: the points are world points)
+in float in_style;        // 1: pencil, 2: brush
+in float in_width;        // (width buffer) stroke width, < 0: unused point (dead regions of a _Track)
+in float in_arc;          // (width buffer) arc length in stroke widths (texture sticks to the stroke)
+out vec3 g_pos;
+out vec3 g_normal;
+out vec4 g_color;
+out vec4 g_owner;
+out float g_width;
+out float g_arc;
+out float g_layer;
+out float g_style;
+void main() {
+    vec3 pos = in_pos, normal = in_normal;
+    float width = in_width;
+    int row = int(in_lage + 0.5);
+    if (row > 0) {  // points relative to the object: its Lage puts them into the world
+        pos = lage_point(row, in_pos);
+        normal = lage_normal(row, in_normal);
+        width = in_width * lage_size(row);
+    }
+    g_pos = pos;
+    g_normal = normal;
+    g_color = in_color;
+    g_owner = in_owner;
+    g_width = width;
+    g_arc = in_arc;
+    g_layer = in_layer;
+    g_style = in_style;
+}
+"""
+
+
+RIBBON_GS = """
+#version 330
+layout(lines_adjacency) in;
+layout(triangle_strip, max_vertices = 4) out;
 uniform mat4 vp;
 uniform vec2 half_vp;   // half framebuffer size in pixels
 uniform float focal;    // 1 / tan(fov/2), orthographic 1 / half image height (w is then 1)
 uniform float min_px;   // minimum width so that distant strokes do not vanish
 uniform float bias;     // pull slightly towards the camera so that strokes on surfaces do not flicker
-in vec3 in_pos;
-in vec3 in_prev;
-in vec3 in_next;
-in float in_width;
-in float in_side;
-in float in_arc;   // arc length in stroke widths (texture sticks to the stroke)
-in vec4 in_color;
 uniform vec3 eye;        // light mode: view direction per point (perspective) ...
 uniform vec3 view_back;  // ... or orthographic
 uniform float ortho;
 uniform vec3 sun_dir;    // direction to the sun
+uniform float paint_real; // paint stroke: 0 = depth by paint order, 1 = its real depth (depth pass before the strokes)
+in vec3 g_pos[];
+in vec3 g_normal[];
+in vec4 g_color[];
+in vec4 g_owner[];
+in float g_width[];
+in float g_arc[];
+in float g_layer[];
+in float g_style[];
 out vec4 v_color;
 out float v_w;
 out float v_side;
@@ -46,51 +96,38 @@ out float v_light;       // > 0: side +1 faces the sun, < 0: side -1; magnitude:
 out vec3 v_wpos;
 out vec3 v_tan;           // stroke direction in space (tube for the occlusion, 0: paint stroke)
 out float v_rad;          // half stroke width in world units (0: flat)
-in vec4 in_owner;         // drawing surfaces the stroke belongs to (-1 = none)
 flat out vec4 v_owner;
-in vec3 in_normal;        // paint stroke: surface normal (otherwise 0)
-in float in_layer;        // paint stroke: order 0..1 (newer = higher = on top)
-in float in_lage;         // row of the stroke's object in the Lage table (0: the points are world points)
-uniform float paint_real; // paint stroke: 0 = depth by paint order, 1 = its real depth (depth pass before the strokes)
-void main() {
-    float layer = in_layer;
-    vec3 pos = in_pos, prev = in_prev, next = in_next, normal = in_normal;
-    float width = in_width;
-    int row = int(in_lage + 0.5);
-    if (row > 0) {  // points relative to the object: its Lage puts them into the world
-        pos = lage_point(row, in_pos);
-        prev = lage_point(row, in_prev);
-        next = lage_point(row, in_next);
-        normal = lage_normal(row, in_normal);
-        width = in_width * lage_size(row);
-    }
+// One corner of the ribbon: point k of the segment (1 or 2) on side -1 or +1; prev/next: its neighbours on the stroke
+// (at an end the point itself) - they give the direction of the stroke there.
+void corner(int k, vec3 prev, vec3 next, float side) {
+    vec3 pos = g_pos[k], normal = g_normal[k];
+    float width = g_width[k], layer = g_layer[k];
     v_wpos = pos;
-    v_owner = in_owner;
-    float brush = step(1.5, abs(in_side));  // brush: side +-2
+    v_owner = g_owner[k];
+    float brush = step(1.5, g_style[k]);  // brush: style 2
     if (length(normal) > 0.5) {
         // Paint stroke: flat in the surface (width across the stroke in the surface plane), becomes narrower under a flat view
         // like paint on paper; depth = paint order (the newest is on top, hiding is handled by the
         // coverage map)
-        float fside = in_side / (1.0 + brush);
         vec3 T = next - prev;
         T = length(T) > 1e-9 ? normalize(T) : vec3(1.0, 0.0, 0.0);
         vec3 B = cross(normalize(normal), T);
         B = length(B) > 1e-6 ? normalize(B) : vec3(0.0, 1.0, 0.0);
-        vec4 cf = vp * vec4(pos + B * fside * width * 0.5, 1.0);
+        vec4 cf = vp * vec4(pos + B * side * width * 0.5, 1.0);
         float wf = max(cf.w, 1e-5);
         gl_Position = vec4(cf.xy, paint_real > 0.5 ? cf.z : (0.9 - 1.8 * layer) * cf.w, cf.w);
-        v_color = in_color;
+        v_color = g_color[k];
         v_w = cf.w;
-        v_side = fside;
-        v_arc = in_arc;
+        v_side = side;
+        v_arc = g_arc[k];
         v_px = max(width * focal * half_vp.y / wf, min_px);
         v_brush = brush;
         v_light = 0.0;  // no painted light edge (lies on the surface); shadow applies
         v_tan = vec3(0.0);
         v_rad = 0.0;
+        EmitVertex();
         return;
     }
-    float side = in_side / (1.0 + brush);
     vec4 c = vp * vec4(pos, 1.0);
     vec4 a = vp * vec4(prev, 1.0);
     vec4 b = vp * vec4(next, 1.0);
@@ -103,10 +140,10 @@ void main() {
     float px = max(width * focal * half_vp.y / w, min_px);
     vec2 s = sc + n * px * 0.5 * side;
     gl_Position = vec4(s / half_vp * w, c.z - bias * w, w);
-    v_color = in_color;
+    v_color = g_color[k];
     v_w = c.w;
     v_side = side;
-    v_arc = in_arc;
+    v_arc = g_arc[k];
     v_px = px;
     v_brush = brush;
     // Cross direction of the stroke in space (perpendicular to stroke and view), sign like the screen side
@@ -125,6 +162,15 @@ void main() {
         if (dot(sb, n) < 0.0) B = -B;
         v_light = dot(B, sun_dir);
     }
+    EmitVertex();
+}
+void main() {
+    if (g_width[1] < 0.0) return;  // unused segment of a region (_Track): nothing
+    corner(1, g_pos[0], g_pos[2], -1.0);
+    corner(1, g_pos[0], g_pos[2], 1.0);
+    corner(2, g_pos[1], g_pos[3], -1.0);
+    corner(2, g_pos[1], g_pos[3], 1.0);
+    EndPrimitive();
 }
 """
 
@@ -518,56 +564,6 @@ def _owner4(ids):
     return ids + [-1.0] * (4 - len(ids))
 
 
-def stroke_buffers(curves, row_of=None):
-    """(vertex data, indices, ends) of the strokes - ribbons and ends from ONE processing of the entries.
-    An entry: (points, widths, rgba[, style, surface ids, (normals, order) or None, key of its object]). With a key
-    the points, widths and normals stand relative to that object (transform table, row_of), otherwise in the world."""
-    arrays = _stroke_arrays(curves, row_of)
-    if arrays is None:
-        return None, None, None
-    return (*ribbon_vertices(curves, arrays), cap_vertices(curves, arrays))
-
-
-def ribbon_vertices(curves, arrays=None, row_of=None):
-    """[(points (N,3), widths (N,), rgba)] -> (vertex data, indices) for camera ribbons.
-    Two vertices per point (left/right), two triangles per segment."""
-    arrays = _stroke_arrays(curves, row_of) if arrays is None else arrays
-    if arrays is None:
-        return None, None
-    pts, widths, colors, counts, styles, owners, normals, layers, rows = arrays
-    last = np.cumsum(counts) - 1
-    first = last - counts + 1
-    # arc length per stroke in stroke widths: coordinate of the pencil grain along the stroke
-    # sum in double precision: the sum runs over ALL strokes - in single precision the grain of a
-    # stroke depended on how many precede it in the buffer (and the partial upload of single strokes would deviate)
-    seg = np.linalg.norm(np.diff(pts.astype("f8"), axis=0), axis=1)
-    seg[last[:-1]] = 0.0  # no jump from the end of one stroke to the next
-    arc = np.concatenate([[0.0], np.cumsum(seg)])
-    arc -= np.repeat(arc[first], counts)
-    arc /= np.maximum(np.repeat(np.add.reduceat(widths, first) / counts, counts), 1e-6)
-    prev = np.roll(pts, 1, axis=0)
-    prev[first] = pts[first]
-    nxt = np.roll(pts, -1, axis=0)
-    nxt[last] = pts[last]
-    n = len(pts)
-    per_point = np.hstack([pts, prev, nxt, widths[:, None]])
-    side = (np.tile(np.array([-1.0, 1.0], dtype="f4"), n) * np.repeat(styles, 2))[:, None]  # brush: ±2
-    verts = np.hstack([np.repeat(per_point, 2, axis=0), side, np.repeat(arc[:, None], 2, axis=0),
-                       np.repeat(colors, 2, axis=0), np.repeat(owners, 2, axis=0), np.repeat(normals, 2, axis=0),
-                       np.repeat(layers[:, None], 2, axis=0), np.repeat(rows[:, None], 2, axis=0)])
-    return np.ascontiguousarray(verts, dtype="f4"), _ribbon_indices(counts)
-
-
-def _ribbon_indices(counts):
-    """Triangle indices of the ribbons of strokes with these point counts (each >= 2): two triangles per segment,
-    two vertices per point - they depend on nothing but the counts."""
-    counts = np.asarray(counts, np.int64)
-    seg = np.ones(int(counts.sum()), bool)
-    seg[np.cumsum(counts) - 1] = False  # no segment from the end of one stroke to the start of the next
-    base = 2 * np.flatnonzero(seg)
-    return np.stack([base, base + 1, base + 2, base + 1, base + 3, base + 2], axis=1).reshape(-1).astype("i4")
-
-
 def _same_layout(a, b):
     """Two stroke entries that take the same place in the buffers: same point count, both painting or both not."""
     return len(a[0]) == len(b[0]) and len(a[1]) == len(b[1]) and \
@@ -594,10 +590,58 @@ def _stroke_same(a, b):
     return True
 
 
-def _only_color(a, b):
-    """Two entries that differ at most in color (a mode change recolors the lines): same
-    points, widths, normals (by identity), same style, same surfaces, same object."""
-    if a[0] is not b[0] or a[1] is not b[1] or len(a) != len(b):
+def stroke_data(curves, row_of=None):
+    """The strokes for the graphics card -> (shape (N, SHAPE_FLOATS), widths (N, 2), arc lengths (N,) float64, segment
+    indices (4 per segment), end indices (2 per stroke)) or None - indices relative to the first point.
+    An entry: (points, widths, rgba[, style, surface ids, (normals, order) or None, key of its object]). With a key
+    the points, widths and normals stand relative to that object (transform table, row_of), otherwise in the world.
+    The arc lengths (in world units of the object, from the start of each stroke) stay with the caller: a write of widths
+    gives the texture coordinate along the stroke anew from them (width_data) without touching the points."""
+    arrays = _stroke_arrays(curves, row_of)
+    if arrays is None:
+        return None
+    pts, widths, colors, counts, styles, owners, normals, layers, rows = arrays
+    last = np.cumsum(counts) - 1
+    first = last - counts + 1
+    # arc length per stroke: coordinate of the pencil grain along the stroke
+    # sum in double precision: the sum runs over ALL strokes - in single precision the grain of a
+    # stroke depended on how many precede it in the buffer (and the partial upload of single strokes would deviate)
+    seg = np.linalg.norm(np.diff(pts.astype("f8"), axis=0), axis=1)
+    seg[last[:-1]] = 0.0  # no jump from the end of one stroke to the next
+    arcl = np.concatenate([[0.0], np.cumsum(seg)])
+    arcl -= np.repeat(arcl[first], counts)
+    shape = np.ascontiguousarray(np.hstack([pts, colors, owners, normals, layers[:, None], rows[:, None], styles[:, None]]),
+                                 dtype="f4")
+    ends = np.stack([first, last], axis=1).reshape(-1).astype("i4")
+    return shape, width_data(widths, arcl, counts), arcl, _segment_indices(counts), ends
+
+
+def width_data(widths, arcl, counts):
+    """Width buffer of strokes: per point (width, arc length in stroke widths - the grain scales with the mean width of its
+    stroke). widths float32 per point, arcl from stroke_data, counts: points per stroke."""
+    first = np.cumsum(counts) - counts
+    arc = arcl / np.maximum(np.repeat(np.add.reduceat(widths, first) / counts, counts), 1e-6)
+    return np.ascontiguousarray(np.stack([widths, arc], axis=1), dtype="f4")
+
+
+def _segment_indices(counts):
+    """Indices of the segments of strokes with these point counts (each >= 2): per segment (point before, point, next
+    point, point after) - at the ends of a stroke the point itself; they depend on nothing but the counts."""
+    counts = np.asarray(counts, np.int64)
+    n = int(counts.sum())
+    last = np.cumsum(counts) - 1
+    is_first, is_last = np.zeros(n, bool), np.zeros(n, bool)
+    is_first[last - counts + 1], is_last[last] = True, True
+    i = np.flatnonzero(~is_last)
+    prev = np.where(is_first[i], i, i - 1)
+    nxt = np.where(is_last[i + 1], i + 1, i + 2)
+    return np.stack([prev, i, i + 1, nxt], axis=1).reshape(-1).astype("i4")
+
+
+def _same_shape(a, b):
+    """Two entries of the same layout that differ at most in color and widths: same points, normals (by identity), same
+    style, same surfaces, same object, same order of the painting."""
+    if a[0] is not b[0] or len(a) != len(b):
         return False
     if len(a) > 3 and a[3] != b[3] or len(a) > 4 and list(a[4]) != list(b[4]) or len(a) > 6 and a[6] != b[6]:
         return False
@@ -608,54 +652,166 @@ def _only_color(a, b):
     return True
 
 
-def cap_vertices(curves, arrays=None, row_of=None):
-    """End points of all strokes as (position, width, rgba) for the round ends."""
-    arrays = _stroke_arrays(curves, row_of) if arrays is None else arrays
-    if arrays is None:
-        return None
-    pts, widths, colors, counts, styles, owners, normals, layers, rows = arrays
-    last = np.cumsum(counts) - 1
-    ends = np.stack([last - counts + 1, last], axis=1).reshape(-1)
-    return np.ascontiguousarray(np.hstack([pts[ends], widths[ends, None], colors[ends], owners[ends],
-                                           styles[ends, None], normals[ends], layers[ends, None], rows[ends, None]]),
-                                dtype="f4")
-
-
 def _air(n, k=1):
     """Room of a region for n units, with air to grow (a line more, a point more): an object that changes keeps its
-    place. k: the room is a multiple of k (indices: whole triangles)."""
+    place. k: the room is a multiple of k (indices: whole segments)."""
     if not n:
         return 0
     m = n + n // 4 + 8
     return -(-m // k) * k
 
 
+def _spans(ranges, gap=256):
+    """[(a, e)] in ascending order -> joined where the gap is small (one write instead of many)."""
+    out = []
+    for a, e in ranges:
+        if out and a - out[-1][1] <= gap:
+            out[-1][1] = e
+        else:
+            out.append([a, e])
+    return out
+
+
+class _Buffers:
+    """Strokes on the graphics card: per point its shape (SHAPE_FMT) and, in a buffer of its own, its width (WIDTH_FMT);
+    the segments (4 indices each, lines with adjacency: the geometry shader lays the ribbon) and the ends (2 per stroke,
+    drawn as round points) as index buffers into the same points. Room for n_pts points, n_seg segment indices and n_end
+    end indices."""
+
+    def __init__(self, renderer, n_pts, n_seg, n_end):
+        ctx = renderer.ctx
+        self.r = renderer
+        self.n_pts, self.n_seg, self.n_end = n_pts, n_seg, n_end
+        self.pts = ctx.buffer(reserve=max(n_pts, 1) * common_mod.SHAPE_FLOATS * 4, dynamic=True)
+        self.wid = ctx.buffer(reserve=max(n_pts, 1) * common_mod.WIDTH_FLOATS * 4, dynamic=True)
+        self.seg = ctx.buffer(reserve=max(n_seg, 1) * 4, dynamic=True)
+        self.end = ctx.buffer(reserve=max(n_end, 1) * 4, dynamic=True)
+        self.ribbon = ctx.vertex_array(renderer.ribbon_prog, [(self.pts, *common_mod.SHAPE_FMT),
+                                                              (self.wid, *common_mod.WIDTH_FMT)],
+                                       index_buffer=self.seg, index_element_size=4)
+        self.caps = ctx.vertex_array(renderer.cap_prog, [(self.pts, *common_mod.SHAPE_FMT), (self.wid, "1f 4x", "in_width")],
+                                     index_buffer=self.end, index_element_size=4)
+        self._shadow = None
+
+    def shadow(self):
+        """The segments for the shadow map (lines cast shadows, render/shadow.py): place, row, width."""
+        if self._shadow is None:
+            self._shadow = self.r.ctx.vertex_array(self.r.shadow_line_prog, [
+                (self.pts, common_mod.SHAPE_POS_LAGE, "in_pos", "in_lage"), (self.wid, "1f 4x", "in_width")],
+                index_buffer=self.seg, index_element_size=4)
+        return self._shadow
+
+    def write(self, shape, wid, seg, ends):
+        """Fill from the start (live strokes, flipbook)."""
+        self.pts.write(shape)
+        self.wid.write(wid)
+        self.seg.write(seg)
+        self.end.write(ends)
+
+    def release(self):
+        for res in (self.ribbon, self.caps, self._shadow, self.pts, self.wid, self.seg, self.end):
+            if res is not None:
+                res.release()
+
+
+class _LiveTail:
+    """What went up of the live strokes (_upload_live), so that a growing stroke sends only its new points: the
+    entries without their points, the point counts, the points, the arc lengths over all strokes from the start
+    (float64, before each stroke's own start is subtracted - as in stroke_data) and the widths per point."""
+
+    def __init__(self, live, data, bufs):
+        self.meta = [_live_meta(e) for e in live]
+        self.counts = [len(e[0]) for e in live]
+        n = len(data[0])
+        self.pts = np.array(data[0][:, :3])
+        pts = self.pts.astype("f8")
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        last = np.cumsum(self.counts) - 1
+        seg[last[:-1]] = 0.0
+        self.arcg = np.concatenate([[0.0], np.cumsum(seg)])
+        self.bufs = bufs
+        assert len(self.arcg) == n
+
+    def grow(self, live, bufs):
+        """The same entries, only the last one longer: new points up -> (segment indices, ends) or None."""
+        if bufs is not self.bufs or len(live) != len(self.counts) or any(m is None for m in self.meta):
+            return None
+        if [_live_meta(e) for e in live] != self.meta:
+            return None
+        counts = [len(e[0]) for e in live]
+        if counts[:-1] != self.counts[:-1] or counts[-1] < self.counts[-1]:
+            return None
+        n_old, n = len(self.pts), sum(counts)
+        if n > bufs.n_pts or 4 * (n - len(counts)) > bufs.n_seg:
+            return None
+        k = self.counts[-1]  # points the last stroke had
+        last = np.asarray(live[-1][0], "f4").reshape(-1, 3)
+        if not np.array_equal(last[:k], self.pts[n_old - k:]) or (len(live) > 1 and not np.array_equal(
+                np.concatenate([np.asarray(e[0], "f4").reshape(-1, 3) for e in live[:-1]]), self.pts[:n_old - k])):
+            return None
+        new = last[k:]
+        if len(new):
+            # shape of the new points (per point, independent of its neighbours): as stroke_data, with the point
+            # before them so that the entry has two points
+            e = live[-1]
+            shape = stroke_data([(last[k - 1:], np.zeros(len(new) + 1, "f4"), *e[2:])])[0][1:]
+            bufs.pts.write(shape, offset=n_old * common_mod.SHAPE_FLOATS * 4)
+            seg = np.linalg.norm(np.diff(last[k - 1:].astype("f8"), axis=0), axis=1)
+            # (cumsum adds one after the other: from the last sum on it gives exactly what the sum over all gives)
+            self.arcg = np.concatenate([self.arcg, np.cumsum(np.concatenate([self.arcg[-1:], seg]))[1:]])
+            self.pts = np.concatenate([self.pts, new])
+            self.counts = counts
+            segs = _segment_indices(np.asarray(counts))
+            first = 4 * (n_old - len(counts) - 1)  # from the old last segment of the stroke on (its successor changed)
+            bufs.seg.write(segs[first:], offset=first * 4)
+        else:
+            segs = _segment_indices(np.asarray(counts))
+        cnt = np.asarray(counts, np.int64)
+        lastp = np.cumsum(cnt) - 1
+        firstp = lastp - cnt + 1
+        arcl = self.arcg - np.repeat(self.arcg[firstp], cnt)
+        widths = np.concatenate([_fit(np.asarray(e[1], dtype="f4"), len(e[0])) for e in live])
+        bufs.wid.write(width_data(widths, arcl, cnt))
+        ends = np.stack([firstp, lastp], axis=1).reshape(-1).astype("i4")
+        bufs.end.write(ends)
+        return len(segs), len(ends)
+
+
+def _live_meta(e):
+    """An entry of the live strokes without its points and widths - None if it carries more (normals, an object):
+    then it is always processed anew."""
+    if len(e) > 5:
+        return None
+    return (tuple(float(x) for x in e[2]), float(e[3]) if len(e) > 3 else 1.0, tuple(e[4]) if len(e) > 4 else ())
+
+
 class _Range:
-    """The region of one object in a _Spur: its entries as uploaded, where each entry begins (vertices, ends, relative
-    to the region), its processed data and its place (first unit and room) in the three buffers."""
-    __slots__ = ("ents", "at", "cap_at", "verts", "idx", "caps", "v0", "vn", "i0", "inn", "c0", "cn")
+    """The region of one object in a _Track: its entries as uploaded, where each entry begins (points, relative to the
+    region), its processed data (shape, widths, arc lengths, segment and end indices relative to the region) and its
+    place (first unit and room) in the buffers: points (shape and width buffer alike), segment indices, end indices."""
+    __slots__ = ("ents", "at", "shape", "wid", "arcl", "seg", "ends", "v0", "vn", "i0", "inn", "e0", "en")
 
 
 class _Track:
-    """Strokes on the graphics card, a fixed region per object (PLAN_2, target picture: display): vertices of the ribbons,
-    their triangles (indices) and the round ends, each with air. An object with other entries writes only its region:
-    the same layout (the same point counts - every mouse movement of a drag) only the entries that are others; another
-    layout mostly fits into the air, otherwise the object gets a new region at the end (the old one is dead). Unused
-    indices are degenerate triangles (all three on the first vertex of the region), unused ends dead points (width -1).
-    One draw call draws the whole track. Only when the buffers are too small or more than half is dead, everything is
-    laid anew into new buffers - from the arrays of the regions, nothing is processed again."""
+    """Strokes on the graphics card, a fixed region per object (PLAN_2, target picture: display): points, segments and
+    ends, each with air. An object with other entries writes only its region: the same layout (the same point counts -
+    every mouse movement of a drag) only the entries that are others, and of these only what is other - the width buffer
+    for a write of widths, the colour for a change of mode, both buffers when the points moved; another layout mostly
+    fits into the air, otherwise the object gets a new region at the end (the old one is dead). Point 0 of the buffers is
+    dead (width -1): unused segment and end indices name it, the shaders draw nothing for it. One draw call draws the
+    whole track. Only when the buffers are too small or more than half is dead, everything is laid anew into new
+    buffers - from the arrays of the regions, nothing is processed again."""
 
     def __init__(self, renderer):
         self.r = renderer
-        self.ranges = {}  # key of the object -> _Bereich
-        self.ribbon = self.capbuf = None  # (vbo, ibo, vao), (vbo, vao) - as _draw_strokes takes them
-        self.v_end = self.i_end = self.c_end = 0  # used up to here
-        self.v_cap = self.i_cap = self.c_cap = 0  # room of the buffers
-        self.tot = 0  # vertex room in dead regions
+        self.ranges = {}  # key of the object -> _Range
+        self.bufs = None  # _Buffers
+        self.v_end = self.i_end = self.e_end = 0  # used up to here
+        self.tot = 0  # point room in dead regions
 
     def empty(self):
-        for res in (self.ribbon or ()) + (self.capbuf or ()):
-            res.release()
+        if self.bufs is not None:
+            self.bufs.release()
         self.__init__(self.r)
 
     def set(self, key, ents):
@@ -663,13 +819,34 @@ class _Track:
         b = self.ranges.get(key)
         if b is not None and b.ents is ents:
             return 0, False
-        if b is not None and len(b.ents) == len(ents) and all(x is y or _same_layout(x, y) for x, y in zip(b.ents, ents)):
-            changed = [k for k, (x, y) in enumerate(zip(b.ents, ents)) if x is not y and not _stroke_same(x, y)]
-            geo = any(b.ents[k][0] is not ents[k][0] or b.ents[k][1] is not ents[k][1] for k in changed)
-            old, b.ents = b.ents, ents
-            if changed:
-                self._patch(b, changed, old)
-            return len(changed), geo
+        if b is not None and len(b.ents) == len(ents):
+            # same layout (the same point counts): per entry what is other - in one pass
+            full, widths, colors, n, geo = [], [], [], 0, False
+            for k, (x, y) in enumerate(zip(b.ents, ents)):
+                if x is y:
+                    continue
+                if not _same_layout(x, y):
+                    break
+                if _same_shape(x, y):
+                    w, c = x[1] is not y[1], tuple(x[2]) != tuple(y[2])
+                    if not (w or c):
+                        continue
+                    if len(y[0]) >= 2:
+                        if w:
+                            widths.append(k)
+                        if c:
+                            colors.append(k)
+                else:
+                    w = x[1] is not y[1]
+                    if len(y[0]) >= 2:
+                        full.append(k)
+                n += 1
+                geo = geo or w or x[0] is not y[0]
+            else:
+                b.ents = ents
+                if full or widths or colors:
+                    self._patch(b, full, widths, colors)
+                return n, geo
         if b is None and not ents:
             return 0, False
         self._new(key, b, ents)
@@ -680,146 +857,153 @@ class _Track:
         if b is not None:
             self._kill(b)
 
-    def _patch(self, b, changed, old):
-        """Same layout: process only the entries changed and write them into their place. An entry whose only change
-        is its color (a change of mode recolors the lines) gets only its color written - its ribbon stays as it is."""
-        todo = [k for k in changed if len(b.ents[k][0]) >= 2]
-        if not todo:
-            return
-        color = {k for k in todo if _only_color(old[k], b.ents[k])}
-        full = [k for k in todo if k not in color]
+    def _patch(self, b, full, widths, colors):
+        """Same layout: write only what changed into the place of the entries - those with other points (or style,
+        surfaces, normals, order: full) anew in both buffers; those with only other widths (a width drag) only their
+        widths; those with another color (a change of mode recolors the lines) only their color."""
+        ents = b.ents
+        span = lambda k: (int(b.at[k]), int(b.at[k + 1]))
+        shape_w, wid_w = [], []  # ranges (relative to the region) to write into the shape / width buffer
         if full:
-            new_v, _, new_c = stroke_buffers([b.ents[k] for k in full], self.r._transform_row)
-            v_at = c_at = 0
+            shape, wid, arcl, _, _ = stroke_data([ents[k] for k in full], self.r._transform_row)
+            at = 0
             for k in full:
-                a, e, ca = int(b.at[k]), int(b.at[k + 1]), int(b.cap_at[k])
-                b.verts[a:e] = new_v[v_at:v_at + (e - a)]
-                b.caps[ca:ca + 2] = new_c[c_at:c_at + 2]
-                v_at, c_at = v_at + e - a, c_at + 2
-        for k in color:
-            c = np.asarray(b.ents[k][2], "f4")
-            a, e, ca = int(b.at[k]), int(b.at[k + 1]), int(b.cap_at[k])
-            b.verts[a:e, common_mod.RIBBON_COLOR] = c
-            b.caps[ca:ca + 2, common_mod.CAP_COLOR] = c
-        spans = []
-        for k in todo:  # (in the order of the region)
-            a, e, ca = int(b.at[k]), int(b.at[k + 1]), int(b.cap_at[k])
-            if spans and a - spans[-1][1] <= 256:  # small gap: along with it instead of another write
-                spans[-1][1], spans[-1][3] = e, ca + 2
+                a, e = span(k)
+                b.shape[a:e], b.wid[a:e], b.arcl[a:e] = shape[at:at + e - a], wid[at:at + e - a], arcl[at:at + e - a]
+                at += e - a
+                shape_w.append((a, e))
+            wid_w += shape_w
+        if widths:
+            counters.C["strich_breite"] += len(widths)
+            spans = [span(k) for k in widths]
+            new = width_data(np.concatenate([_fit(np.asarray(ents[k][1], dtype="f4"), e - a) for k, (a, e) in zip(widths, spans)]),
+                             np.concatenate([b.arcl[a:e] for a, e in spans]), np.array([e - a for a, e in spans]))
+            if spans[-1][1] - spans[0][0] == len(new):  # (contiguous: all entries of the region - a width drag of all)
+                b.wid[spans[0][0]:spans[-1][1]] = new
             else:
-                spans.append([a, e, ca, ca + 2])
-        for a, e, ca, ce in spans:
-            self.ribbon[0].write(b.verts[a:e], offset=(b.v0 + a) * common_mod.RIBBON_FLOATS * 4)
-            self.capbuf[0].write(b.caps[ca:ce], offset=(b.c0 + ca) * common_mod.CAP_FLOATS * 4)
+                at = 0
+                for a, e in spans:
+                    b.wid[a:e] = new[at:at + e - a]
+                    at += e - a
+            wid_w += spans
+        for k in colors:
+            a, e = span(k)
+            b.shape[a:e, common_mod.SHAPE_COLOR] = np.asarray(ents[k][2], "f4")
+            shape_w.append((a, e))
+        for a, e in _spans(sorted(shape_w)):
+            self.bufs.pts.write(b.shape[a:e], offset=(b.v0 + a) * common_mod.SHAPE_FLOATS * 4)
+        for a, e in _spans(sorted(wid_w)):
+            self.bufs.wid.write(b.wid[a:e], offset=(b.v0 + a) * common_mod.WIDTH_FLOATS * 4)
 
     def _new(self, key, b, ents):
         """Another layout: process all entries of the object; into its region if they fit, otherwise a new one."""
-        verts, idx, caps = stroke_buffers(ents, self.r._transform_row) if ents else (None, None, None)
+        data = stroke_data(ents, self.r._transform_row) if ents else None
         nb = _Range()
         nb.ents = ents
         n = np.array([len(e[0]) if len(e[0]) >= 2 else 0 for e in ents], np.int64)
-        nb.at = np.concatenate([[0], np.cumsum(2 * n)])
-        nb.cap_at = np.concatenate([[0], np.cumsum(2 * (n > 0))])
-        nb.verts = verts if verts is not None else np.zeros((0, common_mod.RIBBON_FLOATS), "f4")
-        nb.idx = idx if idx is not None else np.zeros(0, "i4")
-        nb.caps = caps if caps is not None else np.zeros((0, common_mod.CAP_FLOATS), "f4")
-        if b is not None and len(nb.verts) <= b.vn and len(nb.idx) <= b.inn and len(nb.caps) <= b.cn:
-            nb.v0, nb.vn, nb.i0, nb.inn, nb.c0, nb.cn = b.v0, b.vn, b.i0, b.inn, b.c0, b.cn
+        nb.at = np.concatenate([[0], np.cumsum(n)])
+        if data is None:
+            data = (np.zeros((0, common_mod.SHAPE_FLOATS), "f4"), np.zeros((0, common_mod.WIDTH_FLOATS), "f4"),
+                    np.zeros(0), np.zeros(0, "i4"), np.zeros(0, "i4"))
+        nb.shape, nb.wid, nb.arcl, nb.seg, nb.ends = data
+        if b is not None and len(nb.shape) <= b.vn and len(nb.seg) <= b.inn and len(nb.ends) <= b.en:
+            nb.v0, nb.vn, nb.i0, nb.inn, nb.e0, nb.en = b.v0, b.vn, b.i0, b.inn, b.e0, b.en
             self.ranges[key] = nb
             self._write(nb)
             return
         if b is not None:
             self._kill(b)
-        nb.vn, nb.inn, nb.cn = _air(len(nb.verts)), _air(len(nb.idx), 3), _air(len(nb.caps))
+        nb.vn, nb.inn, nb.en = _air(len(nb.shape)), _air(len(nb.seg), 4), _air(len(nb.ends))
         self.ranges[key] = nb
-        if self.ribbon is None or self.v_end + nb.vn > self.v_cap or self.i_end + nb.inn > self.i_cap \
-                or self.c_end + nb.cn > self.c_cap or (self.tot > 65536 and 2 * self.tot > self.v_end):
+        bufs = self.bufs
+        if bufs is None or self.v_end + nb.vn > bufs.n_pts or self.i_end + nb.inn > bufs.n_seg \
+                or self.e_end + nb.en > bufs.n_end or (self.tot > 65536 and 2 * self.tot > self.v_end):
             self._new_place()
             return
-        nb.v0, nb.i0, nb.c0 = self.v_end, self.i_end, self.c_end
-        self.v_end, self.i_end, self.c_end = self.v_end + nb.vn, self.i_end + nb.inn, self.c_end + nb.cn
+        nb.v0, nb.i0, nb.e0 = self.v_end, self.i_end, self.e_end
+        self.v_end, self.i_end, self.e_end = self.v_end + nb.vn, self.i_end + nb.inn, self.e_end + nb.en
         self._write(nb)
 
-    def _data(self, b):
-        """The three blocks of a region at its place: vertices, indices (absolute, the rest degenerate), ends (the rest dead)."""
-        idx = np.full(b.inn, b.v0, "i4")
-        idx[:len(b.idx)] = b.idx + b.v0
-        caps = np.tile(common_mod._DEAD_END, (b.cn, 1))
-        caps[:len(b.caps)] = b.caps
-        return idx, caps
+    @staticmethod
+    def _indices(b):
+        """Segment and end indices of a region at its place: absolute, the rest names the dead point 0."""
+        seg = np.zeros(b.inn, "i4")
+        seg[:len(b.seg)] = b.seg + b.v0
+        ends = np.zeros(b.en, "i4")
+        ends[:len(b.ends)] = b.ends + b.v0
+        return seg, ends
 
     def _write(self, b):
-        idx, caps = self._data(b)
-        if len(b.verts):
-            self.ribbon[0].write(b.verts, offset=b.v0 * common_mod.RIBBON_FLOATS * 4)
+        seg, ends = self._indices(b)
+        if len(b.shape):
+            self.bufs.pts.write(b.shape, offset=b.v0 * common_mod.SHAPE_FLOATS * 4)
+            self.bufs.wid.write(b.wid, offset=b.v0 * common_mod.WIDTH_FLOATS * 4)
         if b.inn:
-            self.ribbon[1].write(idx, offset=b.i0 * 4)
-        if b.cn:
-            self.capbuf[0].write(caps, offset=b.c0 * common_mod.CAP_FLOATS * 4)
+            self.bufs.seg.write(seg, offset=b.i0 * 4)
+        if b.en:
+            self.bufs.end.write(ends, offset=b.e0 * 4)
 
     def _kill(self, b):
-        """The region of an object that has another one now (or is gone): its triangles degenerate, its ends dead."""
+        """The region of an object that has another one now (or is gone): its segments and ends name the dead point."""
         self.tot += b.vn
-        if self.ribbon is None:
+        if self.bufs is None:
             return
         if b.inn:
-            self.ribbon[1].write(np.full(b.inn, b.v0, "i4"), offset=b.i0 * 4)
-        if b.cn:
-            self.capbuf[0].write(np.tile(common_mod._DEAD_END, (b.cn, 1)), offset=b.c0 * common_mod.CAP_FLOATS * 4)
+            self.bufs.seg.write(np.zeros(b.inn, "i4"), offset=b.i0 * 4)
+        if b.en:
+            self.bufs.end.write(np.zeros(b.en, "i4"), offset=b.e0 * 4)
 
     def _new_place(self):
         """All regions one after the other into new buffers (twice the room used): growing, or too much dead."""
-        ctx, r = self.r.ctx, self.r
-        for res in (self.ribbon or ()) + (self.capbuf or ()):
-            res.release()
+        if self.bufs is not None:
+            self.bufs.release()
         bs = list(self.ranges.values())
-        v0 = i0 = c0 = 0
+        v0, i0, e0 = 1, 0, 0  # (point 0: the dead one)
         for b in bs:
-            b.v0, b.i0, b.c0 = v0, i0, c0
-            v0, i0, c0 = v0 + b.vn, i0 + b.inn, c0 + b.cn
-        self.v_end, self.i_end, self.c_end, self.tot = v0, i0, c0, 0
-        self.v_cap, self.i_cap, self.c_cap = max(2 * v0, 4096), max(2 * i0, 8192), max(2 * c0, 1024)
-        vbo = ctx.buffer(reserve=self.v_cap * common_mod.RIBBON_FLOATS * 4, dynamic=True)
-        ibo = ctx.buffer(reserve=self.i_cap * 4, dynamic=True)
-        cbo = ctx.buffer(reserve=self.c_cap * common_mod.CAP_FLOATS * 4, dynamic=True)
-        self.ribbon = (vbo, ibo, ctx.vertex_array(r.ribbon_prog, [(vbo, *common_mod.RIBBON_FMT)], index_buffer=ibo,
-                                                  index_element_size=4))
-        self.capbuf = (cbo, ctx.vertex_array(r.cap_prog, [(cbo, *common_mod.CAP_FMT)]))
-        if not bs:
-            return
-        verts = np.zeros((v0, common_mod.RIBBON_FLOATS), "f4")
-        idx = np.empty(i0, "i4")
-        caps = np.empty((c0, common_mod.CAP_FLOATS), "f4")
+            b.v0, b.i0, b.e0 = v0, i0, e0
+            v0, i0, e0 = v0 + b.vn, i0 + b.inn, e0 + b.en
+        self.v_end, self.i_end, self.e_end, self.tot = v0, i0, e0, 0
+        self.bufs = _Buffers(self.r, max(2 * v0, 4096), max(2 * i0, 8192), max(2 * e0, 1024))
+        shape = np.zeros((v0, common_mod.SHAPE_FLOATS), "f4")
+        wid = np.zeros((v0, common_mod.WIDTH_FLOATS), "f4")
+        wid[0, 0] = -1.0  # the dead point
+        seg = np.zeros(i0, "i4")
+        ends = np.zeros(e0, "i4")
         for b in bs:
-            verts[b.v0:b.v0 + len(b.verts)] = b.verts
-            idx[b.i0:b.i0 + b.inn], caps[b.c0:b.c0 + b.cn] = self._data(b)
-        vbo.write(verts)
-        ibo.write(idx)
-        cbo.write(caps)
+            shape[b.v0:b.v0 + len(b.shape)], wid[b.v0:b.v0 + len(b.wid)] = b.shape, b.wid
+            seg[b.i0:b.i0 + b.inn], ends[b.e0:b.e0 + b.en] = self._indices(b)
+        self.bufs.write(shape, wid, seg, ends)
         counters.C["strich_neu_gelegt"] += 1
 
     def job(self):
-        """(ribbon, ends, first index, indices, first end, ends) for _draw_strokes - the whole track, or None."""
-        return (self.ribbon, self.capbuf, 0, self.i_end, 0, self.c_end) if self.ribbon is not None and self.i_end else None
+        """(buffers, first segment index, segment indices, first end, ends) for _draw_strokes - the whole track, or
+        None."""
+        return (self.bufs, 0, self.i_end, 0, self.e_end) if self.bufs is not None and self.i_end else None
 
     def check(self):
         """Test check mode: every region holds what the full processing of its entries gives, the graphics card
         holds the regions."""
         same = lambda x, y: x.shape == y.shape and np.allclose(x, y, rtol=1e-5, atol=1e-5)  # arc length: rounding
+        read = lambda buf, n, at, k, dtype: np.frombuffer(buf.read(size=n * k * 4, offset=at * k * 4), dtype)
         for key, b in self.ranges.items():
-            verts, idx, caps = stroke_buffers(b.ents, self.r._transform_row) if b.ents else (None, None, None)
-            if verts is None:
-                assert not len(b.verts) and not len(b.caps), f"strokes of {key}: region holds data of no stroke"
+            data = stroke_data(b.ents, self.r._transform_row) if b.ents else None
+            if data is None:
+                assert not len(b.shape) and not len(b.ends), f"strokes of {key}: region holds data of no stroke"
                 continue
-            assert same(verts, b.verts), f"strokes of {key}: partial upload differs"
-            assert same(caps, b.caps) and np.array_equal(idx, b.idx), f"stroke ends/indices of {key} differ"
-            gpu = np.frombuffer(self.ribbon[0].read(size=b.verts.nbytes, offset=b.v0 * common_mod.RIBBON_FLOATS * 4), "f4")
-            assert np.array_equal(gpu.reshape(b.verts.shape), b.verts), f"GPU buffer of the strokes of {key} differs"
-            want_idx, want_caps = self._data(b)
-            gpu = np.frombuffer(self.ribbon[1].read(size=want_idx.nbytes, offset=b.i0 * 4), "i4")
-            assert np.array_equal(gpu, want_idx), f"GPU indices of the strokes of {key} differ"
-            gpu = np.frombuffer(self.capbuf[0].read(size=want_caps.nbytes, offset=b.c0 * common_mod.CAP_FLOATS * 4), "f4")
-            assert np.array_equal(gpu.reshape(want_caps.shape), want_caps), f"GPU ends of the strokes of {key} differ"
+            shape, wid, arcl, seg, ends = data
+            assert np.array_equal(shape, b.shape), f"strokes of {key}: partial upload differs (shape)"
+            assert same(wid, b.wid) and same(arcl, b.arcl), f"strokes of {key}: partial upload differs (widths)"
+            assert np.array_equal(seg, b.seg) and np.array_equal(ends, b.ends), f"segments/ends of {key} differ"
+            n = len(b.shape)
+            gpu = read(self.bufs.pts, n, b.v0, common_mod.SHAPE_FLOATS, "f4").reshape(b.shape.shape)
+            assert np.array_equal(gpu, b.shape), f"GPU shape buffer of the strokes of {key} differs"
+            gpu = read(self.bufs.wid, n, b.v0, common_mod.WIDTH_FLOATS, "f4").reshape(b.wid.shape)
+            assert np.array_equal(gpu, b.wid), f"GPU width buffer of the strokes of {key} differs"
+            want_seg, want_ends = self._indices(b)
+            assert np.array_equal(read(self.bufs.seg, b.inn, b.i0, 1, "i4"), want_seg), f"GPU segments of {key} differ"
+            assert np.array_equal(read(self.bufs.end, b.en, b.e0, 1, "i4"), want_ends), f"GPU ends of {key} differ"
+        if self.bufs is not None:
+            assert read(self.bufs.wid, 1, 0, common_mod.WIDTH_FLOATS, "f4")[0] == -1.0, "the dead point is alive"
 
 
 class StrokesMixin:
@@ -896,45 +1080,45 @@ class StrokesMixin:
             self._lines.check()
             self._paint.check()
 
-    def _fill_stroke_buffers(self, verts, idx, caps, ribbon, capbuf, from_vertex=0, from_cap=0):
-        """Write ribbon and end-point data into (growing) GPU buffers -> (ribbon, caps). from_vertex / from_cap: the
-        buffers hold the same data up to there (if they need not grow, only the rest is written)."""
-        ctx = self.ctx
-        if ribbon is None or verts.nbytes > ribbon[3] or idx.nbytes > ribbon[4]:
-            from_vertex = 0
-            if ribbon is not None:
-                for res in ribbon[:3]:
-                    res.release()
-            vcap, icap = max(verts.nbytes * 2, 1 << 16), max(idx.nbytes * 2, 1 << 15)
-            vbo = ctx.buffer(reserve=vcap, dynamic=True)
-            ibo = ctx.buffer(reserve=icap, dynamic=True)
-            vao = ctx.vertex_array(self.ribbon_prog, [(vbo, *common_mod.RIBBON_FMT)], index_buffer=ibo, index_element_size=4)
-            ribbon = (vbo, ibo, vao, vcap, icap)
-        ribbon[0].write(verts[from_vertex:], offset=from_vertex * verts.shape[1] * 4)
-        ribbon[1].write(idx)
-        if capbuf is None or caps.nbytes > capbuf[2]:
-            from_cap = 0
-            if capbuf is not None:
-                capbuf[1].release()
-                capbuf[0].release()
-            cap = max(caps.nbytes * 2, 1 << 14)
-            vbo = ctx.buffer(reserve=cap, dynamic=True)
-            vao = ctx.vertex_array(self.cap_prog, [(vbo, *common_mod.CAP_FMT)])
-            capbuf = (vbo, vao, cap)
-        capbuf[0].write(caps[from_cap:], offset=from_cap * caps.shape[1] * 4)
-        return ribbon, capbuf
+    def _fill_stroke_buffers(self, data, bufs):
+        """Write stroke data (stroke_data) from the start into (growing) buffers -> buffers."""
+        shape, wid, _arcl, seg, ends = data
+        if bufs is None or len(shape) > bufs.n_pts or len(seg) > bufs.n_seg or len(ends) > bufs.n_end:
+            if bufs is not None:
+                bufs.release()
+            bufs = _Buffers(self, max(2 * len(shape), 4096), max(2 * len(seg), 8192), max(2 * len(ends), 1024))
+        bufs.write(shape, wid, seg, ends)
+        return bufs
 
     def _upload_live(self, live):
-        """Live strokes (running stroke, previews) into their own small buffer - new every frame, they are short."""
-        ribbon, capbuf, _ = self._live
-        live = [s for s in live if len(s[0])]
-        verts, idx = ribbon_vertices(live, row_of=self._transform_row) if live else (None, None)
-        if verts is None:
-            self._live = (ribbon, capbuf, (0, 0))
+        """Live strokes (running stroke, previews) into their own small buffer. While a stroke grows (every mouse
+        movement of drawing: the last entry has more points, all before it are the same) only the new points go up
+        (_LiveTail) - their shape and the segments from the old end on; the widths of all points (2 floats each: the
+        pen pressure is spread anew over the whole stroke, the grain follows the mean width) and the ends anew.
+        Anything else (another stroke, a shape that moves, copies under generators): everything anew."""
+        bufs, _ = self._live
+        live = [s for s in live if len(s[0]) >= 2]
+        if not live:
+            self._live, self._live_tail = (bufs, (0, 0)), None
             return
-        caps = cap_vertices(live, row_of=self._transform_row)
-        ribbon, capbuf = self._fill_stroke_buffers(verts, idx, caps, ribbon, capbuf)
-        self._live = (ribbon, capbuf, (len(idx), len(caps)))
+        tail = getattr(self, "_live_tail", None)
+        grown = tail.grow(live, bufs) if tail is not None and bufs is not None else None
+        if grown is not None:
+            self._live = (bufs, grown)
+            counters.C["strich_live_anhang"] += 1
+        else:
+            data = stroke_data(live, self._transform_row)
+            bufs = self._fill_stroke_buffers(data, bufs)
+            self._live = (bufs, (len(data[3]), len(data[4])))
+            self._live_tail = _LiveTail(live, data, bufs)
+        if self.VERIFY_STROKES:  # tests: the buffers hold what processing everything gives
+            shape, wid, _arcl, seg, ends = stroke_data(live, self._transform_row)
+            read = lambda buf, n, dtype: np.frombuffer(buf.read(size=n * 4), dtype)
+            assert np.array_equal(read(bufs.pts, shape.size, "f4").reshape(shape.shape), shape), "live shape differs"
+            assert np.array_equal(read(bufs.wid, wid.size, "f4").reshape(wid.shape), wid), "live widths differ"
+            assert np.array_equal(read(bufs.seg, len(seg), "i4"), seg), "live segments differ"
+            assert np.array_equal(read(bufs.end, len(ends), "i4"), ends), "live ends differ"
+            assert self._live[1] == (len(seg), len(ends))
 
     def _upload_flip(self, flip):
         """Flipbook buffer: reprocessed only when the fingerprint of the drawings changes (it holds the arrays
@@ -943,15 +1127,14 @@ class StrokesMixin:
             self._flip_jobs = []
             return
         entries, key, groups, jobs = flip
-        if key != self._flip_key or self._flip_buf[0] is None:
-            verts, idx = ribbon_vertices(entries, row_of=self._transform_row)
-            if verts is None:
+        if key != self._flip_key or self._flip_buf is None:
+            data = stroke_data(entries, self._transform_row)
+            if data is None:
                 self._flip_jobs, self._flip_key = [], key
                 return
-            caps = cap_vertices(entries, row_of=self._transform_row)
-            self._flip_buf = self._fill_stroke_buffers(verts, idx, caps, *self._flip_buf)
-            # per entry (all with >= 2 points): 6 (n-1) indices and 2 ends
-            n_idx = np.array([6 * (len(e[0]) - 1) for e in entries], np.int64)
+            self._flip_buf = self._fill_stroke_buffers(data, self._flip_buf)
+            # per entry (all with >= 2 points): 4 (n-1) segment indices and 2 ends
+            n_idx = np.array([4 * (len(e[0]) - 1) for e in entries], np.int64)
             start = np.concatenate([[0], np.cumsum(n_idx)])
             self._flip_ranges = {g: (int(start[i0]), int(start[i0 + n] - start[i0]), 2 * i0, 2 * n)
                                  for g, (i0, n) in groups.items()}
@@ -959,21 +1142,21 @@ class StrokesMixin:
         self._flip_jobs = [(self._flip_ranges[g], fade) for g, fade in jobs if g in self._flip_ranges]
 
     def _draw_strokes(self, vp, size, focal, min_px, fade=1.0, part="lines", only=None, paint_real=False, live=True):
-        """Strokes as camera ribbons plus round ends (point sprites). Where the ribbon already lies,
-        the end point loses the depth test - so nothing is blended twice.
-        part: "paint" = only the painting strokes (at the front of the buffer), "lines" = the rest. only: exactly these ranges
-        [(ribbon, caps, first index, indices, first end, ends)] (flipbook). paint_real: depth pass of the painting
-        (real depth instead of paint order; see render). live: with the running stroke
+        """Strokes as camera ribbons (laid by the geometry shader) plus round ends (point sprites). Where the ribbon
+        already lies, the end point loses the depth test - so nothing is blended twice.
+        part: "paint" = only the painting strokes, "lines" = the rest. only: exactly these ranges
+        [(buffers, first segment index, segment indices, first end, ends)] (flipbook). paint_real: depth pass of the
+        painting (real depth instead of paint order; see render). live: with the running stroke
         (part "lines"), False: without, "only": just it."""
         if only is not None:
-            jobs = [j for j in only if j[0] is not None and j[3]]
+            jobs = [j for j in only if j[0] is not None and j[2]]
         else:
             job = (self._paint if part == "paint" else self._lines).job()
             jobs = [job] if job is not None else []
             if live == "only":
                 jobs = []
-            if part == "lines" and live and self._live[2][0]:  # the running stroke: on top, from its own buffer
-                jobs.append((self._live[0], self._live[1], 0, self._live[2][0], 0, self._live[2][1]))
+            if part == "lines" and live and self._live[1][0]:  # the running stroke: on top, from its own buffer
+                jobs.append((self._live[0], 0, self._live[1][0], 0, self._live[1][1]))
         if not jobs:
             return
         self._light_uniforms(self.ribbon_prog)
@@ -990,13 +1173,13 @@ class StrokesMixin:
             prog["paint_real"].value = 1.0 if paint_real else 0.0
             self._plane_glaze_uniforms(prog)
             self._transform_uniforms(prog)
-        for ribbon, capbuf, f_idx, c_idx, f_cap, c_cap in jobs:
-            ribbon[2].render(moderngl.TRIANGLES, vertices=c_idx, first=f_idx)
+        for bufs, f_idx, c_idx, f_cap, c_cap in jobs:
+            bufs.ribbon.render(moderngl.LINES_ADJACENCY, vertices=c_idx, first=f_idx)
             self.ctx.enable(moderngl.PROGRAM_POINT_SIZE)
             # Qt gives a compatibility context: there point sprites (gl_PointCoord) need this switch, otherwise
             # the shader discards everything and the strokes end square
             self._gl.glEnable(common_mod.GL_POINT_SPRITE)
-            capbuf[1].render(moderngl.POINTS, vertices=c_cap, first=f_cap)
+            bufs.caps.render(moderngl.POINTS, vertices=c_cap, first=f_cap)
             self.ctx.disable(moderngl.PROGRAM_POINT_SIZE)
 
 

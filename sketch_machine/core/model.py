@@ -27,7 +27,7 @@ import numpy as np
 
 from .blocks import (  # noqa: F401  (re-exported: model.X stays the one address of the model)
     COUNTER, readonly, readonly_tree, raw, readonly_dict, derived, derived_per, Transform, right_angled, ONE, Line,
-    Lines, Geo, NEUTRAL, _with_rows, _densified, with_attribute, with_line, without_line, offset, connected,
+    with_width, only_widths, Lines, Geo, NEUTRAL, _with_rows, _densified, with_attribute, with_line, without_line, offset, connected,
     with_junction, _without_null_pieces, opened, separated, row_from, Surface, Stroke, KINDS, Result, result,
     frozen, LIES, lies, lies_on, without_lies, helper_surface, _frozen, frozen_from, frozen_moved, same_inputs,
     remember, grid, shape_before, change, _same_binding, touched, _same_tree)
@@ -185,6 +185,8 @@ class Scene(HistoryMixin, CheckMixin):
             surfaces, geo, paint = _follow(tuple(parts.get("surfaces", old_fl)), parts.get("geo", old_geo),
                                               old_geo if o is not None else None, old_fl,
                                               tuple(parts.get("paint", o.paint if o is not None else ())))
+            if len(surfaces) == len(old_fl) and all(a is b for a, b in zip(surfaces, old_fl)):
+                surfaces = old_fl  # no surface followed up: the surfaces part stays the same (the display sees no change)
             parts = dict(parts, geo=geo, surfaces=surfaces, paint=paint)
             if o is not None and "paint" in parts and parts["paint"] is o.paint:
                 del parts["paint"]

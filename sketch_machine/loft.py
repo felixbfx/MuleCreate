@@ -407,11 +407,35 @@ def adaptive_grid(g, scale, closed, breaks_r=(), breaks_c=(), ring=False, tol=AD
 
 
 # --- Lines drawn onto a loft: bound to the surface ---
-def bind(points, sections, closed, tolerance, g=None):
-    """Points on the surface -> (uv (N, 2) = (row, column) in the grid, on (N,) bool). Points farther than
-    tolerance from the surface get on=False (a line tears there when the loft deforms).
-    g: finished grid instead of the cross-sections (sections is then not needed)."""
-    g = grid(sections) if g is None else np.asarray(g, float)
+BIND_TREE_MIN = 512  # bind: from this many triangles on the candidates come from a search tree (_boxes_with)
+
+
+def _boxes_with(tree, reach, P, lo, hi):
+    """(point, triangle) pairs with the point inside the box [lo, hi] of the triangle, ordered by point and triangle -
+    exactly the pairs np.nonzero of the full comparison gives. The tree (box centres, maximum norm) only preselects:
+    a point in a box is at most half its largest edge away from its centre (reach, with air for rounding)."""
+    near = tree.query_ball_point(P, reach * (1 + 1e-9) + 1e-12, p=np.inf)
+    counts = np.fromiter((len(x) for x in near), np.int64, len(near))
+    if not counts.sum():
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    pi = np.repeat(np.arange(len(P)), counts)
+    ti = np.concatenate([np.asarray(x, np.int64) for x in near if len(x)])
+    order = np.lexsort((ti, pi))
+    pi, ti = pi[order], ti[order]
+    inside = np.all((P[pi] >= lo[ti]) & (P[pi] <= hi[ti]), axis=1)
+    return pi[inside], ti[inside]
+
+
+_BIND_TRIANGLES = {}  # id(grid) -> (grid, closed, triangles of _bind_triangles): the grids of the core are never changed in place
+
+
+def _bind_triangles(g, closed):
+    """The triangles of a grid for bind: corners a, b, c, normal n and its square nn, (row, column) of the corners,
+    box (lo, hi) per triangle - remembered per grid (painting binds every stroke to its surface: setting this up cost
+    about as much as binding a short stroke)."""
+    hit = _BIND_TRIANGLES.get(id(g))
+    if hit is not None and hit[0] is g and hit[1] == bool(closed):
+        return hit[2]
     r, m = g.shape[:2]
     cols = m if closed else m - 1
     rr, cc = np.meshgrid(np.arange(r - 1), np.arange(cols), indexing="ij")
@@ -427,19 +451,42 @@ def bind(points, sections, closed, tolerance, g=None):
     a, b, c = tri_pts[:, 0], tri_pts[:, 1], tri_pts[:, 2]
     n = np.cross(b - a, c - a)
     nn = np.maximum(np.einsum("ij,ij->i", n, n), 1e-18)
+    tri3 = np.stack([a, b, c], 1)
+    lo, hi = tri3.min(axis=1), tri3.max(axis=1)
+    tree = reach = None
+    if len(a) > BIND_TREE_MIN:  # many triangles: a search tree over the box centres finds the boxes a point may lie in
+        from scipy.spatial import cKDTree
+        tree, reach = cKDTree((lo + hi) / 2), float(np.max(hi - lo)) / 2
+    out = (a, b, c, n, nn, tri_uv, lo, hi, tree, reach)
+    if len(_BIND_TRIANGLES) >= 64:
+        for k in list(_BIND_TRIANGLES)[:32]:
+            del _BIND_TRIANGLES[k]
+    _BIND_TRIANGLES[id(g)] = (g, bool(closed), out)
+    return out
+
+
+def bind(points, sections, closed, tolerance, g=None):
+    """Points on the surface -> (uv (N, 2) = (row, column) in the grid, on (N,) bool). Points farther than
+    tolerance from the surface get on=False (a line tears there when the loft deforms).
+    g: finished grid instead of the cross-sections (sections is then not needed)."""
+    g = grid(sections) if g is None else np.asarray(g, float)
+    r, m = g.shape[:2]
+    a, b, c, n, nn, tri_uv, tri_lo, tri_hi, tree, reach = _bind_triangles(g, closed)
     flat = g.reshape(-1, 3)
     pts = np.asarray(points, float)
     uv = np.zeros((len(pts), 2))
     on = np.zeros(len(pts), bool)
     # prefilter: per point only the triangles whose neighborhood box (enlarged by the tolerance) it lies in
-    tri3 = np.stack([a, b, c], 1)
     pad = max(tolerance, 1e-9) * 2
-    lo, hi = tri3.min(axis=1) - pad, tri3.max(axis=1) + pad
+    lo, hi = tri_lo - pad, tri_hi + pad
     block = max(1, int(2_000_000 // max(len(a), 1)))
     for s0 in range(0, len(pts), block):
         P = pts[s0:s0 + block]
-        inbox = np.all((P[:, None, :] >= lo[None]) & (P[:, None, :] <= hi[None]), axis=2)   # (B, M)
-        pi, ti = np.nonzero(inbox)
+        if tree is None:
+            inbox = np.all((P[:, None, :] >= lo[None]) & (P[:, None, :] <= hi[None]), axis=2)   # (B, M)
+            pi, ti = np.nonzero(inbox)
+        else:
+            pi, ti = _boxes_with(tree, reach + pad, P, lo, hi)
         best_d = np.full(len(P), np.inf)
         best_t = np.zeros(len(P), int)
         best_w = np.zeros((len(P), 3))

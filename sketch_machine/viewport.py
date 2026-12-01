@@ -185,31 +185,37 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         draw lists (strokes, surfaces) are rebuilt."""
         self.ws.flip_cache = None
         for vp in self.ws.viewports:
-            vp._lists_dirty = True
+            vp._lists_dirty = vp._whole_image = True
             QOpenGLWidget.update(vp)
 
     def update_live(self):
         """Redraw, only the stroke currently being created has changed: lines and surfaces of the scene stay
         as in the last frame (no surface reconciliation, no re-upload of all strokes) - only the live part is
-        rebuilt (_live_draw_list). If the scene does change in the process, it calls update() as usual."""
+        rebuilt (_live_draw_list). If the scene does change in the process, it calls update() as usual. The renderer
+        then draws only the running stroke onto the image of the scene it kept (renderer.render: live_only) - every
+        other request of an image (update, update_view, ...) asks for a whole one (_whole_image)."""
         for vp in self.ws.viewports:
             QOpenGLWidget.update(vp)
 
     def update_transform(self, ids):
         """Redraw, only the placement of these objects has changed (a gizmo drag of whole objects on the core): The draw
         lists hold points relative to the object and stay as in the last frame - the renderer gets the new matrices
-        (Lage table), nothing is rebuilt or uploaded. Copies under generators and instances are the exception: they
+        (Lage table), nothing is rebuilt or uploaded. Meshes: their entries name triangles and matrix, the mesh list
+        looks again (per mesh its entry, O(meshes) - the renderer puts the new matrices into its block table, the
+        triangles stay where they are). Copies under generators and instances are the exception: they
         depend on where an object stands relative to its generator - the lists look again (and find the same
         operations in the object's coordinates when a group moves as a whole: nothing is rebuilt then either)."""
         ids = set(ids)
         for vp in self.ws.viewports:
             if ids & getattr(vp, "_under_copies", frozenset()):
                 vp._lists_dirty = True
+            vp._meshes_dirty = True
+            vp._whole_image = True
             QOpenGLWidget.update(vp)
 
     def update_hover(self):
         """Redraw, only the highlight under the mouse has changed (_draw_lists builds the stroke list alone)."""
-        self._hover_dirty = True
+        self._hover_dirty = self._whole_image = True
         QOpenGLWidget.update(self)
 
     def update_view(self, all_views=False):
@@ -217,10 +223,11 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         (draw lists from the last frame) - as in Blender/Houdini, rotating then costs almost only the GPU.
         all_views: also the other viewports (an overlay like a note has changed)."""
         for vp in (self.ws.viewports if all_views else [self]):
+            vp._whole_image = True
             QOpenGLWidget.update(vp)
 
     def grabFramebuffer(self):
-        self._lists_dirty = True  # image for saving/checking: always from the current state
+        self._lists_dirty = self._whole_image = True  # image for saving/checking: always from the current state
         return super().grabFramebuffer()
 
     def clean_image(self, select=(), lines=(), aspect=None, look=None, faint=(), faint_lines=(), ids=False):
@@ -311,11 +318,16 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 cached = self._lists_cache = (guard, strokes, surfaces, meshes)
             self._flip_data = self._flip_draw_data()  # flipbook drawings of all frames (the frame only selects ranges)
             self._lists_dirty = False
-        elif getattr(self, "_hover_dirty", False):  # only the highlight under the mouse: the strokes look again
-            strokes = self._scene_stroke_list()
-            if strokes is not cached[1]:
-                cached = self._lists_cache = (guard, strokes, cached[2], cached[3])
-        self._hover_dirty = False
+        else:
+            if getattr(self, "_meshes_dirty", False):  # placement of whole objects (update_transform): the meshes look again
+                meshes = self._mesh_draw_list()
+                if len(meshes) != len(cached[3]) or not all(a[0] is b[0] and a[1] == b[1] for a, b in zip(meshes, cached[3])):
+                    cached = self._lists_cache = (guard, cached[1], cached[2], meshes)
+            if getattr(self, "_hover_dirty", False):  # only the highlight under the mouse: the strokes look again
+                strokes = self._scene_stroke_list()
+                if strokes is not cached[1]:
+                    cached = self._lists_cache = (guard, strokes, cached[2], cached[3])
+        self._hover_dirty = self._meshes_dirty = False
         return cached[1], self._live_draw_list(), cached[2], cached[3]
 
     def _resolve_pending_paste(self, force=False):
@@ -531,6 +543,11 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self.renderer.shadow_hold = (self._mode == "transform" and self.gizmo.dragging
                                          and not getattr(self, "_clean_frame", False))
             strokes, live, surfaces, meshes = self._draw_lists()  # meshes: the same list when rotating (view-frustum test)
+            # while a stroke is being drawn (and while the pen hovers, ready to touch down) the renderer keeps the image
+            # of the scene; an image that only update_live asked for draws just the running stroke onto it
+            drawing = self._mode in ("pending", "draw") and not getattr(self, "_clean_frame", False)
+            ready = drawing or (self._mode is None and not self.select_mode and not self.notes_mode
+                                and not getattr(self, "_clean_frame", False))
             self.renderer.transforms = self._transforms()  # (placement per object as a matrix, from the core)
             self.renderer.pictures = [] if getattr(self, "_clean_frame", False) else \
                 pictures.draw_list(self.scene, self.planes_visible)
@@ -540,7 +557,11 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                                  view_tan=self._tan_half(),
                                  infinite=self._infinite_plane(), xray=self.xray_opacity if self.xray else None,
                                  wire=self.ws.wire_opacity if self.ws.wireframe else None,
-                                 flip=self._flip_frame())
+                                 flip=self._flip_frame(), keep=ready,
+                                 live_only=drawing and not getattr(self, "_whole_image", True))
+            self._whole_image = False
+            if not ready and self._mode not in NAV_MODES:
+                self.renderer.drop_scene_image()
             self._frame_painted = True  # playback: the next frame only after this image (do not lose frames)
             self._frame_marks = None
             if getattr(self, "_want_ids", False):  # clean_image(ids=True): color ID of this image
@@ -813,6 +834,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
                 self.ws.multi_mode = False
             # multi mode: (point, surface), the drag may also start in a gap (the view ray in the core, no pick image)
             self._press_hit = self._multi_samples([pos])[0] if self.multi_mode else self._surface_hit(pos)
+            if self._free_plane is None and not self._single_saved:
+                return self.update_live()  # touching down changes nothing in the scene: the image kept while hovering
             return self.update_view()
         self.update()
 
@@ -870,7 +893,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             if self.multi_mode:
                 self._multi_start(self._press_hit)
             else:
-                self._segments, self.current, self._exit = [], [self._press_hit], None
+                self._under_seen = {}  # (surfaces the points are hits on: _seen_on)
+                self._segments, self.current, self._exit = [], [self._seen_on(self._press_hit, self._draw_surface())], None
             # snapping at the start: nearby line end or point on a line
             if self._free_plane is not None and self._free_start is not None:
                 snap, on_line = self._free_start  # free mode: exactly at the start point (on a line: node)
@@ -1087,6 +1111,7 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             self._single_saved = False
             self.ws.multi_mode = True
         self.current = None
+        self._under_seen = None
         self._segments = []
         self._straight = False
         self._shape = None

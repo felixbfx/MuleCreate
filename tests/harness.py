@@ -53,6 +53,10 @@ from sketch_machine.vp import display_lists as _display_lists  # noqa: E402
 
 # ... and the stroke entries remembered per line object against freshly assembled ones
 _display_lists.DisplayListMixin.VERIFY_LISTS = not os.environ.get("SM_FAST")
+from sketch_machine.vp import drawing as _drawing  # noqa: E402
+
+# ... and on putting down a paint stroke the surfaces its points were hit on while dragging against the rays of then
+_drawing.DrawingMixin.VERIFY_UNDER = not os.environ.get("SM_FAST")
 from sketch_machine.core import model as _model  # noqa: E402
 
 # ... and after every undo step (and Undo/Redo) the whole core scene: every reference, every id (Scene.check, strict)
