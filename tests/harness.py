@@ -18,6 +18,7 @@ Usage in a test file:
 """
 import math
 import os
+import sys
 import tempfile
 import time
 
@@ -43,7 +44,8 @@ os.environ["MULE_RECIPES"] = os.path.join(_SETTINGS_DIR, "recipes")
 # keymap presets (keymap.py): likewise a folder of their own
 os.environ["MULE_KEYMAPS"] = os.path.join(_SETTINGS_DIR, "keymaps")
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtOpenGLWidgets import QOpenGLWidget  # noqa: E402
 
 from sketch_machine import renderer as _renderer  # noqa: E402
 
@@ -79,7 +81,6 @@ def _qt_hook(kind, value, tb):
     QT_ERRORS.append("".join(traceback.format_exception(kind, value, tb)).strip())
 
 
-import sys  # noqa: E402
 sys.excepthook = _qt_hook
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -95,6 +96,42 @@ def expected_failure(reason):
     return mark
 
 
+class _Unseen(QObject):
+    """No test window reaches the screen: every window is marked before it is shown the first time. A window moved off the
+    screen is not enough - its popup menus are pushed back onto the visible screen and every activation takes the focus
+    from whoever works on this computer (03.12.). (A Windows desktop of their own is no way out: no graphics card there.)"""
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.Polish and obj.isWidgetType() and obj.isWindow():
+            obj.setAttribute(Qt.WA_DontShowOnScreen)
+        return False
+
+
+def _unseen(app):
+    """Keep the tests off the screen (SM_VISIBLE=1: show them): windows, focus, mouse pointer. A window that is not shown
+    gets no paint events - the viewports note that they asked for a new picture, H.pump draws it."""
+    from sketch_machine import viewport
+    if os.environ.get("SM_VISIBLE") or hasattr(viewport.Viewport, "owed"):
+        return
+    app.unseen = _Unseen(app)
+    app.installEventFilter(app.unseen)
+    real = QOpenGLWidget.update
+    viewport.Viewport.owed = False
+
+    class Noted(QOpenGLWidget):  # (the viewport asks by this name: QOpenGLWidget.update(vp))
+        def update(self, *args):
+            self.owed = True
+            return real(self, *args)
+    viewport.QOpenGLWidget = Noted
+
+    def mouse_move(widget, pos=None, delay=-1):  # (QTest.mouseMove moves the real mouse pointer)
+        pos = QPointF(widget.rect().center() if pos is None or pos.isNull() else pos)
+        app.sendEvent(widget, QMouseEvent(QEvent.MouseMove, pos, widget.mapToGlobal(pos), Qt.NoButton, Qt.NoButton,
+                                          Qt.NoModifier))
+        app.processEvents()
+    QTest.mouseMove = mouse_move
+
+
 class H:
     """One app window for all tests of a file, with helpers for real input."""
 
@@ -102,6 +139,7 @@ class H:
         from sketch_machine.app import MainWindow
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
         self.app = QApplication.instance() or QApplication([])
+        _unseen(self.app)
         self.w = MainWindow()
         self.w.viewport.set_display_resolution(1.0)  # viewport quality from the app setting: always 1 in tests
         from sketch_machine.workspace import CLEANUP_DIST_DEFAULT
@@ -109,6 +147,8 @@ class H:
         self.w.resize(*size)
         self.w.move(-4000, 40)
         self.w.show()
+        if not os.environ.get("SM_VISIBLE"):
+            QApplication.setActiveWindow(self.w)  # (only inside Qt: shortcuts and focus need an active window)
         self.pump(0.2)
         self.w._set_dark(False, persist=False)
         os.makedirs(OUT, exist_ok=True)
@@ -127,6 +167,10 @@ class H:
         end = time.monotonic() + seconds
         while True:
             self.app.processEvents()
+            for vp in list(self.w.ws.viewports):
+                if getattr(vp, "owed", False) and vp.isVisible():
+                    vp.owed = False
+                    QOpenGLWidget.grabFramebuffer(vp)  # (not Viewport.grabFramebuffer: that rebuilds all lists)
             if time.monotonic() >= end:
                 break
             time.sleep(0.01)

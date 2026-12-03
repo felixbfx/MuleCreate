@@ -589,7 +589,8 @@ have real shortcuts (Ctrl/F keys), viewport commands only show their key after a
   Every Mode · Reset Workspace.
 - **Help (Hilfe):** Manual (Handbuch) F1 · Introduction in Pictures · Ask Your Own AI (AI_HANDBOOK.md) · Keyboard
   Shortcuts … (opens Preferences → Keymap) · Record Session ▸ (Sitzung aufnehmen) Start Recording, Also Start OBS,
-  Open Recordings Folder · Where Mule Keeps Files … · About Mule.
+  Open Recordings Folder · Where Mule Keeps Files … · Check for Updates … (Nach Updates suchen …) ·
+  About Mule.
 
 ### Preferences (Edit → Preferences…, Ctrl+,)
 One window (`prefs_window.py`) built from one directory (`prefs.py`): pages on the left – Interface, Viewport, Input &
@@ -750,7 +751,8 @@ Code: `sketch_machine/vp/navigation.py` (focus, home, axis views), `sketch_machi
   (the result does not depend on how many movements the hand made) and makes it a step on release. If Mule loses
   the focus during a drag (Alt+Tab, a dialog), the drag is taken over as if released; Ctrl+Z takes it back. A
   drag that ends where it began leaves no step.
-- **The selection is not an undo step.** Each notch of the wheel that moves a plane, and each drag of the sun, is a
+- **The selection has its own undo entries.** Clicks more than 0.3 seconds apart are separate steps; Ctrl+Z first brings
+  back the selection, then the change before it. Each notch of the wheel that moves a plane, and each drag of the sun, is a
   step of its own.
 - Also undoable: hide/isolate/show, coloring surfaces (F), hero-camera tick, captions, notes and note boards, Shots
   data, accepting review drafts (and Ctrl+Z after a review import takes all its drafts back at once). In Draw mode,
@@ -2992,6 +2994,8 @@ the scene (`scene.brief_clarified`, saved with the scene file) and written into 
 - Mule starts a local MCP server when it starts: `http://127.0.0.1:8770/mcp`, this computer only, no login.
   Transport: Streamable HTTP, POST only, plain JSON responses (no SSE; GET/DELETE answer 405). Protocol versions
   2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05. Server name `sketch_machine`.
+- **Web pages are kept out:** requests with the `Origin` of a web page or a foreign `Host` name get 403, a
+  `Content-Type` other than `application/json` gets 415. Nothing is carried out then. AI clients are not affected.
 - **Single instance:** if the port is taken (e.g. a second Mule is running), the second Mule starts no server and
   says so in the status bar for 20 s ("AI connection off: port 8770 is in use …"). The AI always talks to the Mule
   that started first.
@@ -3420,6 +3424,15 @@ Code: `sketch_machine/paths.py`, `sketch_machine/backup.py`, `sketch_machine/rev
   should work, but will be slow [unverified for Mule].
 - On Linux Mule needs the system's OpenGL 3.3 driver (NVIDIA or Mesa).
 
+### Updates
+At most once a day at startup Mule asks GitHub (`api.github.com/repos/felixbfx/MuleCreate/releases/latest`) whether there
+is a newer release. If so, a button "Update: v…" appears at the right end of the menu bar; a click shows what is new with
+Open Download Page · Later · Skip This Version. Mule downloads and installs nothing itself: unzip the new package into a
+new folder; scenes, preferences and recipes stay. The request carries nothing about the user or the scene (GitHub sees
+the internet address, as with any web page); without internet nothing happens. Off: Preferences → System → Look for
+updates at startup. By hand: Help → Check for Updates …. Code: `sketch_machine/updates.py`; Mule's own version is the top
+entry of `CHANGELOG.md`.
+
 ### Startup animation
 - The logo animation shows from the first moment and holds with "Loading …" until Mule has loaded; then it plays to
   the end and the main window appears. A click or key skips the rest once Mule is ready. Turn it off with View →
@@ -3478,6 +3491,8 @@ Checklist:
    `http://127.0.0.1:8770/mcp`. Every Sketch Brief export writes `.mcp.json` (Claude Code) and `.codex/config.toml`
    (Codex) with this entry into the brief folder, so a session started in the brief folder has it automatically.
    Claude Code asks once to approve servers from a project `.mcp.json` [unverified wording].
+   An answer 403 or 415 means the request looked like one from a web page: use `127.0.0.1` or `localhost` as
+   address and send `Content-Type: application/json`.
 4. **Extra MCP servers (Houdini, Blender) in every brief folder:** put them into a `.mcp.json` /
    `.codex/config.toml` in the user folder (package: `%APPDATA%\Mule`; source: the repo root). Export merges them
    into the brief folder; existing entries there stay, only these servers are set. Code: `brief.write_tool_config`.
@@ -3597,7 +3612,7 @@ Code: `sketch_machine/video.py`
   has **Open backup folder**.
 - **Review backups:** before each sent review Mule saves the scene into `review_backups/` next to it (newest 20 by
   default).
-- Undo/redo: `Ctrl+Z` / redo as listed in §Keys; no step limit; the selection is not an undo step (see §Undo and redo).
+- Undo/redo: `Ctrl+Z` / redo as listed in §Keys; no step limit; changes of the selection are steps too (see §Undo and redo).
 - **Old scene opened, then saved:** the converted scene was saved under a new name (`<name>_kern.mule` or what the
   user typed); the original old file is untouched next to it.
 - **Workspace messed up** (panels undocked or closed): Window → Reset Workspace (Fenster → Arbeitsbereich zurücksetzen).
@@ -4034,6 +4049,7 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - Bei Härte/Glätten: Wert tippen → Hardness/smooth: type a value
 - Beim Abrunden: rund ↔ Fase → While rounding: round ↔ chamfer
 - Beim Extrudieren: Achse → While extruding: axis
+- Beim Start nach Updates schauen → Look for updates at startup
 - Bereich → Range
 - Bereit – sag Claude Bescheid → Ready – tell Claude
 - Bestätigen → Confirm
@@ -4089,11 +4105,13 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - des Nulls → of the null
 - Die im Viewport angeklickte Notiz → The note clicked in the viewport
 - Die OBJ-Datei enthält keine Flächen. → The OBJ file contains no faces.
+- Diese Version überspringen → Skip This Version
 - Dieses Recipe ist nicht nutzbar: → This recipe is not usable:
 - Doppelklick: durch diese Kamera schauen → Double-click: look through this camera
 - doppelte Linie(n) entfernt → duplicate line(s) removed
 - Doppelte Linien entfernen → Remove duplicate lines
 - Dort entfernen → Remove there
+- Download-Seite öffnen → Open Download Page
 - Dr. → tris
 - Drahtgitter-Deckkraft → Wireframe opacity
 - Drahtgitter: Deckkraft der Kanten → Wireframe: edge opacity
@@ -4332,8 +4350,10 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - Modus → Mode
 - Mule Create – Handbuch → Mule Create – Manual
 - Mule Default ist schreibgeschützt. → Mule Default is read-only.
+- Mule-Update → Mule update
 - Mule-Version: → Mule version:
 - Multi: auf mehrere Flächen → Multi: on several surfaces
+- Nach Updates suchen … → Check for Updates …
 - Navigieren mit → Navigate with
 - Neu → New
 - Neu einlesen → Reload
@@ -4465,6 +4485,7 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - Stiftgröße in Welteinheiten → Pen size in world units
 - Stoff → Fabric
 - Stück(e) begradigt → piece(s) straightened
+- Suche nach Updates … → Looking for updates …
 - Suchen (über alle Seiten) … → Search (all pages) …
 - Suchen … → Search …
 - Symbolgröße → Symbol size

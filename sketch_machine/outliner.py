@@ -756,6 +756,12 @@ class Outliner(QTreeWidget):
         if column == EYE and hit is not None:
             o, fl = hit
             self.vp.set_hidden(k, not (fl.settings.get("hidden") if fl is not None else not o.visible))
+        elif hit is not None and (self.vp.edge_selection or self.vp.point_selection or self.vp.seg_selection) \
+                and not QApplication.keyboardModifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
+            # the row was already highlighted because of its selected points/edges: the selection of the rows did not
+            # change (_on_selection was not asked) – the click means the whole object
+            self._from_outliner = True
+            self.vp.set_selection([k])
         self.vp.setFocus()
 
     def _shift_expand(self, item, on):

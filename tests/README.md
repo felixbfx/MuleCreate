@@ -20,6 +20,10 @@ Measurements on the large harbour scene (not in Git) are in `bench/` (`real_mous
 `OK`, `FAIL`, `EXPECTED` (known problem, marked with `@expected_failure("reason")`), `FIXED`
 (the known problem works again – remove the marker). A full run is green if it has no `FAIL`.
 
+The tests never show a window (`tests/harness.py`: every window is marked "do not show" before it would appear), take no
+focus and do not move the mouse pointer. The graphics card draws as usual; `H.pump` draws the pictures the viewports asked
+for. `SM_VISIBLE=1` shows the windows – popup menus then appear on your screen.
+
 Level 2 runs in real windows: if you work on the machine meanwhile, you occasionally get false alarms (focus). Recheck
 them individually.
 

@@ -696,7 +696,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
         menu.addSeparator()
         deletable = [k for k in chosen_ids if not (core.objects.get(k) is not None and core.objects[k].kind == "plane"
                                                    and core.objects[k].settings.get("preset"))]
-        menu.addAction(tr("Delete Selection") + "\t" + keymap.label("edit.delete"), self.delete_selection).setEnabled(bool(deletable or self.edge_selection))
+        menu.addAction(tr("Delete Selection") + "\t" + keymap.label("edit.delete"), self.delete_selection).setEnabled(
+            bool(deletable or self.edge_selection or self.seg_selection or self.point_selection))
         if len(chosen_ids) == 1:
             menu.addAction(tr("Focus") + "\t" + keymap.label("view.focus"), lambda: self.focus(chosen_ids[0]))
         if self.area is not None:
@@ -850,6 +851,8 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             # window). It ends here, as on release – nothing follows the mouse without a button. (A drag
             # without a button like G/R/S in Blender does not exist: moving always begins at the gizmo, with a pressed button.)
             return self.gesture_end()
+        if e.buttons() == Qt.NoButton and self._mode == "consumed":
+            self._mode = None  # (the awaited release was lost: without this the keys stayed dead until the next click)
         before = self._hover_key() if self._mode is None else None
         pos = e.position()
         d = pos - self._last_pos if self._last_pos is not None else QPointF()
@@ -1226,6 +1229,13 @@ class Viewport(SelectionMixin, PickingMixin, ComponentEditMixin, FreeDrawMixin, 
             return key_actions.HANDLERS["hold.penetrate"](self, e)
         if self._mode == "value" and self._value_key(e):
             return
+        if k == Qt.Key_Escape and self._mode in ("transform", "band"):  # Esc cancels the drag, as with every tool
+            if self._mode == "transform" and self._drag_start is not None:
+                self.ws.selection_pivot = self._drag_start[2]
+            self._band_end = None
+            self._cancelled(True)
+            self.ws.target_cache = (None, None)
+            return self._changed()
         if self._mode == "extrude":  # running extrusion: axis keys, Esc cancels; nothing else in between
             if k in (Qt.Key_X, Qt.Key_Y, Qt.Key_Z, Qt.Key_N):
                 self._extrude_set_axis({Qt.Key_X: "x", Qt.Key_Y: "y", Qt.Key_Z: "z", Qt.Key_N: "n"}[k])

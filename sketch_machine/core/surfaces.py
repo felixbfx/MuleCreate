@@ -126,7 +126,11 @@ def curve_surface(geo, fid, name, lids):
     if fl is None:
         return None
     pts = [geo.points(geo.line(i)) for i in lids]
-    rows, _spec = patch_geo.build_rows(pts, [tuple(x) for x in fl.data["order"]], arc=True)
+    order = [tuple(x) for x in fl.data["order"]]
+    loop = patch_geo.loop_points(pts, order)[0]
+    if np.linalg.matrix_rank(loop - loop[0], tol=1e-6 * max(float(np.abs(loop - loop[0]).max()), 1e-300)) < 2:
+        return None  # (everything on one straight line: there and back, no surface)
+    rows, _spec = patch_geo.build_rows(pts, order, arc=True)
     return fl, patch_geo.folds(np.array(rows)) != 0
 
 

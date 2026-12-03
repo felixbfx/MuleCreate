@@ -88,6 +88,9 @@ with [uv](https://docs.astral.sh/uv/) (internet needed once; the system Python i
 Mule needs a graphics card with **OpenGL 3.3**. The interface is available in English and German:
 Edit → Preferences… → Interface → Language, then restart. Every shortcut can be changed under Preferences → Keymap.
 
+Once a day Mule asks GitHub for a newer version and offers it at the top right; it installs nothing itself (Preferences →
+System switches this off).
+
 Mule has no installer and writes nothing into its program folder. Your data go to `%APPDATA%\Mule` (recipes,
 keyboard presets, reviews, optional speech recognition), the settings to the registry, backups next to your scenes. Help → **Where
 Mule keeps its files …** lists all of it; the [guide](GUIDE.md#where-mule-keeps-its-files) says how to remove Mule

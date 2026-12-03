@@ -1817,6 +1817,8 @@ def show_window(window):
         QTimer.singleShot(startup.FADE_MS + 50, lambda: window.load_path(sys.argv[1]))
     from . import intro
     QTimer.singleShot(startup.FADE_MS + 600, lambda: intro.ask_at_first_start(window))  # once: offer the intro
+    from . import updates
+    QTimer.singleShot(startup.FADE_MS + 1500, lambda: updates.at_startup(window))  # at most once a day
     if window.mcp is None and prefs.get("mcp_on"):  # port taken: otherwise the AI silently talks to the other Mule
         QTimer.singleShot(startup.FADE_MS + 100, lambda: window.statusBar().showMessage(tr(
             "AI connection off: port {0} is in use (is another Mule running?) – the AI then sees the other Mule"

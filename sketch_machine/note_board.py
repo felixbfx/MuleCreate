@@ -2980,7 +2980,7 @@ def _adopted(vp, nid):
         b.commit()
     note = read.note(vp.scene, nid)
     for b in boards if note is not None else ():
-        # (no longer shows the core: another board has taken over since)
+        if b.loaded != (note.board or {}):  # (no longer shows the core: another board has taken over since)
             b._load(note, keep_view=True)
     return boards
 

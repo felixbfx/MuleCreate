@@ -290,14 +290,20 @@ def _help_menu(w, menu):
     menu.addSeparator()
     from . import data_info
     menu.addAction(tr("Where Mule keeps its &files …"), lambda: data_info.show(w))
+    menu.addAction(tr("Check for &Updates …"), lambda: _check_updates(w))
     menu.addAction(tr("About &Mule"), lambda: show_about(w))
+
+
+def _check_updates(w):
+    from . import updates
+    updates.check_now(w)
 
 
 # --- small windows ---------------------------------------------------------------------------------------------------
 def version():
     """Mule's version: the newest entry of CHANGELOG.md ("v0.99.305"), "–" if there is none."""
     try:
-        with open(os.path.join(paths.ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
+        with open(paths.doc_path("CHANGELOG.md"), encoding="utf-8") as f:  # (installed: next to Mule.exe)
             m = re.search(r"v\d+\.\d+\.\d+", f.read(4000))
         return m.group(0) if m else "–"
     except OSError:

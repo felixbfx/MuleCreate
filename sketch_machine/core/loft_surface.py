@@ -251,7 +251,7 @@ def follow(fl, geo, prior=None):
     COUNTER["nachfuehren"] += 1
     geo = kf.transfer(fl, geo, prior)
     before, fl = fl, _without_deleted_cuts(fl, geo)
-    g_old = model.shape_before(before, prior) if fl is not before else None
+    g_old = model.shape_before(before, prior) if len(fl.data["sources"]) != len(before.data["sources"]) else None
     COUNTER["gitter"] += 1
     e = compute(fl, geo)
     if e is None:
@@ -291,13 +291,15 @@ def follow(fl, geo, prior=None):
 
 
 def _without_deleted_cuts(fl, geo):
-    """The record without the cuts whose line no longer exists (deleted) – the same one if none is missing or fewer
-    than two remained. The numbers in border (sources, longitudinal lines) and the fixed cuts move up."""
+    """The record without the cuts and longitudinal lines whose line no longer exists (deleted) – the same one if none is
+    missing or fewer than two cuts remained. The numbers in border (sources, longitudinal lines) and the fixed cuts move
+    up."""
     d = fl.data
-    gone = [k for k, q in enumerate(d["sources"]) if q is not None and any(geo.line(i) is None for i in kf.members(fl.border[q]))]
-    if not gone or len(d["sources"]) - len(gone) < 2:
+    missing = lambda q: any(geo.line(i) is None for i in kf.members(fl.border[q]))
+    gone = [k for k, q in enumerate(d["sources"]) if q is not None and missing(q)]
+    border_gone = {d["sources"][k] for k in gone} | {i for i, _col in d["rails"] if missing(i)}
+    if not border_gone or len(d["sources"]) - len(gone) < 2:
         return fl
-    border_gone = {d["sources"][k] for k in gone}
     new_border = {i: n for n, i in enumerate(i for i in range(len(fl.border)) if i not in border_gone)}
     new_k = {k: n for n, k in enumerate(k for k in range(len(d["sources"])) if k not in gone)}
     return replace(fl, border=tuple(e for i, e in enumerate(fl.border) if i not in border_gone), data=dict(

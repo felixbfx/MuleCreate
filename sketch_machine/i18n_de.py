@@ -961,8 +961,8 @@ DE = {
         'Frei-Modus an: an einer Linie oder auf einer Fläche ansetzen und in der Blickebene weiterzeichnen',
     'Free mode off: draws on the active surface again':
         'Frei-Modus aus: gezeichnet wird wieder auf der aktiven Fläche',
-    '{0} – draw; wheel or [ ] moves it, click selects it':
-        '{0} – zeichnen; Mausrad oder [ ] verschiebt sie, Klick wählt sie',
+    '{0} – draw; [ ] moves it, click selects it':
+        '{0} – zeichnen; [ ] verschiebt sie, Klick wählt sie',
     ' – new lines go into “{0}” below it':
         ' – neue Linien landen in „{0}“ darunter',
     'at the center of the selection':
@@ -2513,10 +2513,10 @@ DE = {
         'Loft teilen: ganzen Loft (Flächenmodus) oder zwei benachbarte Querschnitte wählen, dann {key:surface.split_loft}',
     'Color: first select a surface to draw on (click), then {key:draw.colorize}':
         'Einfärben: erst eine Fläche zum Zeichnen wählen (Klick), dann {key:draw.colorize}',
-    "Crossings, T-junctions and open ends can't be removed – {key:edit.delete_points} deletes the point":
-        'Kreuzungen, T-Stöße und offene Enden lassen sich nicht entfernen – {key:edit.delete_points} löscht den Punkt',
-    "Crossings, T-junctions and open ends can't be dissolved – {key:edit.delete_points} deletes the point":
-        'Kreuzungen, T-Stöße und offene Enden lassen sich nicht auflösen – {key:edit.delete_points} löscht den Punkt',
+    "Crossings, T-junctions, open ends and the start of a closed line can't be removed – {key:edit.delete_points} deletes the point":
+        'Kreuzungen, T-Stöße, offene Enden und der Anfang einer geschlossenen Linie lassen sich nicht entfernen – {key:edit.delete_points} löscht den Punkt',
+    "Crossings, T-junctions, open ends and the start of a closed line can't be dissolved – {key:edit.delete_points} deletes the point":
+        'Kreuzungen, T-Stöße, offene Enden und der Anfang einer geschlossenen Linie lassen sich nicht auflösen – {key:edit.delete_points} löscht den Punkt',
     'No own plane yet – create one with {key:view.new_plane} or right-click → New Plane.':
         'Noch keine eigene Ebene – mit {key:view.new_plane} oder Rechtsklick → Neue Ebene anlegen.',
     'Curve surface: first select the border curves (Edit, edges), then {key:surface.patch}':
@@ -2709,4 +2709,34 @@ DE = {
     'key is used there). Choose “Remove there” or another key.':
         'Tauschen geht nicht: {0} kann {1} nicht bekommen (Befehle des ganzen Fensters brauchen Strg, Alt oder eine '
         'F-Taste; oder die Taste ist dort belegt). „Dort entfernen“ oder eine andere Taste wählen.',
+    'Look for updates at startup':
+        'Beim Start nach Updates schauen',
+    'Asks GitHub at most once a day whether there is a newer Mule and offers it at the top right. Nothing is installed, nothing about you or your scenes is sent':
+        'Fragt höchstens einmal am Tag bei GitHub, ob es ein neueres Mule gibt, und bietet es oben rechts an. Es wird nichts installiert und nichts über dich oder deine Szenen gesendet',
+    'Check for &Updates …':
+        'Nach &Updates suchen …',
+    'Update: {0}':
+        'Update: {0}',
+    'A newer Mule is available – click to see what is new':
+        'Es gibt ein neueres Mule – ein Klick zeigt, was neu ist',
+    'Mule update':
+        'Mule-Update',
+    'Mule {0} is available – you have {1}.':
+        'Mule {0} ist da – du hast {1}.',
+    'Download Mule_Windows.zip, unzip it into a new folder and start Mule from there. Your scenes and preferences stay; the old folder can be deleted.':
+        'Mule_Windows.zip herunterladen, in einen neuen Ordner entpacken und Mule von dort starten. Deine Szenen und Einstellungen bleiben; der alte Ordner kann weg.',
+    'You are running the source version: get the new source from the download page (or git pull).':
+        'Du nutzt die Quellcode-Version: den neuen Stand gibt es auf der Download-Seite (oder per git pull).',
+    'Open Download Page':
+        'Download-Seite öffnen',
+    'Skip This Version':
+        'Diese Version überspringen',
+    'Looking for updates …':
+        'Suche nach Updates …',
+    'GitHub could not be reached. The newest version is always here:\n{0}':
+        'GitHub ist nicht erreichbar. Die neueste Version liegt immer hier:\n{0}',
+    'Mule is up to date ({0}).':
+        'Mule ist auf dem neuesten Stand ({0}).',
+    '{0} Instance':
+        '{0} Instanz',
 }

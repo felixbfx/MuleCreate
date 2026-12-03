@@ -418,6 +418,7 @@ def bevelled(geo, surfaces, p, d, flat, new_id, name):
         new_items.append(bid)
         surfaces = [_in_outline(fl, l1, e1, l2, bid) if _outline_surface(fl) else fl for fl in surfaces]
     # 4. edges at three-way corners
+    split_off = set()  # (two edges in a row share the neighbours at their common corner: one piece for both)
     for job, dd in zip(p.edges, edges_dd):
         e = geo.line(job["lid"])
         pts = geo.points(e)
@@ -442,6 +443,8 @@ def bevelled(geo, surfaces, p, d, flat, new_id, name):
             if not split:
                 continue
             for o, oe, _r in job[key]:
+                if (o, oe) in split_off:
+                    continue
                 ln = geo.line(o)
                 bo = _arc_from(geo, ln)
                 if oe == 0:
@@ -452,8 +455,10 @@ def bevelled(geo, surfaces, p, d, flat, new_id, name):
                     rows = [int(ln.idx[-1])] + [int(ln.idx[i]) for i in inner] + [end_new[(o, -1)]]
                 sid = new_id()
                 build.set(Line(sid, np.array(rows, np.int32), np.full(len(rows), float(np.mean(ln.width))),
-                                (0, len(rows) - 1), None, {k: v for k, v in ln.data.items() if k != wz.ORIGIN}))
+                                (0, *(n for n, i in enumerate(inner, 1) if i in ln.node), len(rows) - 1), None,
+                                {k: v for k, v in ln.data.items() if k != wz.ORIGIN}))
                 pieces[(o, oe)] = sid
+                split_off.add((o, oe))
                 new_items.append(sid)
         build.gone(e.id)
         new_items += [k1, k2, arc_p, arc_q]

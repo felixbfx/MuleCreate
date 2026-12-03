@@ -64,6 +64,8 @@ def _redo(vp, e):
 
 
 def _delete_points(vp, e):
+    if not _idle(vp):
+        return  # (in the middle of a drag: the points are being moved)
     vp.delete_selection(hard=True)  # (Del dissolves them)
 
 
@@ -129,11 +131,15 @@ def _axis_mode(vp, e):
 
 @_changed
 def _delete(vp, e):
+    if not _idle(vp):
+        return
     vp.delete_selection()
 
 
 @_changed
 def _remove(vp, e):
+    if not _idle(vp):
+        return
     vp.delete_selection(remove=True)
 
 

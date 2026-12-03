@@ -13,6 +13,7 @@ import tempfile
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import hou
 
@@ -437,6 +438,38 @@ def _in_main(fn):
 
 # --- MCP over HTTP ------------------------------------------------------------------------------------------------
 
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _local(url):
+    """Does this address (with scheme) name this computer? Also names below localhost (apps: tauri.localhost)."""
+    try:
+        name = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return name in LOCAL_HOSTS or name.endswith(".localhost")
+
+
+def refused(headers):
+    """(status, reason) if a web page could be behind the request, otherwise None. Binding to 127.0.0.1 alone does not
+    keep the browser out: every page that is open may send requests to this computer.
+    - Origin: browsers always state the page a POST comes from; AI clients send none (or their own app scheme).
+    - Host: a page whose own address was pointed at 127.0.0.1 (DNS rebinding) still carries its own name here.
+    - Content-Type: JSON is never sent across pages without asking first (preflight), and that is never answered.
+    Programs on this computer are not kept out - they act with the user's rights anyway."""
+    origin = headers.get("Origin")
+    if origin is not None:
+        scheme = origin.partition("://")[0].lower() if "://" in origin else ""
+        if not scheme or scheme.endswith("-extension") or (scheme in ("http", "https") and not _local(origin)):
+            return 403, "requests from web pages are not accepted"
+    host = headers.get("Host")
+    if host and not _local("http://" + host):
+        return 403, "only 127.0.0.1 and localhost are accepted as address"
+    if headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
+        return 415, "Content-Type must be application/json"
+    return None
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -462,6 +495,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.rstrip("/") != "/mcp":
             return self._send(404)
+        no = refused(self.headers)
+        if no:
+            self.rfile.read(max(0, min(int(self.headers.get("Content-Length") or 0), 65536)))  # otherwise Windows may drop the answer
+            return self._send(no[0], {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": no[1]}})
         try:
             msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"null")
         except json.JSONDecodeError:

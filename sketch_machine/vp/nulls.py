@@ -116,11 +116,11 @@ class NullMixin:
         made = []
         for i in sources:
             o = core.objects[i]
-            made.append(objects.instance_created(core, core.new_id(), i, gl.unique_name(core, f"{o.name} Instanz", "null"),
+            made.append(objects.instance_created(core, core.new_id(), i, gl.unique_name(core, tr("{0} Instance").format(o.name), "null"),
                                                  parent=o.parent))
         for i in twins:
             n, src = core.objects[i], instances.source_of(core, core.objects[i])
-            made.append(objects.instance_created(core, core.new_id(), src.id, gl.unique_name(core, f"{src.name} Instanz", "null"),
+            made.append(objects.instance_created(core, core.new_id(), src.id, gl.unique_name(core, tr("{0} Instance").format(src.name), "null"),
                                                  parent=n.parent, transform=n.transform))
         core.step()
         self.selection, self.edge_selection, self.point_selection, self.seg_selection = made, [], [], []

@@ -39,6 +39,7 @@ class EditOpsMixin:
             vp.notes_tool.cancel()
         # Handling that points at parts of the old scene: ids start over in every scene, they would otherwise hit foreign
         self.ws.active_note = self.ws.active_anchor = None
+        self.ws.selection_pivot = None
         for vp in self.ws.viewports:  # timing: the cameras of the old scene no longer exist
             vp._look, vp._cam_tan = None, None
         self.ws.playing, self.ws.timing_cam = False, None

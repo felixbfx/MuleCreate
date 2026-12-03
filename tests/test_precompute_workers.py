@@ -2,6 +2,7 @@
 a hung worker is given up after PATIENCE seconds and killed, an error on one surface comes back as an answer, a worker
 running other code than Mule is not used, workers end with Mule even when Mule is killed, the packaged program shows
 no traceback window, and distributing starts by estimated cost, not by the number of surfaces."""
+import glob
 import os
 import subprocess
 import sys
@@ -50,14 +51,14 @@ def _pids_file():
 def _hanging(path):
     """A worker that writes its own process id and then hangs (the real Python process, not the venv starter)."""
     return [sys.executable, "-c",
-            f"import os,time; open({path!r},'a').write(str(os.getpid())+'\\n'); time.sleep(3600)"]
+            f"import os,time; open({path!r}+'.'+str(os.getpid()),'w').close(); time.sleep(3600)"]
 
 
 def _read_pids(path, n, seconds=10.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        with open(path) as f:
-            pids = [int(x) for x in f.read().split()]
+        # (a file each: two processes appending to the same one at the same moment overwrite each other on Windows)
+        pids = [int(f.rsplit(".", 1)[1]) for f in glob.glob(glob.escape(path) + ".*")]
         if len(pids) >= n:
             return pids
         time.sleep(0.1)
@@ -107,7 +108,8 @@ def test_hung_worker_is_given_up_and_killed(h):
         assert not precompute._POOL and len(started) == 2
         pids = [p.pid for p in started] + _read_pids(path, 0)  # (started and real Python process, if it got that far)
         assert not _wait_dead(pids), "the hung workers still run"
-    os.remove(path)
+    for f in glob.glob(glob.escape(path) + "*"):
+        os.remove(f)
 
 
 def test_error_on_one_surface_comes_back_as_an_answer(h):
@@ -174,7 +176,8 @@ def test_workers_end_when_mule_is_killed(h):
     for p in left:
         subprocess.run(["taskkill", "/F", "/PID", str(p)] if os.name == "nt" else ["kill", "-9", str(p)],
                        capture_output=True)
-    os.remove(path)
+    for f in glob.glob(glob.escape(path) + "*"):
+        os.remove(f)
     assert not left, f"workers {left} outlived Mule"
 
 

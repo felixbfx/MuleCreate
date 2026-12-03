@@ -27,7 +27,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # Tracked, but not public: measurement scripts point to private scenes, the studio guide is internal
 # Developer-only files and German documents: the public repository is English only (the German UI stays – it is a
 # language of the program, not a document)
-EXCLUDE = ("bench", "packaging/LIESMICH_Studio.txt", "bible/konzept_timing.md", "ANLEITUNG.md", "LIESMICH.md",
+EXCLUDE = ("bench", "packaging/LIESMICH_Studio.txt", "bible/konzept_timing.md", "bible/konzept_vision.md",
+           "bible/konzept_harness.md", "ANLEITUNG.md", "LIESMICH.md",
            "sketch_machine/brief_package/LIESMICH.md", "sketch_machine/brief_package/_claude/AENDERUNGEN_HOOKS.md",
            "sketch_machine/brief_package/tools/vis_map/PILOT_README_de.md", "docs/mule_default_recipe_de.md")
 BIBLE = os.path.join("bible", "sketch_machine_bible.md")

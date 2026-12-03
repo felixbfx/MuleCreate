@@ -62,9 +62,9 @@ def test_rounding_an_outline_corner(h: H):
         core = h.sc.core
         corner = core.objects[oid].world()[core.objects[oid].geo.line(lines[1]).idx[0]].copy()  # line 0 meets line 1
         before = {ln.id for ln in core.objects[oid].geo.lines}
-        steps = len(core._undo)
         h.edit_mode("point")
         h.click(h.scr(corner))
+        steps = len(core._undo)  # (the click on the corner is an undo step of its own)
         assert h.v.point_selection, "corner selected"
         h.key(Qt.Key_B, Qt.ControlModifier)
         assert h.v._mode == "bevel"
@@ -100,9 +100,9 @@ def test_esc_leaves_nothing(h: H):
     oid, fid, lines = _z_fill(h)
     core = h.sc.core
     corner = core.objects[oid].world()[core.objects[oid].geo.line(lines[1]).idx[0]].copy()
-    geo0, rev = core.objects[oid].geo, len(core._undo)
     h.edit_mode("point")
     h.click(h.scr(corner))
+    geo0, rev = core.objects[oid].geo, len(core._undo)
     h.key(Qt.Key_B, Qt.ControlModifier)
     p0 = h.scrf(corner)
     h.move(QPointF(p0.x() - 60, p0.y()))

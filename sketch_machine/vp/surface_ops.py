@@ -486,7 +486,7 @@ class SurfaceOpsMixin:
         done, refused = delete.points_removed(core, [(r[1], r[2], r[3]) for r in self.point_selection])
         core.step()
         if not done:
-            self.notify(keymap.fmt(tr("Crossings, T-junctions and open ends can't be removed – "
+            self.notify(keymap.fmt(tr("Crossings, T-junctions, open ends and the start of a closed line can't be removed – "
             '{key:edit.delete_points} deletes the point')))
             return
         self.point_selection = []
@@ -505,7 +505,7 @@ class SurfaceOpsMixin:
         done, merged, refused = delete.points_dissolved(core, [(r[1], r[2], r[3]) for r in self.point_selection])
         core.step()
         if not done:
-            self.notify(keymap.fmt(tr("Crossings, T-junctions and open ends can't be dissolved – "
+            self.notify(keymap.fmt(tr("Crossings, T-junctions, open ends and the start of a closed line can't be dissolved – "
             '{key:edit.delete_points} deletes the point')))
             return
         self.point_selection = []

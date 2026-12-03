@@ -194,6 +194,6 @@ class NavigationMixin:
         # plane appears under the cursor). Moving works via mouse wheel / [ ], click selects it.
         self.selection = []
         self.edge_selection = []  # determined the position; its gizmo would otherwise be in the way when continuing to draw
-        self.notify(tr("{0} – draw; wheel or [ ] moves it, click selects it").format(read.name(core, id)))
+        self.notify(tr("{0} – draw; [ ] moves it, click selects it").format(read.name(core, id)))
         self._changed()
         return id

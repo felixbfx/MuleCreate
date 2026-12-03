@@ -278,30 +278,38 @@ class SelectionMixin:
                 o = core.objects.get(i)
                 if o is not None and o.kind == "lines":
                     lines += [(o, ln) for ln in o.geo.lines]
-            if not lines:
+            single = [(hit, r[3]) for r in self.point_selection if (hit := self._line_of(r)) is not None]
+            if not lines and not single:
                 return None
-            pts = np.array([read.points(o, ln)[e] for o, ln in lines for e in (0, -1)])
+            pts = np.array([read.points(o, ln)[e] for o, ln in lines for e in (0, -1)] +
+                           [read.points(*hit)[k] for hit, k in single])
             applied, handle = drag["applied"], drag["handle"]
             shift = drag["axes"][:, handle[1]] * applied if handle[0] == "axis" else np.asarray(applied, float)
             drag["vpts"] = pts - shift
             drag["vsrc_ids"] = {ln.id for _o, ln in lines}
-        dst = self._pivot_snap_point(pos, exclude=drag["vsrc_ids"])
+        dst = self._pivot_snap_point(pos, exclude=drag["vsrc_ids"], moved=self.point_selection)
         if dst is None:
             return None
         self._snap_dot = dst
         return drag["vpts"][int(np.argmin(np.linalg.norm(drag["vpts"] - dst, axis=1)))], dst
 
-    def _pivot_snap_point(self, pos, exclude=()):
+    def _pivot_snap_point(self, pos, exclude=(), moved=()):
         """V: nearest line start/end, line middle or plane corner/middle at the cursor.
-        exclude: ids of the lines that are out of the question (the moved ones themselves)."""
+        exclude: ids of the lines that are out of the question (the moved ones themselves). moved: the points being moved
+        (point mode) - where they are now, and the middles of their lines, are no targets."""
         candidates = []
+        hits = [(hit, r[3]) for r in moved if (hit := self._line_of(r)) is not None]
+        here = [read.points(*hit)[k] for hit, k in hits]
+        bent = {hit[1].id for hit, _k in hits}
         for o, ln in self._shown_lines():
             if ln.id in exclude:
                 continue
             pts = read.points(o, ln)
             arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
             mid = np.array([np.interp(arc[-1] / 2, arc, pts[:, i]) for i in range(3)])
-            candidates += [pts[0], pts[-1], mid]
+            candidates += [p for p in (pts[0], pts[-1]) if not any(np.allclose(p, q, atol=1e-9) for q in here)]
+            if ln.id not in bent:
+                candidates.append(mid)
         for plane in self._visible_planes():
             candidates += list(plane.corners()) + [plane.origin]
         if not candidates:
@@ -322,7 +330,9 @@ class SelectionMixin:
 
     @_records_pick
     def set_selection(self, ids, activate=True):
-        """Select these ids (outliner) - what does not exist or is not allowed in this mode drops out."""
+        """Select these ids (outliner) - what does not exist or is not allowed in this mode drops out. Whole objects
+        replace selected points and edges: otherwise Del or the gizmo would also take parts of another object."""
+        self.edge_selection, self.point_selection, self.seg_selection = [], [], []
         core = self.scene.core
         self.selection = [i for i in ids if read.find(core, i) is not None
                           and self._timing_allows(i)]  # outliner: flipbook only in timing
@@ -547,7 +557,10 @@ class SelectionMixin:
                 refs.append(("line", o.id, ln.id))
             else:
                 segs.append(("seg", o.id, ln.id, a, b))
-        self._apply_selection((), list(dict.fromkeys(refs)), "add", activate=False, segs=segs)
+        # (a piece that was selected and now belongs to a wholly selected line does not count twice)
+        full = {r[2] for r in refs}
+        self._apply_selection(self.selection, self.edge_selection + refs, activate=False, pts=self.point_selection,
+                              segs=[r for r in self.seg_selection if r[2] not in full] + segs)
 
     def _rect_samples(self, pts, rect):
         """Points of a polyline that lie in the screen rectangle: (3D points, screen).

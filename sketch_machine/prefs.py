@@ -130,6 +130,10 @@ PREFS = [
     _P("whisper_python", "", "path", BRIEF, "Whisper: Python path", "Python with Whisper for the transcript (empty: search automatically)"),
     _P("whisper_ask_off", False, "bool", BRIEF, "Don't offer the Whisper setup any more"),
     _P("recorder_obs", True, "bool", BRIEF, "Start OBS with a recording", "Help → Record Session: log and video run in sync"),
+    # --- System
+    _P("update_look", True, "bool", SYSTEM, "Look for updates at startup",
+       "Asks GitHub at most once a day whether there is a newer Mule and offers it at the top right. Nothing is "
+       "installed, nothing about you or your scenes is sent"),
 ]
 BY_KEY = {p.key: p for p in PREFS}
 

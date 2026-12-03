@@ -1,5 +1,37 @@
 # Changelog
 
+## Mule Create Alpha 2.3 – v0.99.314 (2026-12-04)
+
+**Please update: this closes a security gap.** While Mule or the Houdini MCP server was running, a malicious web page
+open in your browser could have sent commands to it. Through the Houdini server (only if you installed it) that could
+even have run programs on your computer. Both servers now turn away requests that come from web pages. If you use the
+Houdini server, replace its files as well (folder `houdini_mcp` in the source package) and restart Houdini.
+
+**New: Mule tells you about updates.** At most once a day, when it starts, Mule asks GitHub for a newer version and
+offers it at the right end of the menu bar. It installs nothing by itself and sends nothing about you or your scenes.
+Off: Preferences → System. By hand: Help → Check for Updates …
+
+**Fixed in Edit**
+
+- Deleting points: corners of a filled rectangle can be deleted one after the other (it failed with an error); no
+  second line on top of an existing one; the right-click menu's "Delete Selection" also works with selected points and
+  parts of edges.
+- F and Alt+F fill a triangle of straight lines.
+- Esc cancels a drag with the gizmo instead of leaving Edit; Del in the middle of a drag does nothing.
+- Holding V also snaps and joins when you move single points.
+- A click in the Outliner selects the whole object, also while one of its edges or points is selected. A selected edge
+  of another object no longer stays selected unnoticed.
+- Round Corners works where four or more lines meet and several edges in a row are selected (it failed with an error).
+- Extruding connected lines no longer fails when one side wall is impossible.
+- A tube loft can still be split after one of its lengthwise lines was deleted.
+- After extruding, changing the width of the copy no longer shows on the original.
+- New Scene and Open no longer leave the gizmo at a place of the previous scene.
+- Notes: Shift+click on the end of an octopus arm removes it, as the status line says.
+- Ctrl+L no longer counts a piece twice; About Mule shows the version in the Windows package.
+
+Already in Alpha 2.1 and 2.2, missing here so far: changes of the selection can be undone; a double-click finds lines and
+points of the backdrop within 12 pixels; painting, erasing, moving meshes and changing line widths are faster.
+
 ## Mule Create Alpha 2 – v0.99.309 (2026-12-01)
 
 Alpha 2 rebuilds how Mule keeps a scene. It covers everything since Alpha 1.8 (v0.99.289), including the versions

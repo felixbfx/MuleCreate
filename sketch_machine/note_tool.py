@@ -799,7 +799,9 @@ class NotesTool:
                 self.drag = None
                 vp.notify(tr("Anchor point selected – its octopus arms are visible; Shift+drag attaches more"))
         elif hit[0] == "member":
-            self.drag = None  # (Del or right click removes the arm)
+            self.drag = None  # (Del, right click or Shift+click removes the arm)
+            if e.modifiers() & Qt.ShiftModifier:
+                self.remove_member(hit[1], *hit[2])
         elif hit[0] == "anchor":
             self.drag = {"kind": "anchor", "note": hit[1], "index": hit[2], "press": QPointF(pos), "cursor": None,
                          "target": None}

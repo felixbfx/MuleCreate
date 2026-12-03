@@ -179,7 +179,7 @@ def test_outliner_rebuild_opens_no_window_of_its_own(h: H):
     from PySide6.QtWidgets import QApplication
     h.new_scene()
     from sketch_machine.core import hierarchy
-    hierarchy.settings_set(h.sc.core, h.sc.active_plane, picture={"on": True})
+    hierarchy.settings_set(h.sc.core, h.sc.active_plane, picture={"on": True, "asset": "none.png"})
     h.sc.core.step()
     h.v._changed()
     shown = []

@@ -468,7 +468,10 @@ class DisplayListMixin:
         old = memo[1]
         if old[1] is not parts[1] or old[3] is not parts[3] or not model.only_widths(old[0], parts[0])                 or not model.only_widths(old[2], parts[2]):
             return None
-        swap = {id(a.width): b.width for a, b in zip((*old[0].lines, *old[2]), (*parts[0].lines, *parts[2]))}
+        swap = {}
+        for a, b in zip((*old[0].lines, *old[2]), (*parts[0].lines, *parts[2])):
+            if swap.setdefault(id(a.width), b.width) is not b.width:
+                return None  # two lines shared their widths (an extruded copy) and no longer do: which entry is whose?
         try:
             lines = tuple((e[0], swap[id(e[1])], *e[2:]) for e in memo[2])
             painted = [(order, sid, (e[0], swap[id(e[1])], *e[2:])) for order, sid, e in memo[3]]

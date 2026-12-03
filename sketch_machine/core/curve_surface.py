@@ -84,6 +84,8 @@ def create(geo, fid, name, lines_ids):
     if order is None:
         return None
     _rows, spec = patch_geo.build_rows(pts, order, arc=True)
+    if spec is None:
+        return None
     return Surface(fid, KIND, name, tuple(lines_ids), {
         "order": tuple((int(i), bool(f)) for i, f in order), "corners": tuple((int(j), float(t)) for j, t in spec),
         "arc": True, "net": None})

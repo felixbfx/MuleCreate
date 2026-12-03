@@ -640,6 +640,13 @@ def outline_after_delete(scene, oid, surfaces, neighbors, bridge):
         on_surface = [ln.id for ln in geo.on_surface(fl.id)]
         gone = _shortest_path(geo, [geo.line(i) for i in on_surface if i not in border], ra, rb) \
             if ra is not None and rb is not None else None
+        if gone is None and len(neighbors) == 2 and ra is not None and rb is not None:
+            # a line beside the surface that already runs straight between the two takes the place of the bridge
+            straight = _shortest_path(geo, [ln for ln in geo.lines if ln.id not in border], ra, rb)
+            if straight is not None and sum(
+                    float(np.linalg.norm(np.diff(geo.points(geo.line(i))[min(a, b):max(a, b) + 1], axis=0), axis=1).sum())
+                    for i, a, b in straight) <= float(np.linalg.norm(geo.P[ra] - geo.P[rb])) * (1 + 1e-6):
+                gone = straight
         if gone is not None:
             je = {}
             for lid, ka, kb in gone:
@@ -649,7 +656,10 @@ def outline_after_delete(scene, oid, surfaces, neighbors, bridge):
         elif len(neighbors) == 2:
             if made["bridge"] is None:
                 made["bridge"] = bridge()
-            new_items = [made["bridge"]] if made["bridge"] is not None else []
+            if made["bridge"] is None:  # its own border already runs straight between the two: nothing is enclosed any more
+                delete.deleted(scene, surfaces=[(oid, fl0.id)])
+                continue
+            new_items = [made["bridge"]]
         else:
             new_items = []
         if not new_items:

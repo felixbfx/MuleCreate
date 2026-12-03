@@ -50,13 +50,18 @@ def order_loop(curves):
     return order
 
 
-def loop_points(curves, order, legacy=False):
+def loop_points(curves, order, legacy=False, spec=None):
     """Points of the closed outline and the joints [(index in the outline)] (start of each curve: its first point,
     for coinciding ends the shared one). legacy: as before v0.83 – there the joint lay one point behind
-    the shared one (only for converting older corner data)."""
+    the shared one (only for converting older corner data). spec: stored corners – then only a straight line with a corner
+    inside gets its middle, the others keep their two points (the stored net counts the points of each side)."""
+    halved = {j for j, f in spec if 1e-9 < f < 1 - 1e-9} if spec is not None else range(len(order))
     pts, joints = [], []
-    for i, flip in order:
+    for n, (i, flip) in enumerate(order):
         c = curves[i][::-1] if flip else curves[i]
+        if len(c) == 2 and len(order) < 4 and n in halved and not legacy:
+            # a straight line has only its two ends: with fewer than four joints a corner may have to lie in its middle
+            c = np.array([c[0], (c[0] + c[1]) / 2, c[1]])
         shared = bool(pts) and np.linalg.norm(pts[-1] - c[0]) <= 1e-9
         joints.append(len(pts) - 1 if shared and not legacy else len(pts))
         pts.extend(c[1:] if shared else c)
@@ -90,8 +95,11 @@ def corners(loop, joints):
                 best = (la, a)
         la, a = best
         mid = int(np.argmin(np.abs(arc[:-1] - (arc[a] + la / 2) % total)))
-        if mid in cs:
-            break
+        if mid in cs:  # (no point near the middle: the one farthest from the corners so far)
+            apart = np.min([np.minimum((arc[:-1] - arc[c]) % total, (arc[c] - arc[:-1]) % total) for c in cs], axis=0)
+            mid = int(np.argmax(apart))
+            if apart[mid] <= 1e-9 * total:
+                break
         cs = sorted(set(cs + [mid]))
     return cs
 
@@ -171,7 +179,7 @@ def arc_spec(curves, order, spec):
 def border_sides(curves, order, corner_spec, arc=True):
     """The four sides (polylines, exactly on the boundary curves) for stored corners or None. The first side begins
     at the first stored corner (matches row 0 of the rest shape), even if the loop starts elsewhere."""
-    loop, joints = loop_points(curves, order)
+    loop, joints = loop_points(curves, order, spec=corner_spec)
     cs = _ordered_corners(loop, joints, corner_spec, arc)
     return sides(loop, cs) if len(cs) == 4 else None
 
@@ -198,10 +206,13 @@ def keep_direction(curves, order, corner_points):
 
 def build_rows(curves, order, corner_spec=None, arc=False):
     """Rows of the surface from the current curves; corner_spec: stored corners (index, share) per curve in the outline,
-    so the surface keeps the same corners when deformed (arc: share of the arc length). -> (rows, corner_spec)"""
-    loop, joints = loop_points(curves, order)
+    so the surface keeps the same corners when deformed (arc: share of the arc length). -> (rows, corner_spec);
+    (None, None): fewer than four points, no four corners"""
+    loop, joints = loop_points(curves, order, spec=corner_spec)
     if corner_spec is None:
         cs = corners(loop, joints)
+        if len(cs) < 4:
+            return None, None
         spec = []
         for k in cs:  # remember corner as (curve in the outline, share)
             j = max(i for i, s in enumerate(joints) if s <= k)

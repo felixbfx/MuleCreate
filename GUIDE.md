@@ -49,7 +49,7 @@ The manual inside the program (**F1**) explains everything in more detail; every
 **Drawing.** Draw on the active plane with the left mouse button. Camera: Alt (or Space) + left / middle / right
 mouse button; the **mouse wheel zooms** (moving the active plane with the wheel is an option under Preferences →
 Input & Navigation; otherwise `[` `]` or Shift + wheel move it). Holding still at the end of a stroke makes a
-straight line or a recognised shape (circle, rectangle …). **X / Y / Z** picks the ground plane, **Space + N**
+straight line or a recognised shape (circle, rectangle …). **X / Y / Z** picks the side, ground or front plane, **Space + N**
 creates a new plane from the camera view, **Q** draws freely without a plane. In **Edit** mode move, rotate and
 scale (**T / R / E**). Undo: Ctrl + Z.
 
@@ -130,6 +130,15 @@ Review button → **“Set Up Transcription …”**.
 
 For advanced users: your own Python with faster-whisper works too. Mule finds it in `~/mcp/whisper_venv` or via
 the environment variable `SM_WHISPER_PYTHON`.
+
+## Updates
+
+At most once a day, when it starts, Mule asks GitHub whether there is a newer version. If there is, a button appears at
+the right end of the menu bar; it shows what is new and opens the download page. Mule installs nothing itself: unzip the
+new package into a new folder and start it there – your scenes and preferences stay, the old folder can be deleted.
+
+The request says nothing about you or your scenes (GitHub sees your internet address, as with any web page). Switch it
+off under Edit → Preferences… → System → **Look for updates at startup**; Help → **Check for Updates …** asks by hand.
 
 ## Where Mule keeps its files
 

@@ -22,7 +22,7 @@ if another tab is on top of it (otherwise the flipbook renders nothing).
 
 **Setup:** the Houdini package `~/Documents/houdini22.0/packages/houdini_code_mcp.json` sets
 `SM_HOUDINI_MCP` to this folder; `python3.13libs/uiready.py` starts the server with the UI on
-`http://127.0.0.1:8771/mcp` (local only, no login). By hand: `import sm_houdini_mcp; sm_houdini_mcp.start()`.
+`http://127.0.0.1:8771/mcp` (local only, no login; requests from web pages are refused). By hand: `import sm_houdini_mcp; sm_houdini_mcp.start()`.
 Registered as `houdini_code` in Claude Code (`.mcp.json`) and Codex (`.codex/config.toml`).
 
 ```json

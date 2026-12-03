@@ -251,10 +251,11 @@ def extruded(geo, surfaces, lines, offset, plan, new_id, name, with_surfaces=Tru
         for group in _groups(geo, wall, hard):
             rows = {int(z) for i in group for z in (geo.line(i).idx[0], geo.line(i).idx[-1])}
             lengthwise = [rail_at[z] for z in sorted(rows) if z in rail_at]
-            geo, fl, _kind = fk.loft(geo, new_id(), name(), [group, [copy_from[i] for i in group]], new_id,
+            new_geo, fl, _kind = fk.loft(geo, new_id(), name(), [group, [copy_from[i] for i in group]], new_id,
                                     projection=projection, lengthwise=lengthwise)
             if fl is None:
-                continue
+                continue  # (no surface possible here: the lines stay)
+            geo = new_geo
             if style:
                 fl = replace(fl, settings=dict(fl.settings, **style))
             new_items.append(fl)

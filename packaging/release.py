@@ -14,10 +14,10 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 WORK = os.path.join(ROOT, "dist", "_release")
-LINUX_FILES = ("README.md", "LIESMICH.md", "AI_HANDBOOK.md", "docs", "LICENSE", "CONTRIBUTING.md", "ANLEITUNG.md", "GUIDE.md", "CHANGELOG.md", "bible", "packaging", "requirements.txt", "requirements-build.txt", "sketch_machine", "start.sh")  # Mule only, no tests and no Houdini MCP
+LINUX_FILES = ("README.md", "LIESMICH.md", "AI_HANDBOOK.md", "docs", "LICENSE", "CONTRIBUTING.md", "ANLEITUNG.md", "GUIDE.md", "CHANGELOG.md", "bible/sketch_machine_bible.md", "packaging", "requirements.txt", "requirements-build.txt", "sketch_machine", "start.sh")  # Mule only, no tests and no Houdini MCP
 DOCS = ("ANLEITUNG.md", "GUIDE.md", "AI_HANDBOOK.md", "CHANGELOG.md")  # sit in the Windows package next to Mule.exe
 # Source package: everything tracked except measurement scripts (they point to private scenes) and the studio guide
-SOURCE_EXCLUDE = ("bench", "packaging/LIESMICH_Studio.txt")
+SOURCE_EXCLUDE = ("bench", "packaging/LIESMICH_Studio.txt", "bible/konzept_vision.md", "bible/konzept_harness.md")
 PUBLIC = sys.argv[sys.argv.index("--public") + 1] if "--public" in sys.argv else None
 if PUBLIC:  # the public repository is English only: no German guide, an English file name for the source
     DOCS = tuple(d for d in DOCS if d != "ANLEITUNG.md")
@@ -172,6 +172,10 @@ if __name__ == "__main__":
     if PUBLIC and os.path.exists(os.path.join(ROOT, "packaging", "LIESMICH_Studio.txt")):
         sys.exit("--public only in the public checkout (after packaging/public_sync.py), not in the private repo.")
     tag = version()
+    if PUBLIC:  # Mule reads its own version from the top of CHANGELOG.md and compares it with the release (updates.py)
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as fh:
+            if f" {tag} " not in next(line for line in fh if line.startswith("## ")):
+                sys.exit(f"The top entry of CHANGELOG.md is not {tag} – Mule would offer itself as an update.")
     program = build(export_source())
     selftest(program)
     publish(tag, pack(program, tag))

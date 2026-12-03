@@ -576,7 +576,7 @@ def points_deleted(scene, points):
     locations = []  # (object id, place): positions shift when a point before them is deleted
     for oid, lid, k in points:
         o = scene.objects.get(oid)
-        if o is None or o.kind != "lines" or o.geo.line(lid) is None or k >= len(o.geo.line(lid).idx):
+        if o is None or o.kind != "lines" or o.geo.line(lid) is None or k not in wz.node(o.geo.line(lid)):
             rejected += 1
             continue
         p = np.array(o.geo.P[int(o.geo.line(lid).idx[k])])
@@ -587,7 +587,7 @@ def points_deleted(scene, points):
         geo = o.geo
         row = next((int(ln.idx[kk]) for ln in geo.lines for kk in wz.node(ln) if np.array_equal(geo.P[int(ln.idx[kk])], p)), None)
         if row is None:
-            rejected += 1
+            made += 1  # (it hung on a point deleted just before and went with it)
             continue
         at_border = rebuild.border_through(o, row)
         pieces, neighbors = [], []
@@ -622,16 +622,30 @@ def points_deleted(scene, points):
         if at_border:
             bridges += rebuild.outline_after_delete(scene, oid, at_border, neighbors,
                                                    lambda: _bridge(scene, oid, neighbors) if two else None)
-        elif two:
-            _bridge(scene, oid, neighbors)
+        elif two and _bridge(scene, oid, neighbors) is not None:
             bridges += 1
     return made, bridges, rejected
+
+
+def _straight_between(geo, za, zb):
+    """Does a straight piece of a line already run from row za to row zb?"""
+    size = float(np.linalg.norm(geo.P[za] - geo.P[zb]))
+    for lid, j in geo.user()[za]:
+        ln = geo.line(lid)
+        ks = wz.node(ln)
+        for k in ks:
+            if k == j or int(ln.idx[k]) != zb:
+                continue
+            q = geo.points(ln)[min(j, k):max(j, k) + 1]
+            if float(np.linalg.norm(np.diff(q, axis=0), axis=1).sum()) <= size * (1 + 1e-6):
+                return True
+    return False
 
 
 def _bridge(scene, oid, neighbors):
     """Straight bridge between the two neighbour points [(row, place, line id, (surface, uv) or None)] of a
     deleted point - connected at both; if both lay on the same surface, it lies straight between their places
-    on it. -> identifier of the bridge"""
+    on it. -> identifier of the bridge; None: a straight line already connects the two (no second one on top of it)"""
     from .. import components
     o = scene.objects[oid]
     geo = o.geo
@@ -640,6 +654,8 @@ def _bridge(scene, oid, neighbors):
                             if np.array_equal(geo.P[int(ln.idx[kk])], p)), None)
     za, zb = row(pa), row(pb)
     pts = np.linspace(pa, pb, BRIDGE_POINTS)
+    if za is not None and zb is not None and _straight_between(geo, za, zb):
+        return None
     view = lambda i: [types.SimpleNamespace(points=geo.points(geo.line(i)), widths=geo.line(i).width)] \
         if geo.line(i) is not None else []
     width = components.widths_between(pts, view(la_id), view(lb_id), 0.02)
