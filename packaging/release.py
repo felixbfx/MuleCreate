@@ -33,7 +33,7 @@ PUBLIC_NOTES = """<img src="https://raw.githubusercontent.com/felixbfx/MuleCreat
 - **Guides:** `GUIDE.md`, `CHANGELOG.md`; the introduction in pictures is in `docs/` and in the program (Help menu).
 - **`AI_HANDBOOK.md`:** the complete reference, written for AI assistants. Give it to your AI and ask your questions about Mule.
 - **Brief recipes:** [how Mule's own way of working is built, and why](https://github.com/felixbfx/MuleCreate/blob/main/docs/mule_default_recipe.md) · [swap it or write your own](https://github.com/felixbfx/MuleCreate/blob/main/docs/recipes.md).
-- **Example scene:** [Example_Alpaca_Monowheel.zip](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.255/Example_Alpaca_Monowheel.zip) – sketch and finished model (USD, with and without cargo) in one scene, free to use under CC BY 4.0.
+- **Example scenes:** [Example_Cargo_Submarine.zip](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.311/Example_Cargo_Submarine.zip) (511 MB – Mule sketch, Houdini/Karma XPU, OpenUSD & Blender Cycles) · [Example_Alpaca_Monowheel.zip](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.255/Example_Alpaca_Monowheel.zip) (130 MB – sketch & USD in one scene), both CC BY 4.0.
 
 Needs a graphics card with OpenGL 3.3. Bugs and ideas: please open an issue. Contact: mulecreate@gmail.com.
 

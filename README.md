@@ -14,7 +14,7 @@
 ![Mule Create with the Alpaca Monowheel: modes, tools, viewport, outliner and status line](docs/handbook/readme_overview.png)
 
 **[All releases](https://github.com/felixbfx/MuleCreate/releases)** · **[Introduction in pictures](docs/INTRODUCTION.md)** (19 pictures, two
-minutes) · **[Example scene](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.255/Example_Alpaca_Monowheel.zip)** · Questions about Mule: give [`AI_HANDBOOK.md`](AI_HANDBOOK.md) to your AI and ask it.
+minutes) · **[Example scenes](#example-scenes)** · Questions about Mule: give [`AI_HANDBOOK.md`](AI_HANDBOOK.md) to your AI and ask it.
 
 Mule Create (short: Mule) is a standalone program for technical sketching in 3D. You draw lines on planes that you
 place in space, like tracing paper. Lines can become surfaces, lofts and curve nets. You attach notes, reference
@@ -44,7 +44,17 @@ cannot open the new files.
 - **Shots** (prototype): show what happens when, with flipbook planes and camera positions, without animating.
 - **Export**: Sketch Brief, scene as USD, curves.
 
-## Example scene
+## Example scenes
+
+### Cargo Submarine
+
+![Example scene Cargo Submarine: hero render of the finished model](docs/example_cargo_submarine.png)
+
+**[Example_Cargo_Submarine.zip](https://github.com/felixbfx/MuleCreate/releases/download/v0.99.311/Example_Cargo_Submarine.zip)** (511 MB) – a 465 m heavy cargo submarine, sketched in Mule and built across Houdini 22 Solaris (MaterialX / Karma XPU), OpenUSD and Blender 5.2 (Cycles). Contains the original Mule sketch (`01_mule/submarine_002.sketch.mule`), the evolution lineup (`sub_model_compare.mule`), portable Houdini `.hiplc`/`.hip` scenes with 5 HDAs and 4K EXR maps, standalone OpenUSD (`submarine_002_hero.usdc` with 4 liveries), and a rigged Cycles `.blend`. Unzip, keep the folders together and see `README.md`.
+Free to use, also commercially, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) – credit:
+"Cargo Submarine by Felix Barthel (Mule Create), CC BY 4.0".
+
+### Alpaca Monowheel
 
 ![Example scene Alpaca Monowheel: the sketch and the two finished models](docs/example_alpaca_monowheel.png)
 
