@@ -91,3 +91,42 @@ def test_missing_hdri_falls_back_to_the_sun(h: H):
     s = dict(look.DEFAULT, mode="real", hdri=os.path.join(OUT, "gone.hdr"))
     u = look.uniforms(s, (0.0, 60.0))
     assert "dir" not in u and u == look.uniforms(dict(look.DEFAULT, mode="real"), (0.0, 60.0))
+
+def test_exr_reads_like_hdr_and_lights_the_same(h: H):
+    """Felix 12.12.: EXR HDRIs were not even offered (the dialog filtered *.hdr, only Radiance was read). An EXR -
+    float or half, RGB or RGBA, zip or piz - gives the same image and the same light as the .hdr of the same sky;
+    a broken or colourless EXR is refused like a broken .hdr (no crash), the dialog offers both."""
+    import OpenEXR
+    sun = (0.6, 0.5, 0.35)
+    img = _sky(sun)
+    want = hdri.light_from(img)
+    paths = []
+    for name, chans, comp in (
+            ("t_float_zip.exr", {"RGB": img}, OpenEXR.ZIP_COMPRESSION),
+            ("t_half_piz.exr", {"RGBA": np.concatenate([img, np.ones(img.shape[:2] + (1,), np.float32)], -1)
+                                .astype(np.float16)}, OpenEXR.PIZ_COMPRESSION),
+            ("t_split.exr", {c: img[..., i].copy() for i, c in enumerate("RGB")}, OpenEXR.NO_COMPRESSION)):
+        p = os.path.join(OUT, name)
+        with OpenEXR.File({"compression": comp, "type": OpenEXR.scanlineimage}, chans) as f:
+            f.write(p)
+        paths.append(p)
+        got = hdri.read_image(p)
+        assert got.shape == (128, 256, 3) and got.dtype == np.float32, (name, got.shape, got.dtype)
+        assert np.max(np.abs(got - img) / np.maximum(img, 1e-3)) < 0.002, (name, "half keeps about 0.1 %")
+        li = hdri.light_from(got)
+        assert float(np.dot(li["dir"], want["dir"])) > 0.9999 and np.allclose(li["sun"], want["sun"], rtol=0.01), name
+    assert hdri.load(paths[0]) is not None, "the look takes an .exr like an .hdr"
+    bad = os.path.join(OUT, "t_broken.exr")
+    with open(bad, "wb") as f:
+        f.write(b"v/1\x01" + bytes(64))
+    assert hdri.load(bad) is None, "a broken EXR is refused, no crash"
+    depth = os.path.join(OUT, "t_depth.exr")
+    with OpenEXR.File({"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage},
+                      {"Z": np.ones((8, 16), np.float32)}) as f:
+        f.write(depth)
+    try:
+        hdri.read_image(depth)
+        raise AssertionError("an EXR without colour channels must be refused")
+    except ValueError:
+        pass
+    assert hdri.EXTENSIONS == (".hdr", ".exr")

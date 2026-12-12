@@ -3130,6 +3130,14 @@ DE = {
         'Stärke',
     'At most this much haze, even in the far distance':
         'Höchstens so viel Dunst, auch ganz in der Ferne',
+    'Colour':
+        'Farbe',
+    'Colour of the haze - Auto: it follows the background (paper, chalkboard or the horizon of the sky)':
+        'Farbe des Dunsts – Auto: folgt dem Hintergrund (Papier, Tafel oder Horizont des Himmels)',
+    'Colour of the haze':
+        'Farbe des Dunsts',
+    'Auto':
+        'Auto',
     'Sun glow':
         'Sonnenschein',
     'The haze brightens toward the sun':
@@ -3206,10 +3214,10 @@ DE = {
         'HDRI …',
     'HDRI image':
         'HDRI-Bild',
-    'HDRI (*.hdr)':
-        'HDRI (*.hdr)',
-    'This HDRI could not be read (only Radiance .hdr)':
-        'Dieses HDRI ließ sich nicht lesen (nur Radiance .hdr)',
+    'HDRI (*.hdr *.exr)':
+        'HDRI (*.hdr *.exr)',
+    'This HDRI could not be read (Radiance .hdr or OpenEXR .exr with RGB channels)':
+        'Dieses HDRI ließ sich nicht lesen (Radiance .hdr oder OpenEXR .exr mit RGB-Kanälen)',
     'Rotation':
         'Drehung',
     '“{0}” left the live review – its versions stay in the archive':

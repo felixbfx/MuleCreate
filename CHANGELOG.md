@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.99.355 (2026-12-12)
+
+**Haze colour.** The atmosphere menu has a colour row: pick any colour for the haze (abstract surroundings), or
+Auto - it follows the background as before. Saved with the scene.
+
+## v0.99.354 (2026-12-12)
+
+**HDRIs as EXR.** Besides Radiance .hdr, the HDRI menu now reads OpenEXR .exr (half or float, any compression;
+the colour channels of the first part) - the file dialog offers both. New dependency: openexr (BSD-3-Clause).
+
 ## v0.99.353 (2026-12-12)
 
 **Orbit and zoom start at once in heavy scenes.** Orbit and zoom turn around the point under the cursor; finding it

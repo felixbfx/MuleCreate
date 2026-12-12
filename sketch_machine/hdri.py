@@ -1,4 +1,4 @@
-"""HDRI: Radiance .hdr (RGBE) in pure numpy, and what the realistic look takes from it (roadmap step 2b).
+"""HDRI: Radiance .hdr (RGBE, pure numpy) or OpenEXR .exr (the OpenEXR library), and what the realistic look takes from it (roadmap step 2b).
 
 An equirect image (longitude across, latitude down; +Y up) gives the light of the realistic look: the brightest spot
 as the sun (direction and irradiance - it casts the shadow), the rest as sky light from above, around the horizon and
@@ -15,6 +15,40 @@ BACK_MAX = 2048  # widest background texture
 MAX_PIXELS = 1 << 27  # larger images are refused (16k x 8k is 2^27)
 _EXPONENT = np.ldexp(np.float32(1.0), np.arange(256, dtype=np.int32) - 136).astype(np.float32)  # RGBE exponent byte ->
 _EXPONENT[0] = 0.0  # factor for the 8-bit mantissas (0: black)
+
+
+EXTENSIONS = (".hdr", ".exr")  # what read_image reads (the file dialog offers these)
+
+
+def read_image(path):
+    """An HDRI by its extension: .exr (OpenEXR) or else Radiance .hdr -> float32 (h, w, 3), linear. ValueError if
+    the file is not one or broken."""
+    return read_exr(path) if os.path.splitext(path)[1].lower() == ".exr" else read_hdr(path)
+
+
+def read_exr(path):
+    """OpenEXR -> float32 (h, w, 3), linear: the R, G, B channels of the first part (half or float, any compression
+    the library knows; alpha and further layers are ignored; a single Y channel becomes grey). ValueError if the file is
+    not an EXR, has no colour channels or is implausibly large."""
+    import OpenEXR  # (only when an EXR is chosen)
+    try:
+        with OpenEXR.File(path) as f:
+            chans = f.channels()
+            if "RGB" in chans or "RGBA" in chans:
+                img = chans["RGB" if "RGB" in chans else "RGBA"].pixels[..., :3]
+            elif all(c in chans for c in "RGB"):
+                img = np.stack([chans[c].pixels for c in "RGB"], axis=-1)
+            elif "Y" in chans:
+                img = np.repeat(chans["Y"].pixels[..., None], 3, axis=-1)
+            else:
+                raise ValueError("no colour channels in " + ", ".join(chans))
+    except ValueError:
+        raise
+    except Exception as e:  # (the library raises its own errors for broken or foreign files)
+        raise ValueError(f"not a readable EXR file: {e}") from None
+    if img.ndim != 3 or img.shape[0] * img.shape[1] > MAX_PIXELS:
+        raise ValueError("implausible EXR size")
+    return np.ascontiguousarray(np.nan_to_num(img.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0).clip(0, None))
 
 
 def read_hdr(path):
@@ -187,8 +221,8 @@ def load(path, rotation=0.0):
     hit = _CACHE.get(path)
     if hit is None or hit[0] != mtime:
         try:
-            img = read_hdr(path)
-        except (OSError, ValueError, MemoryError):  # (read_hdr turns every broken file into a ValueError)
+            img = read_image(path)
+        except (OSError, ValueError, MemoryError):  # (the readers turn every broken file into a ValueError)
             img = None
         _CACHE.pop(path, None)
         while len(_CACHE) >= CACHE_MAX:

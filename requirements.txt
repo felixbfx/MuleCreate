@@ -9,3 +9,4 @@ glcontext==3.1.0
 trimesh==5.1.1
 usd-core==26.8
 scipy==1.18.1
+openexr==3.5.5  # HDRIs as .exr (hdri.read_exr)

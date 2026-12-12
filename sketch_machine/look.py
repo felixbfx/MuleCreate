@@ -12,7 +12,7 @@ from . import hdri as hdri_mod, light, sky
 
 KEY = "look"
 DEFAULT = {"mode": "drawn", "exposure": 0.0, "hdri": "", "rotation": 0.0, "backdrop": True}
-# hdri: path of a Radiance .hdr (absolute) - then sun and sky light come from it (hdri.py), rotation in degrees about
+# hdri: path of an HDRI, Radiance .hdr or OpenEXR .exr (absolute) - then sun and sky light come from it (hdri.py), rotation in degrees about
 # the vertical, backdrop: the HDRI is also the background of the view
 EXPOSURE = (-4.0, 4.0)  # EV
 SUN_E = 0.85  # irradiance of the full sun at noon (white top face ≈ 0.8 after ACES with the sky)

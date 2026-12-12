@@ -803,16 +803,17 @@ Code: `sketch_machine/menus.py` (menu bar), `sketch_machine/prefs.py` + `prefs_w
   as linear. Strokes, paint, planes and sketched surfaces stay drawn. Only with the light on; works with every
   background, best with the sky. Pictures for the AI assistant keep the drawn look. Saved with the scene (object 0,
   `look`: mode, exposure, hdri, rotation, backdrop), one undo step per visit of the menu.
-- **HDRI** (same menu, realistic look): **HDRI …** chooses a Radiance `.hdr` image (equirect, read in pure numpy, flat
-  and RLE); its brightest spot becomes the sun (direction for the shadow, irradiance), the rest the sky light from
+- **HDRI** (same menu, realistic look): **HDRI …** chooses an equirect HDRI: Radiance `.hdr` (read in pure numpy, flat
+  and RLE) or OpenEXR `.exr` (since v0.99.354, the OpenEXR library: R, G, B of the first part, half or float, every
+  compression; alpha and further layers ignored); its brightest spot becomes the sun (direction for the shadow, irradiance), the rest the sky light from
   above, around the horizon and from below; normalized so that the exposure behaves like with the scene's sun.
   **×** goes back to the scene's sun. **Show as background** (on by default): the HDRI behind everything, with the same
   exposure and tone mapping – off, the chosen look (paper, chalkboard, sky) stays. **Rotation** turns the HDRI
   about the vertical, already while the slider is dragged (one undo step per visit of the menu). The path is stored
-  absolute; a missing file falls back to the scene's sun. A broken or truncated .hdr counts as unreadable: a message
+  absolute; a missing file falls back to the scene's sun. A broken or truncated file (or an EXR without colour channels) counts as unreadable: a message
   says so, light and background come from the scene's sun; images over 2^27 pixels (larger than 16k × 8k) are
   refused. An overcast or black HDRI has no clear sun: its sun strength is 0, so it gives only sky light and no
-  sun shadow. When the .hdr file changes on disk, light and background are loaded again.
+  sun shadow. When the file changes on disk, light and background are loaded again.
 - Sun position, light steps and look are saved **with the scene**; light on/off is not part of the scene. See §Brief
   for how the brief renders use light.
 
@@ -823,12 +824,14 @@ Code: `sketch_machine/menus.py` (menu bar), `sketch_machine/prefs.py` + `prefs_w
 - Right-click on the button, or View → Atmosphere …: presets **Light haze, Haze, Fog, Morning fog** and sliders
   **Visibility** (how far one sees – there the haze has swallowed 95 %), **Haze height** (above it the haze thins out
   quickly; low = ground fog), **Start** (no haze nearer to the camera), **Strength** (at most this much haze, also in
-  the far distance) and **Sun glow** (brighter toward the sun). One undo step per visit of the menu.
+  the far distance) and **Sun glow** (brighter toward the sun); **Colour** (since v0.99.355): a swatch that opens the
+  colour dialog, or **Auto** - the haze follows the background (paper, chalkboard, horizon of the sky). One undo step
+  per visit of the menu (a chosen colour: its own step).
 - With the light on, haze softens sun shadows by the fog column between each point and the sun (since v0.99.350):
   a low morning fog keeps nearby shadows readable, while deep or dense fog and a low sun wash them out, and distance
   fades them further.
 - The values are saved **with the scene** (object 0, `atmosphere`); on/off is not part of the scene. The haze colour
-  follows the background (paper, chalkboard, or the horizon of the sky). Orthographic views: haze by depth from the camera.
+  follows the background (paper, chalkboard, or the horizon of the sky) unless one is chosen (`color`, rgb 0–1). Orthographic views: haze by depth from the camera.
 - Pictures for the AI assistant (Sketch Brief, note boards, live pictures) never carry haze – the shapes must stay
   readable. The MCP tool `render_view` shows the view as the artist sees it, with haze if it is on.
 
@@ -4636,7 +4639,8 @@ Short UI names of the program (menus, buttons, tools, labels) as the German inte
 - Fangweite → Snap distance
 - Fangweite Cleanup → Cleanup snap distance
 - Farbansicht → Color view
-- Farbe → Color
+- Farbe → Colour
+- Farbe des Dunsts → Colour of the haze
 - Farben zeigen → Show colors
 - Farblinien → Color lines
 - FASE → CHAMFER

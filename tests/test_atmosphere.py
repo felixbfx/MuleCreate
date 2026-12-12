@@ -116,3 +116,48 @@ def test_haze_in_orthographic_views_by_depth_from_the_camera(h: H):
     v.ws.fog_on = False
     assert d < 6, f"orthographic: thin haze over a near object stays thin: {d:.1f}"
     return f"centre change {d:.1f}"
+
+
+def test_haze_colour_chosen_or_auto(h: H):
+    """Felix 12.12.: a colour for the haze (abstract surroundings) - the atmosphere menu has a colour row: a swatch that
+    opens the colour dialog and "Auto" (the background's colour, as before). Saved with the scene, one undo step."""
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtWidgets import QColorDialog
+    from sketch_machine import atmosphere
+    h.new_scene()
+    v = h.v
+    seen = {}
+
+    def look():
+        swatch, auto = v._atmo_color
+        seen["auto"], seen["style"] = auto.isChecked(), swatch.styleSheet()
+        v._atmo_menu.hide()
+    QTimer.singleShot(50, look)
+    v.show_atmosphere(v.mapToGlobal(QPoint(100, 100)))
+    assert seen.get("auto") is True and "background: rgb(" in seen.get("style", ""), seen
+    picked = QColorDialog.getColor
+    QColorDialog.getColor = staticmethod(lambda *a, **k: __import__("PySide6.QtGui", fromlist=["QColor"]).QColor(200, 40, 30))
+    try:
+        def choose():
+            v._atmo_color[0].click()
+        QTimer.singleShot(50, choose)
+        v.show_atmosphere(v.mapToGlobal(QPoint(100, 100)))
+    finally:
+        QColorDialog.getColor = picked
+    s = atmosphere.settings(v.scene.core)
+    assert s["color"] is not None and abs(s["color"][0] - 200 / 255) < 1e-3 and abs(s["color"][2] - 30 / 255) < 1e-3, s
+    from sketch_machine import light
+    assert atmosphere.uniforms(s, light.SUN_DEFAULT)["b"][:3] == tuple(s["color"]), "the shader gets the chosen colour"
+    assert v.ws.fog_on
+    v.scene.core.undo()
+    assert atmosphere.settings(v.scene.core)["color"] is None, "one undo step back to Auto"
+    v.set_atmosphere(color=[0.1, 0.2, 0.3])
+
+    def back_to_auto():
+        v._atmo_color[1].click()
+        seen["auto2"] = v._atmo_color[1].isChecked()
+        v._atmo_menu.hide()
+    QTimer.singleShot(50, back_to_auto)
+    v.show_atmosphere(v.mapToGlobal(QPoint(100, 100)))
+    assert atmosphere.settings(v.scene.core)["color"] is None and seen["auto2"], "Auto: the background's colour again"
+    v.set_fog(False)  # (the next test starts without haze)

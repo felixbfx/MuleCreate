@@ -27,7 +27,7 @@ for folder in ("brief_package", "brief_recipes", "live_kit"):
         datas += [(os.path.join(base, f), os.path.relpath(base, ROOT)) for f in files]
 binaries = []
 hidden = collect_submodules("sketch_machine") + collect_submodules("glcontext") + collect_submodules("moderngl")
-for package in ("pxr",):  # USD finds its plugins via plugInfo.json next to the libraries
+for package in ("pxr", "OpenEXR"):  # USD finds its plugins via plugInfo.json next to the libraries; OpenEXR: .exr HDRIs
     d, b, h = collect_all(package)
     datas, binaries, hidden = datas + d, binaries + b, hidden + h
 

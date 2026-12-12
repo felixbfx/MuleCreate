@@ -1,7 +1,7 @@
 """Overlay drawing with QPainter: gizmos, light buttons, markers, cursor."""
 import os
 
-from PySide6.QtWidgets import QCheckBox, QFileDialog
+from PySide6.QtWidgets import QCheckBox, QColorDialog, QFileDialog
 
 from .common import *  # noqa: F401,F403
 from .. import atmosphere, ui
@@ -273,6 +273,43 @@ class OverlayMixin:
                 value.setText(text(v))
                 self.set_atmosphere(drag=True, **{key: float(v)})
             slider.valueChanged.connect(changed)
+        # colour of the haze (Felix 12.12.: abstract surroundings): the background's colour by itself ("Auto"), or one
+        # chosen like every other colour in Mule - hue, saturation and brightness in the colour dialog
+        r = len(specs) + 1
+        name = QLabel(tr("Colour"))
+        tip = tr("Colour of the haze - Auto: it follows the background (paper, chalkboard or the horizon of the sky)")
+        name.setToolTip(tip)
+        swatch = QPushButton()
+        swatch.setFixedSize(180, 22)
+        swatch.setToolTip(tip)
+        auto = QPushButton(tr("Auto"))
+        auto.setFlat(True)
+        auto.setCheckable(True)
+        auto.setToolTip(tip)
+        grid.addWidget(name, r, 0)
+        grid.addWidget(swatch, r, 1)
+        grid.addWidget(auto, r, 2)
+
+        def show_color():
+            cur = atmosphere.settings(self.scene.core)
+            c = atmosphere.color(cur, self.renderer.sky_sun)  # (Auto: as the frame shows it)
+            swatch.setStyleSheet("QPushButton { background: rgb(%d, %d, %d); border: 1px solid %s; border-radius: 4px; }"
+                                 % (*(int(round(255 * min(max(x, 0.0), 1.0))) for x in c), ui.LINE))
+            auto.setChecked(cur.get("color") is None)
+
+        def pick_color():
+            cur = atmosphere.color(atmosphere.settings(self.scene.core), self.renderer.sky_sun)
+            menu.hide()  # (the colour dialog is a window of its own)
+            got = QColorDialog.getColor(QColor(*(int(round(255 * min(max(x, 0.0), 1.0))) for x in cur)), self,
+                                        tr("Colour of the haze"))
+            if got.isValid():
+                self.set_atmosphere(color=[got.redF(), got.greenF(), got.blueF()])
+
+        def auto_color():
+            self.set_atmosphere(drag=True, color=None)
+            show_color()
+        swatch.clicked.connect(pick_color)
+        auto.clicked.connect(auto_color)
 
         def refresh():
             cur = atmosphere.settings(self.scene.core)
@@ -281,7 +318,9 @@ class OverlayMixin:
                 slider.setValue(to_s(float(cur[key])))
                 slider.blockSignals(False)
                 value.setText(text(float(cur[key])))
+            show_color()
         refresh()
+        self._atmo_color = (swatch, auto)  # (tests)
         holder = QWidgetAction(menu)
         holder.setDefaultWidget(box)
         menu.addAction(holder)
@@ -374,10 +413,10 @@ class OverlayMixin:
 
         def choose():
             path, _ = QFileDialog.getOpenFileName(self, tr("HDRI image"), os.path.dirname(look_mod.settings(
-                self.scene.core)["hdri"]) or "", tr("HDRI (*.hdr)"))
+                self.scene.core)["hdri"]) or "", tr("HDRI (*.hdr *.exr)"))
             if path:
                 if look_mod.from_hdri({"hdri": path}) is None:
-                    self.notify(tr("This HDRI could not be read (only Radiance .hdr)"))
+                    self.notify(tr("This HDRI could not be read (Radiance .hdr or OpenEXR .exr with RGB channels)"))
                     return
                 self.set_look(drag=True, hdri=path)
                 show_hdri()
