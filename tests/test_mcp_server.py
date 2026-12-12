@@ -8,6 +8,8 @@ import threading
 import time
 import urllib.request
 
+import numpy as np
+
 from tests.harness import H
 from tests.test_brief_content import _scene
 from tests.test_brief_cameras import _hero_shot
@@ -68,7 +70,8 @@ def test_protocol_and_tools(h: H):
         assert [t["name"] for t in tools] == ["scene_brief", "render_view", "note_images", "video_frames", "image_captions",
                                               "set_image_captions", "export_brief", "write_clarified",
                                               "set_hero_prompt", "dictate_note", "review_read", "review_moment",
-                                              "review_note", "review_notes", "insert_images", "edit_note"]
+                                              "review_note", "review_notes", "insert_images", "part_note",
+                                              "edit_note"]
         text = _call(h, server, "scene_brief")["content"][0]["text"]
         assert "## Overview" in text and "Hero cameras: none" in text and "Last brief export: (none" in text
         img = _call(h, server, "render_view", view="persp")["content"][0]
@@ -359,3 +362,41 @@ def test_open_step_readers_run_writers_give_up(h: H):
 
 def file_open(path):
     return _file.open_scene(path)[0]
+
+
+def test_part_note_hangs_a_draft_with_pictures_at_a_part(h: H):
+    """part_note (Felix 09.12.): an agent hangs a picture it made at a part - by part id or by the name of a live
+    part - as a draft note with a leader line to it; the artist accepts it. One undo step."""
+    from PySide6.QtGui import QColor, QImage
+    from sketch_machine.core import model
+    sc = _scene(h)
+    core = sc.core
+    wing = next(o for o in core.objects.values() if o.kind == "mesh" and o.name == "Wing_L")
+    core.write(wing.id, settings=dict(model.raw(wing.settings), live="wing"))
+    core.step()
+    folder = tempfile.mkdtemp()
+    img = QImage(64, 48, QImage.Format_RGB32)
+    img.fill(QColor("orange"))
+    path = os.path.join(folder, "wing_look.png")
+    img.save(path)
+    before = len(_read.notes(sc))
+    server = mcp_server.Server(h.w, port=0).start()
+    try:
+        assert _call(h, server, "part_note", part="wing", text="")["isError"], "empty text"
+        assert _call(h, server, "part_note", part="nothing", text="x")["isError"], "unknown part"
+        r = _call(h, server, "part_note", part="wing", text="Wing from the artist's view, golden hour",
+                  files=[{"path": path, "caption": "Nano Banana"}])
+        assert not r["isError"], r
+        assert "Draft N" in r["content"][0]["text"] and "1 picture" in r["content"][0]["text"]
+        new = [n for n in _read.notes(sc) if n.title.startswith("Wing from")]
+        assert len(_read.notes(sc)) == before + 1 and len(new) == 1
+        n = new[0]
+        assert n.review and n.review.get("by") == "ai" and not n.review.get("review"), "a draft, no recording"
+        kinds = sorted(i["kind"] for i in n.board["items"])
+        assert kinds.count("image") == 1 and "text" in kinds
+        anchor = n.anchors[0]
+        assert np.linalg.norm(np.asarray(anchor.point) - np.array([11, 0.25, 1])) < 10, "at the wing"
+        h.v.undo()
+        assert len(_read.notes(sc)) == before, "one undo step"
+    finally:
+        server.stop()

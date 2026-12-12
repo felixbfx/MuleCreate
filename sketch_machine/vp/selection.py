@@ -3,6 +3,7 @@
 Everything here reads the core. self.selection holds ids (object ids and surface ids), self.edge_selection
 references ("line", object id, line id), self.point_selection ("pt", object id, line id, place) and
 self.seg_selection ("seg", object id, line id, a, b)."""
+
 from .common import *  # noqa: F401,F403
 from .. import fill, instances
 from .. import keymap, prefs
@@ -25,6 +26,43 @@ def _records_pick(fn):
             self.scene.core.pick(before, self._pick_state())
     wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
     return wrapped
+
+
+def _inside_polygon(xy, p):
+    """Does the image point p lie inside the closed polygon xy (N, 2)? (even-odd rule - a ring seen at a slant that
+    overlaps itself in the image still has an inside)"""
+    x, y = xy[:, 0], xy[:, 1]
+    x2, y2 = np.roll(x, -1), np.roll(y, -1)
+    cross = (y > p[1]) != (y2 > p[1])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        at = x + (p[1] - y) * (x2 - x) / (y2 - y)
+    return bool(np.count_nonzero(cross & (p[0] < at)) % 2)
+
+
+def _convex_hull(xy):
+    """Convex hull (M, 2) of the image points xy (N, 2), counter-clockwise (monotone chain)."""
+    pts = np.unique(np.round(xy, 1), axis=0)  # sorted by x, then y
+    if len(pts) > 64:  # points inside the polygon of the extreme points (8 directions) are no hull points
+        d = np.array([[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]], float)
+        ext = pts[np.unique(np.argmax(pts @ d.T, axis=0))]
+        ext = ext[np.argsort(np.arctan2(*(ext - ext.mean(axis=0)).T[::-1]))]  # counter-clockwise
+        if len(ext) >= 3:
+            a, b = ext, np.roll(ext, -1, axis=0)
+            cross = ((b[:, 0] - a[:, 0])[None] * (pts[:, 1, None] - a[:, 1][None])
+                     - (b[:, 1] - a[:, 1])[None] * (pts[:, 0, None] - a[:, 0][None]))
+            pts = pts[~np.all(cross > 1e-9, axis=1)]
+    if len(pts) < 3:
+        return pts
+
+    def half(seq):
+        out = []
+        for p in seq:
+            while len(out) >= 2 and ((out[-1][0] - out[-2][0]) * (p[1] - out[-2][1])
+                                     - (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(p)
+        return out[:-1]
+    return np.array(half(pts) + half(pts[::-1]))
 
 
 class SelectionMixin:
@@ -100,8 +138,12 @@ class SelectionMixin:
             sel_key = self._selection_key()
             stored = lambda: self.ws.selection_pivot[1:] if self.ws.selection_pivot and self.ws.selection_pivot[0] == sel_key else None
             store = lambda point, axes, own: setattr(self.ws, "selection_pivot", (sel_key, point, axes, own))
+            carried = {}
+            for _k, o, fl in picked:
+                if fl is not None and o.kind == "lines" and not model.frozen(fl):
+                    carried.setdefault(o.id, []).append(fl.id)
             target = gizmo_target.CoreTarget(scene, ids, parts=parts, free=lambda: self._free_move, mode=self.ws.knot_mode,
-                                         override=stored, store=store)
+                                         override=stored, store=store, carried=carried)
             if self.ws.axis_mode:  # the gizmo moves only the pivot of the selection
                 target = gizmo_target.CoreAxis(target, lambda p, a: store(p, a, True))
         self.ws.target_cache = (key, target)
@@ -259,7 +301,7 @@ class SelectionMixin:
             if self.gizmo.point_snap is None:
                 self._snap_dot = None
             return
-        point = self._pivot_snap_point(pos) if self._vsnap and self.gizmo.tool == "translate" else None
+        point = self._pivot_snap_point(pos) if self._vsnap and drag["tool"] == "translate" else None
         if (point is None) != (target.snap is None) or point is not None and not np.allclose(point, target.snap):
             target.set_snap(point)
         self._snap_dot = point
@@ -269,7 +311,7 @@ class SelectionMixin:
         line middle or plane corner under the cursor, the source the line end of the selection (position at
         the start) nearest to the target - e.g. a chair leg exactly at the seat corner."""
         drag = self.gizmo._drag
-        if not self._vsnap or drag is None or self.gizmo.tool != "translate":
+        if not self._vsnap or drag is None or drag["tool"] != "translate":
             return None
         if "vpts" not in drag:
             core = self.scene.core
@@ -410,6 +452,7 @@ class SelectionMixin:
             self._leave_notes()
         if self.ws.timing_mode:  # draw/edit leave timing
             self._leave_timing()
+        self.ws.review_tab = False
         self.select_mode = on
         if not on:
             self.ws.edit_set = frozenset()  # remembered set of edited line objects (_active_strokes)
@@ -419,14 +462,16 @@ class SelectionMixin:
         self._changed()
 
     def set_notes_mode(self, on):
-        """Third base state notes (N): create, connect, edit notes; Esc/N back to drawing."""
+        """Third base state notes (N): create, connect, edit notes; off: drawing (Esc/N: back_from_notes)."""
         if self._mode == "extrude":
             self.finish_extrude(False)
         if self._mode == "bevel":
             self._finish_bevel(False)
         if self.ws.timing_mode:
             self._leave_timing()
+        self.ws.review_tab = False
         if on:
+            self.ws.notes_from_edit = self.select_mode or self.notes_mode and self.ws.notes_from_edit
             self.select_mode = False
             self._select_hover = self._band_end = None
             self.ws.notes_visible = True
@@ -435,6 +480,36 @@ class SelectionMixin:
         self.ws.notes_mode = on
         self.toggles_changed.emit()
         self._changed()
+
+    def set_review_tab(self, on=True):
+        """The Review tab (right of Shots): notes underneath – notes and their boards stay at hand, the note board shows
+        beside the view – and the review's tools in the left bar. Off: drawing."""
+        if not on:
+            return self.set_notes_mode(False)
+        self.set_notes_mode(True)
+        self.ws.notes_from_edit = False
+        self.ws.review_tab = True
+        self.toggles_changed.emit()
+        self._changed()
+
+    def back_from_notes(self):
+        """N again or Esc: back to the mode the notes were opened from (drawing or edit). Not out of the Review tab."""
+        if self.ws.review_tab:
+            return
+        if self.ws.notes_from_edit:
+            return self.set_select_mode(True)
+        self.set_notes_mode(False)
+
+    def edit_escape(self):
+        """Esc in edit mode ends the next thing in this order: hardness/smoothing, axis mode, the selection. It never
+        changes the mode (back to drawing: Tab, pen or eraser); a running drag is cancelled before (keyPressEvent)."""
+        if self.ws.value_tool:
+            return self.set_value_tool(None)
+        if self.ws.axis_mode:
+            return self.set_axis_mode(False)
+        if any(self._selection_key()):
+            self._apply_selection()
+            self._changed()
 
     def _leave_notes(self):
         for vp in self.ws.viewports:
@@ -556,7 +631,7 @@ class SelectionMixin:
             if all(whole[ln.id]):
                 refs.append(("line", o.id, ln.id))
             else:
-                segs.append(("seg", o.id, ln.id, a, b))
+                segs += self._piece_segs(o, ln, a, b)
         # (a piece that was selected and now belongs to a wholly selected line does not count twice)
         full = {r[2] for r in refs}
         self._apply_selection(self.selection, self.edge_selection + refs, activate=False, pts=self.point_selection,
@@ -863,7 +938,8 @@ class SelectionMixin:
          self.edge_selection, self.point_selection, self.seg_selection, self.ws.edit_set) = state
 
     def select_loop(self, pos, how):
-        """Double-click: smallest loop through the edge under the cursor, again: next loop.
+        """Double-click: the ring through the edge under the cursor on the side of the line the click lies on
+        (_loops_through), again: the next ring.
         No line, but a drawing surface below: the surface with all its lines."""
         # lines only exactly under the cursor (in dense drawings there is almost one everywhere within the normal snap
         # radius) - beside it the double-click is meant for the drawing surface
@@ -872,7 +948,9 @@ class SelectionMixin:
         if hit is None:
             surface = self._mesh_under(pos)[0]
             if surface is None:
-                plane = self._plane_under(pos)[0]
+                # (points and edges: a plane only at its border, as with the click)
+                plane = self._plane_under(pos)[0] if self.ws.component == "face" else \
+                    read.drawing_plane(core.objects.get(self._plane_border_under(pos)))
                 if plane is not None:  # plane: with the lines on it
                     refs = self._lines_on_plane(plane)
                     self._apply_selection([plane.id] if not plane.preset else [], refs, how)
@@ -894,24 +972,152 @@ class SelectionMixin:
         start = next((e for e in graph if e[0] == lid and e[1] <= i < e[2]), next((e for e in graph if e[0] == lid), None))
         if start is None:
             return
-        # do not offer already filled outlines again
-        filled = [set(read.outlines(fl, o.geo)) for o in read.line_objects(core) for fl in o.surfaces
-                  if fl.kind == ff.KIND]
-        cycles = [c for c in fill.shortest_cycles(graph, start, LOOP_CHOICES + len(filled))
-                  if {e[0] for e in c} not in filled]
-        cycles = cycles[:LOOP_CHOICES] or [[start]]
-        last_id, index = self._fill_last
-        index = index + 1 if last_id == start and how == "replace" else 0
-        self._fill_last = (start, index)
         owner = {ln.id: (o, ln) for o, ln, *_ in pieces}
+        cycles, side = self._loops_through(start, graph, owner, pos, hit)
+        last, index = self._fill_last
+        index = index + 1 if last == (start, side) and how == "replace" else 0
+        self._fill_last = ((start, side), index)
         refs, segs = [], []
         for cid, a, b in cycles[index % len(cycles)]:
             o, ln = owner[cid]
             if a == 0 and b == len(ln.idx) - 1:
                 refs.append(("line", o.id, cid))
-            else:  # piece up to the shared point (T-junction): sub-edge, F/X/Del split the line there
-                segs.append(("seg", o.id, cid, a, b))
+            else:  # piece up to the shared point (T-junction): its edges as sub-edges, F/X/Del split the line there
+                segs += self._piece_segs(o, ln, a, b)
         self._apply_selection((), refs, how, segs=segs)
+
+    LOOP_SIDE_PX = 1.0  # a double-click closer to the line than this (in the image) leans to neither side
+    LOOP_PROBE_PX = 2.0  # at least this far beside the line the side is tested (a click right on it: both sides)
+    LOOP_PATHS = 200  # at most this many rings through the edge are looked at, shortest first (farm 09.12.: a large
+    # ring between small ones came as the 33rd). A count, no clock: the same click gives the same ring on every computer
+
+    def _loops_through(self, start, graph, owner, pos, hit):
+        """The rings through the piece start for the double-click at pos -> ([cycles as lists of pieces, the one to
+        select first at the front, the others for repeated double-clicks], side: +1/-1 of the line the click lies on
+        in the image, 0 right on it).
+        Tendency (Felix 11.12.): a double-click slightly beside the line means the ring on that side - the shortest
+        ring whose area in the image contains the click; then the shortest on the other side; then the further rings
+        (each avoiding the edges of the previous ones). Right on the line: the shortest ring, unfilled outlines
+        first, then the one on its other side. Rings that enclose no area (two lines lying on top of each other,
+        there and back) are never offered - they cannot be filled and look like a single edge."""
+        if graph[start][0] == graph[start][1]:
+            return [[start]], 0
+        probes, side = self._loop_probes(pos, hit)
+        polygon = {}
+
+        def inside(cycle, k):  # does the ring contain probe k in the image? None: cannot be told
+            key = tuple(cycle)
+            if key not in polygon:
+                pts = self._cycle_points(cycle, graph, owner)
+                xy, ok = self.project(pts) if pts is not None else (None, None)
+                polygon[key] = xy if pts is not None and bool(np.all(ok)) else None
+            xy = polygon[key]
+            return None if xy is None or probes is None else _inside_polygon(xy, probes[k])
+
+        def flat(cycle):
+            pts = self._cycle_points(cycle, graph, owner)
+            return pts is None or fill.is_degenerate(pts)
+
+        rings, near, far = [], None, None  # (near: on the clicked side, far: on the other)
+        # a probe outside the image hull of the net around the edge lies in no ring (outer rim): not searched for
+        outside = self._outside_net(start, graph, owner, probes)
+        for cycle in fill.cycles_by_length(graph, start, self.LOOP_PATHS):
+            if flat(cycle):
+                continue
+            rings.append(cycle)
+            if probes is None:
+                break
+            if near is None and inside(cycle, 0):
+                near = cycle
+            if far is None and inside(cycle, 1):
+                far = cycle
+            if (near is not None or outside[0]) and (far is not None or outside[1]):
+                break
+        if not side and rings:  # right on the line: the shortest, unfilled outlines first (they are to be filled)
+            core = self.scene.core
+            filled = [set(read.outlines(fl, o.geo)) for o in read.line_objects(core) for fl in o.surfaces
+                      if fl.kind == ff.KIND]
+            open_ = [c for c in rings if {e[0] for e in c} not in filled]
+            first = open_[0] if open_ else rings[0]
+            k = 0 if inside(first, 0) else 1 if inside(first, 1) else None
+            other = None if k is None else next((c for c in rings if c is not first and inside(c, 1 - k)), None)
+            near, far = first, other
+        further = [c for c in fill.shortest_cycles(graph, start, LOOP_CHOICES) if not flat(c)]
+        out = []
+        for c in [near, far, *rings[:1], *further, *rings[1:]]:
+            if c is not None and c not in out:
+                out.append(c)
+        return (out[:LOOP_CHOICES] or [[start]]), side
+
+    def _loop_probes(self, pos, hit):
+        """Where the side of a double-click on a line is tested: (two image points just beside the hit place - the
+        first on the side of the click, the second mirrored to the other - or None, side +1/-1/0)."""
+        o = self.scene.core.objects[hit[0][1]]
+        pts = read.points(o, o.geo.line(hit[0][2]))
+        i = max(0, min(int(hit[1]), len(pts) - 2))
+        xy, ok = self.project(np.array([pts[i], pts[i + 1], hit[2]], float))
+        along = xy[1] - xy[0]
+        length = float(np.linalg.norm(along))
+        if not bool(np.all(ok)) or length < 1e-6:
+            return None, 0
+        normal = np.array([-along[1], along[0]]) / length
+        offset = float((np.array([pos.x(), pos.y()], float) - xy[2]) @ normal)
+        side = 0 if abs(offset) < self.LOOP_SIDE_PX else (1 if offset > 0 else -1)
+        lean = (side or 1) * max(abs(offset), self.LOOP_PROBE_PX) * normal
+        return (xy[2] + lean, xy[2] - lean), side
+
+    def _outside_net(self, start, graph, owner, probes):
+        """(probe 0, probe 1) -> True where the probe lies outside the convex hull, in the image, of all lines
+        connected to the piece start: every ring through start lies within it, so none can contain that probe (a
+        double-click beside the outer rim of a net - otherwise the search ran to LOOP_PATHS there)."""
+        if probes is None:
+            return False, False
+        nodes, todo = {graph[start][0]}, [graph[start][0]]
+        touching = {}
+        for e, (na, nb, _length) in graph.items():
+            touching.setdefault(na, []).append(e)
+            touching.setdefault(nb, []).append(e)
+        pieces = set()
+        while todo:
+            for e in touching.get(todo.pop(), ()):
+                pieces.add(e)
+                for nxt in graph[e][:2]:
+                    if nxt not in nodes:
+                        nodes.add(nxt)
+                        todo.append(nxt)
+        pts = [read.points(*owner[e[0]])[e[1]:e[2] + 1] for e in sorted(pieces)]
+        xy, ok = self.project(np.vstack(pts))
+        if not bool(np.all(ok)):  # partly behind the camera: no image hull
+            return False, False
+        hull = _convex_hull(np.asarray(xy, float))
+        return tuple(len(hull) >= 3 and not _inside_polygon(hull, np.asarray(p, float)) for p in probes)
+
+    def _cycle_points(self, cycle, graph, owner):
+        """World points of a ring (pieces from _edge_graph, each one starting where the previous one ends - as
+        fill.cycles_by_length and shortest_cycles give them) in running order, or None if they do not join."""
+        node = graph[cycle[0]][0]
+        out = []
+        for e in cycle:
+            na, nb, _ = graph[e]
+            o, ln = owner[e[0]]
+            pts = read.points(o, ln)[e[1]:e[2] + 1]
+            if na == node:
+                out.append(pts[:-1])
+                node = nb
+            elif nb == node:
+                out.append(pts[::-1][:-1])
+                node = na
+            else:
+                return None
+        return np.vstack(out) if node == graph[cycle[0]][0] else None
+
+    @staticmethod
+    def _piece_segs(o, ln, a, b):
+        """Sub-edges of the piece a..b of a line: one per pair of neighbouring knots (a sub-edge is always the piece
+        between two neighbouring knots - a longer one would not count as selected, _changed would drop it: the
+        ring then showed gaps where a line has a corner of its own inside the piece)."""
+        ks = [k for k in node_from(ln) if a <= k <= b]
+        return [("seg", o.id, ln.id, p, q) for p, q in zip(ks[:-1], ks[1:])]
 
     def _line_pieces(self):
         """The shown lines split at the knots they share with other shown lines (crossing, T-junction) into pieces

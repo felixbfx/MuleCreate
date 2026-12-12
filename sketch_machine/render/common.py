@@ -7,7 +7,22 @@ import moderngl
 import numpy as np
 
 
+# Scatter (geometry.Scatter): the prototype is drawn once per instance - per instance the three rows of its placement
+# (object point = A·p + b) come as attributes; instanced = 0 (every other draw) leaves the point as it is
+PLACED_LIB = """
+uniform float instanced;
+in vec4 i_r0;
+in vec4 i_r1;
+in vec4 i_r2;
+vec4 placed(vec3 p) {
+    vec4 q = vec4(p, 1.0);
+    return instanced > 0.5 ? vec4(dot(i_r0, q), dot(i_r1, q), dot(i_r2, q), 1.0) : q;
+}
+"""
+
+
 PICTURE_UNIT = 13  # texture unit of the projected images
+HDRI_UNIT = 14  # texture unit of the HDRI background
 
 
 SURF_UNIT = 12  # texture unit of the surface table (SURF_DATA)
@@ -145,24 +160,57 @@ uniform mat4 shadow_vp;
 uniform sampler2D shadow_map;
 uniform float shadow_bias;
 uniform float shadow_lift;  // world distance towards the sun by which lines are checked
+uniform vec3 shadow_haze;   // atmosphere.shadow_haze: optical depth to the sun at the base, falloff, base height (x = 0: none)
+float haze_soft(vec3 world) {
+    // how much of the sunlight the haze column above this point (towards the sun) has scattered:
+    // 0 clear ... 1 only diffuse light (no shadow) - a thin low layer keeps near shadows, deep thick fog removes them
+    if (shadow_haze.x <= 0.0) return 0.0;
+    float tau = shadow_haze.x * exp(clamp(-shadow_haze.y * (world.y - shadow_haze.z), -60.0, 60.0));
+    return 1.0 - exp(-tau);
+}
 float in_shadow(vec3 world) {
-    // Sun shadow map: is something between this point and the sun? (3x3 averaged: soft edges)
+    // Sun shadow map: is something between this point and the sun? (3x3 averaged: soft edges; in haze softer and
+    // weaker, in thick fog gone)
     if (shadow_on < 0.5) return 0.0;
     vec4 sp = shadow_vp * vec4(world, 1.0);
     vec3 q = sp.xyz / sp.w * 0.5 + 0.5;
     if (q.x <= 0.0 || q.x >= 1.0 || q.y <= 0.0 || q.y >= 1.0 || q.z >= 1.0) return 0.0;
-    vec2 texel = 1.0 / vec2(textureSize(shadow_map, 0));
+    float soft = haze_soft(world);
+    vec2 texel = 1.0 / vec2(textureSize(shadow_map, 0)) * (1.0 + %(spread)s * soft);
     float hit = 0.0;
     for (int i = -1; i <= 1; i++)
         for (int j = -1; j <= 1; j++)
             hit += q.z - shadow_bias > texture(shadow_map, q.xy + vec2(i, j) * texel).r ? 1.0 : 0.0;
-    return hit / 9.0;
+    return hit / 9.0 * (1.0 - soft);
 }
 uniform float dome;  // share of the sky light (dome light): shapes stay readable in shadow too
 vec3 sun_and_sky(vec3 n, float sun_part, vec3 sky) {
     // sun_part: sunlight including shadow; plus light from the whole sky - full at the top, less towards the bottom, slightly blue
     float up = band(0.5 + 0.5 * n.y);
     return mix(vec3(sun_part), up * mix(vec3(1.0), sky, 0.5), dome);
+}
+""" % {"spread": "5.0"}  # (blur at full haze in texel spacings)
+
+
+LOOK_LIB = """
+uniform float look_real;      // 1: realistic look (look.py) - only where the light is on
+uniform float look_exposure;  // 2^EV
+uniform vec3 look_sun;        // linear irradiance of the sun
+uniform vec3 look_zen;        // sky light from straight above
+uniform vec3 look_hor;        // sky light from the horizon
+uniform vec3 look_ground;     // light bounced from the ground (undersides)
+vec3 look_aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+vec3 look_srgb(vec3 c) {
+    return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+vec3 look_shade(vec3 albedo, vec3 n, float sun_part) {
+    // albedo linear; sun_part: n.l with the shadow; the sky as a hemisphere (zenith -> horizon), below it the ground
+    float up = clamp(n.y, -1.0, 1.0);
+    vec3 sky = mix(look_hor, look_zen, max(up, 0.0));
+    vec3 e = look_sun * sun_part + mix(look_ground, sky, smoothstep(-0.6, 0.6, up));
+    return look_srgb(look_aces(albedo * e * look_exposure));
 }
 """
 
@@ -282,6 +330,54 @@ bool on_layer(vec3 p) {
 """
 
 
+# Atmosphere (atmosphere.py): exponential height fog per pixel, over every visible colour. Uniforms set by
+# Renderer._fog_uniforms; fog_a.x <= 0: off. Names all start with fog_ (no clash with eye, sun_col … of the programs).
+FOG_LIB = """
+uniform vec4 fog_a;       // density (1/m), falloff (1/m), base height, start distance
+uniform vec4 fog_b;       // haze colour, highest opacity
+uniform vec4 fog_glow;    // sun glow colour (times its strength), exponent
+uniform vec3 fog_sun;     // direction to the sun
+uniform vec3 fog_eye;     // camera position
+uniform vec3 fog_back;    // the camera looks along -fog_back
+uniform float fog_ortho;  // 1: orthographic view
+float fog_shape(float x) {  // (1 - exp(-x)) / x, steady at 0
+    return abs(x) < 1e-4 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+}
+vec3 fog_tint(vec3 dir) {
+    return fog_b.rgb + fog_glow.rgb * pow(max(dot(dir, fog_sun), 0.0), fog_glow.w);
+}
+float fog_amount(vec3 p, out vec3 dir) {
+    // orthographic: the eye is a point in the camera's plane straight in front of p (haze by depth from there, as a
+    // perspective camera at the same place would see it; the view volume itself reaches far in front of the camera)
+    vec3 e = fog_ortho > 0.5 ? p + fog_back * max(dot(fog_eye - p, fog_back), 0.0) : fog_eye;
+    vec3 d = p - e;
+    float len = length(d);
+    dir = d / max(len, 1e-6);
+    float far = len - fog_a.w;
+    if (fog_a.x <= 0.0 || far <= 0.0) return 0.0;
+    float sy = e.y + d.y * (fog_a.w / max(len, 1e-6));  // the ray starts at the start distance
+    float tau = fog_a.x * exp(clamp(-fog_a.y * (sy - fog_a.z), -60.0, 60.0)) * far
+              * fog_shape(clamp(fog_a.y * (p.y - sy), -60.0, 60.0));
+    return min(1.0 - exp(-max(tau, 0.0)), fog_b.a);
+}
+vec3 fogged(vec3 rgb, vec3 p) {
+    vec3 dir;
+    float k = fog_amount(p, dir);
+    return k > 0.0 ? mix(rgb, fog_tint(dir), k) : rgb;
+}
+vec3 fog_sky(vec3 rgb, vec3 dir) {  // a ray into the distance: the paper behind everything
+    if (fog_a.x <= 0.0) return rgb;
+    // upward: the haze left above the camera; downward the ray meets the (endless) layer: full - softly over a few
+    // degrees around the horizon, otherwise a camera above a low morning fog sees a hard line across the paper
+    float up = max(dir.y, 0.0) + 1e-3;
+    float sy = fog_eye.y + up * fog_a.w;
+    float tau = fog_a.x * exp(clamp(-fog_a.y * (sy - fog_a.z), -60.0, 60.0)) / max(fog_a.y * up, 1e-6);
+    float k = mix(min(1.0 - exp(-tau), fog_b.a), fog_b.a, smoothstep(0.03, -0.08, dir.y));
+    return mix(rgb, fog_tint(dir), k);
+}
+"""
+
+
 PICTURE_FS = """
 #version 330
 uniform mat4 picture_m;
@@ -293,7 +389,7 @@ uniform vec4 owner;
 uniform float under;
 in vec3 v_world;
 out vec4 f_color;
-""" + "%OCCL%" + """
+""" + "%OCCL%" + FOG_LIB + """
 void main() {
     vec4 c = picture_m * vec4(v_world, 1.0);
     if (c.w <= 0.0) discard;
@@ -302,7 +398,7 @@ void main() {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) discard;
     float vis = cover(v_world, owner);
     if (vis <= 0.0) discard;
-    f_color = vec4(tex.rgb, tex.a * vis);
+    f_color = vec4(fogged(tex.rgb, v_world), tex.a * vis);
 }
 """
 
@@ -343,7 +439,7 @@ uniform float under;  // on a surface: this opacity (glaze of the plane, 0 = gon
 uniform float soft;   // 1: uninvolved plane (neither drawing plane nor selected) - also IN FRONT of a surface only the glaze
 in vec3 v_world;
 out vec4 f_color;
-""" + NOISE + PAPER_LIB + OCCL_LIB + """
+""" + NOISE + PAPER_LIB + OCCL_LIB + FOG_LIB + """
 void main() {
     // Derivatives before every discard (afterwards they are undefined in the neighbouring pixels: black pixels at the surface edge)
     vec3 cr = cross(dFdx(v_world), dFdy(v_world));
@@ -370,7 +466,7 @@ void main() {
         a = mix(a, under, front_opacity());  // uninvolved in front of a surface: only the glaze, in front of the paper full
     }
     if (a <= 0.0) discard;
-    f_color = vec4(color.rgb * (1.0 + grain * 0.06 * tex), a * vis);
+    f_color = vec4(fogged(color.rgb * (1.0 + grain * 0.06 * tex), v_world), a * vis);
 }
 """
 
@@ -396,7 +492,7 @@ uniform float reach;      // fade out up to this distance
 uniform vec4 owner;
 in vec3 v_world;
 out vec4 f_color;
-""" + OCCL_LIB + """
+""" + OCCL_LIB + FOG_LIB + """
 void main() {
     vec3 d = v_world - origin;
     float s = dot(d, axis_u), t = dot(d, axis_v);
@@ -419,7 +515,7 @@ void main() {
     float ink = max(grid_alpha * lines, tile_alpha * tiles);
     float a = (fill.a + ink) * fade * vis;
     if (a < 0.002) discard;
-    f_color = vec4(mix(fill.rgb, line, min(1.0, ink / max(a / max(fade, 1e-6), 1e-6))), a);
+    f_color = vec4(fogged(mix(fill.rgb, line, min(1.0, ink / max(a / max(fade, 1e-6), 1e-6))), v_world), a);
 }
 """
 
@@ -445,7 +541,7 @@ uniform vec3 cam_up;
 uniform vec3 cam_back;
 uniform float view_tan;   // tan(half the opening angle), also orthographic (then it only turns along)
 out vec4 f_color;
-""" + NOISE + PAPER_LIB + """
+""" + NOISE + PAPER_LIB + FOG_LIB + """
 void main() {
     vec2 ndc = gl_FragCoord.xy / size * 2.0 - 1.0;
     vec3 dir = normalize(-cam_back + ndc.x * view_tan * (size.x / size.y) * cam_right + ndc.y * view_tan * cam_up);
@@ -456,10 +552,73 @@ void main() {
     vec2 uv = gl_FragCoord.xy / size - 0.5;
     float shade = 1.0 + stain * 2.0 * blotch + grain * (0.9 * tooth + 0.6 * fibers);
     shade *= 1.0 - vignette * dot(uv, uv) * 1.6;
-    f_color = vec4(paper * shade, 1.0);
+    f_color = vec4(fog_sky(paper, dir) * shade, 1.0);  // (the paper keeps its grain under the haze)
 }
 """
 
+
+
+# Sky mode (theme.sky, sky.py): instead of the paper the sky of the scene's sun - gradient zenith -> horizon, warmer on
+# the sun's side, glow and disc around the sun, below the horizon a muted ground haze; a whisper of paper grain stays
+SKY_FS = """
+#version 330
+uniform vec2 size;
+uniform vec3 cam_right;
+uniform vec3 cam_up;
+uniform vec3 cam_back;
+uniform float view_tan;
+uniform float grain;
+uniform vec3 sky_zenith;
+uniform vec3 sky_horizon;
+uniform vec3 sky_toward;
+uniform vec3 sky_ground;
+uniform vec3 sky_sun;
+uniform vec3 sky_glow;
+uniform vec3 sky_disc;
+out vec4 f_color;
+""" + NOISE + PAPER_LIB + FOG_LIB + """
+void main() {
+    vec2 ndc = gl_FragCoord.xy / size * 2.0 - 1.0;
+    vec3 dir = normalize(-cam_back + ndc.x * view_tan * (size.x / size.y) * cam_right + ndc.y * view_tan * cam_up);
+    float c = dot(dir, sky_sun);
+    vec2 fd = dir.xz, fs = sky_sun.xz;
+    float flat_c = dot(fd, fs) / max(length(fd) * length(fs), 1e-6);
+    vec3 hor = mix(sky_horizon, sky_toward, pow(max(flat_c, 0.0), 2.0));
+    vec3 rgb = dir.y >= 0.0 ? mix(hor, sky_zenith, pow(max(dir.y, 0.0), 0.55))
+                            : mix(hor, sky_ground, smoothstep(0.0, 0.25, -dir.y));
+    float g = pow(max(c, 0.0), 6.0) * 0.6 + pow(max(c, 0.0), 64.0) * 0.6;
+    rgb = min(rgb + sky_glow * g, vec3(1.0));
+    float disc = smoothstep(0.99975, 0.99988, c) * step(-0.01, dir.y);  // (soft edge: no stair steps)
+    rgb = mix(rgb, sky_disc, disc);
+    float tooth = vnoise3(dir * 1300.0) - 0.5;
+    rgb *= 1.0 + grain * 0.35 * tooth;
+    f_color = vec4(fog_sky(rgb, dir), 1.0);
+}
+"""
+
+HDRI_FS = """
+#version 330
+uniform vec2 size;
+uniform vec3 cam_right;
+uniform vec3 cam_up;
+uniform vec3 cam_back;
+uniform float view_tan;
+uniform sampler2D hdri;
+uniform float hdri_rot;    // radians about +Y (hdri.directions)
+uniform float hdri_gain;   // normalization (hdri.load scale) x exposure
+out vec4 f_color;
+""" + FOG_LIB + """
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+void main() {
+    vec2 ndc = gl_FragCoord.xy / size * 2.0 - 1.0;
+    vec3 dir = normalize(-cam_back + ndc.x * view_tan * (size.x / size.y) * cam_right + ndc.y * view_tan * cam_up);
+    float phi = atan(dir.x, -dir.z) - hdri_rot;
+    vec2 uv = vec2(fract((phi + 3.14159265) / 6.28318531), acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265);
+    vec3 c = aces(texture(hdri, uv).rgb * hdri_gain);
+    c = mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+    f_color = vec4(fog_sky(c, dir), 1.0);
+}
+"""
 
 CALM_FULL, CALM_NONE = 5.0, 30.0  # light steps: up to 5 steps fully smoothed, from 30 not at all (in between proportionally)
 

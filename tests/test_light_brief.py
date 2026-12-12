@@ -60,11 +60,179 @@ def test_light_export_brings_the_contract_and_no_hooks(h: H):
     project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()
     assert "**In one sentence:** Build the bike" in project and "`CONTRACT.md`" in project and "{{" not in project
     assert work.replace(os.sep, "/") in project
+    # the live folder for a Live Review in Mule (05.12.): made with the export, project.md points at it, Mule uses it
+    live_dir = os.path.join(work, "live")
+    for f in ("README.md", "mule_live.py", "parts", "versions", "feedback"):
+        assert os.path.exists(os.path.join(live_dir, f)), f
+    assert brief_v4.live_dir(folder) == live_dir and "`live/`" in project and "`live/README.md`" in project
+    from sketch_machine import live
+    was = h.w.last_brief
+    h.w.last_brief = folder
+    try:
+        assert os.path.normcase(live.brief_folder(h.w)) == os.path.normcase(live_dir), "a scene with a brief: no choosing"
+    finally:
+        h.w.last_brief = was
     for word in ("rules.md", "conductor.md", "gate.conf", "SET: level", "round_qc", "QC"):
         assert word not in project, f"no process of the package in project.md: {word}"
     md = open(os.path.join(folder, "brief.md"), encoding="utf-8").read()
     assert "`CONTRACT.md`" in md and "`conductor.md`" not in md and "rule 9" not in md
     assert "commitment 2" in md, "the reading aid points at the contract for how closely lines bind"
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_short_first_message_and_units_map(h: H):
+    """The first message is short (commitment 1, FIRST_MESSAGE.md): the run brief goes to plan.md; the work folder's
+    units_map.py colours the colour-ID maps by the division - one overview picture instead of piece names."""
+    import subprocess
+    import sys
+    from PySide6.QtGui import QColor, QImage
+    root = tempfile.mkdtemp(prefix="light_units_")
+    _sc, folder, files = _export_light(h, root)
+    assert "FIRST_MESSAGE.md" in files
+    contract = open(os.path.join(folder, "CONTRACT.md"), encoding="utf-8").read()
+    assert "`plan.md`" in contract and "short first message" in contract and "plan_confirmed_RR.md" in contract
+    start = autoprompt("bike", folder, {})
+    assert "plan.md" in start and "FIRST_MESSAGE.md" in start
+    tool = os.path.join(brief_v4.work_dir(folder), "tools", "units_map.py")
+    assert os.path.isfile(tool)
+    data = json.load(open(os.path.join(folder, "brief.json"), encoding="utf-8"))
+    parts = [e["part"] for e in data["id_colors"]]
+    assert parts, data["id_colors"]
+    units = os.path.join(root, "units.json")
+    json.dump({"Wing": parts[:1], "Gone": ["M99"]}, open(units, "w", encoding="utf-8"))
+    out = os.path.join(root, "pics")
+    run = subprocess.run([sys.executable, tool, folder, units, "--out", out], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+    assert "M99" in run.stdout, "what the maps can't show is named"
+    cam = next(c for c in data["cameras"] if c.get("id_image"))
+    img = QImage(os.path.join(out, f"units_{cam['id']}.png"))
+    ids = QImage(os.path.join(folder, cam["id_image"]))
+    assert img.width() == ids.width() + 260, "picture plus legend column"
+    first = QColor(data["id_colors"][0]["color"]).rgb() & 0xFFFFFF
+    spot = next(((x, y) for y in range(0, ids.height(), 3) for x in range(0, ids.width(), 3)
+                 if (ids.pixel(x, y) & 0xFFFFFF) == first), None)
+    assert spot is not None
+    c = QColor(img.pixel(*spot))
+    assert c.red() > c.blue() + 60, ("first piece in the first palette colour (orange)", c.getRgb())
+    run = subprocess.run([sys.executable, tool, folder, units, "--out", out, "--only", parts[0]],
+                         capture_output=True, text=True)
+    assert run.returncode == 0 and os.path.isfile(os.path.join(out, f"only_{parts[0]}_{cam['id']}.png")), run.stderr
+    # the frame line always names time and budget; the first round's frozen plan has a fixed name
+    shape = open(os.path.join(folder, "FIRST_MESSAGE.md"), encoding="utf-8").read()
+    assert "time and budget always" in contract and "time and budget always" in shape
+    assert "RR = 00 for the first round, otherwise the review round number" in contract
+    readme = open(os.path.join(brief_v4.work_dir(folder), "tools", "README_FIRST.md"), encoding="utf-8").read()
+    assert "`python tools/units_map.py --help`" in readme, "run from the work folder, as the README says"
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_first_message_comes_first(h: H):
+    """The first message within minutes (11.12.: a run sent it after 22 minutes - spec, audit and gate helpers ran
+    before it): the contract, START_HERE.md, FIRST_MESSAGE.md and LESSONS.md say what is read before it, and that the
+    library, helpers and checks come after the artist's answer; project.md names the pictures for the first message."""
+    root = tempfile.mkdtemp(prefix="light_first_")
+    _sc, folder, _files = _export_light(h, root)
+    read = lambda f: open(os.path.join(folder, f), encoding="utf-8").read()  # noqa: E731
+    contract, start, shape, lessons, project = (read(f) for f in (
+        "CONTRACT.md", "START_HERE.md", "FIRST_MESSAGE.md", "LESSONS.md", "project.md"))
+    one = contract[contract.index("1. **Understand"):contract.index("\n2. **")]
+    rule = one[one.index("**The first message comes within minutes:**"):one.index("**`plan.md`**")]
+    assert "the artist's answer is its check" in rule
+    before, after = rule.split("Everything else")
+    for f in ("`FIRST_MESSAGE.md`", "`project.md`", "`brief.md`", "`LESSONS.md`", "`plan.md`"):
+        assert f in before, f"read or written before the first message: {f}"
+    for f in ("`lessons/`", "helpers", "checks of `plan.md` or the message", "commitment 5"):
+        assert f in after and f not in before, f"after the artist's answer: {f}"
+    assert one.index("within minutes") < one.index("Nothing is built before the artist confirms")
+    assert "within minutes" in start and "after the artist's answer" in start
+    assert "after the artist's answer, open one only when your build touches" in start, "lessons/ after the answer"
+    assert "within minutes" in shape and "the artist's answer is its check" in shape
+    assert "the first message has one check, the artist's answer" in lessons
+    assert "## Pictures to open before your first message" in project
+    for word in ("Claude", "Gemini", "Codex", "Antigravity", "teamwork"):
+        assert word not in rule + shape + lessons, f"no product names in the recipe texts: {word}"
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _run_units_map(tool, *args):
+    """units_map.py as in Mule's own Python: PySide6 but no Pillow, and no font folder set by anyone."""
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "QT_QPA_FONTDIR"}
+    env["PYTHONIOENCODING"] = "utf-8"
+    code = ("import runpy, sys; sys.modules['PIL'] = None; sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')")
+    return subprocess.run([sys.executable, "-c", code, tool, *args], capture_output=True, text=True,
+                          encoding="utf-8", env=env)
+
+
+def test_units_map_holds_up(h: H):
+    """units_map.py (check of v0.99.349): without Pillow the legend is readable text, not boxes; a piece name with
+    "/" still gives a file; a picture that can't be saved is an error, not a success; units.json may carry a BOM; a
+    string instead of a list is refused with a clear message; parts in no piece are visibly mid grey; --help shows
+    the whole usage."""
+    from PySide6.QtGui import QColor, QImage
+    root = tempfile.mkdtemp(prefix="light_units2_")
+    _sc, folder, _files = _export_light(h, root)
+    tool = os.path.join(brief_v4.work_dir(folder), "tools", "units_map.py")
+    data = json.load(open(os.path.join(folder, "brief.json"), encoding="utf-8"))
+    parts = [e["part"] for e in data["id_colors"]]
+    cam = next(c for c in data["cameras"] if c.get("id_image"))
+    ids = QImage(os.path.join(folder, cam["id_image"]))
+    w, row_h = ids.width(), 26
+    out = os.path.join(root, "pics")
+    units = os.path.join(root, "units.json")
+    with open(units, "w", encoding="utf-8-sig") as fh:  # Notepad and PowerShell write a BOM
+        json.dump({"Wing": parts[:1], "Tail": ["M98"], "Keel": ["M99"]}, fh)
+    run = _run_units_map(tool, folder, units, "--out", out)
+    assert run.returncode == 0, run.stderr + run.stdout
+    img = QImage(os.path.join(out, f"units_{cam['id']}.png"))
+
+    def ink(k):  # dark pixels of legend row k (k = -1: the title)
+        y0 = 8 + row_h * (k + 1)
+        return [(x - w, y - y0) for y in range(y0, y0 + row_h) for x in range(w + 38, w + 250)
+                if QColor(img.pixel(x, y)).lightness() < 170]
+
+    assert len(ink(-1)) > 20 and len(ink(0)) > 20, ("legend text drawn", len(ink(-1)), len(ink(0)))
+    # rows 1 and 2: "Tail (not visible here)" and "Keel (not visible here)" - same length, other letters
+    assert ink(1) and ink(1) != ink(2), "legend is readable text, not the same boxes for every letter"
+    # parts in no piece: mid grey in the picture and a grey swatch in the legend (here: every part)
+    json.dump({"Tail": ["M98"]}, open(units, "w", encoding="utf-8"))
+    run = _run_units_map(tool, folder, units, "--out", out, "--camera", cam["id"])
+    assert run.returncode == 0, run.stderr + run.stdout
+    img = QImage(os.path.join(out, f"units_{cam['id']}.png"))
+    keys = {QColor(e["color"]).rgb() & 0xFFFFFF for e in data["id_colors"]}
+    spot = next(((x, y) for y in range(0, ids.height(), 3) for x in range(0, ids.width(), 3)
+                 if (ids.pixel(x, y) & 0xFFFFFF) in keys), None)
+    assert spot is not None, "a part is visible in the camera"
+    c = QColor(img.pixel(*spot))
+    assert 110 <= c.red() <= 190 and max(c.red(), c.green(), c.blue()) - min(c.red(), c.green(), c.blue()) < 12, (
+        "part in no piece is mid grey", c.getRgb())
+    sw = QColor(img.pixel(w + 21, 8 + row_h * 2 + 10))  # row 0: Tail (not visible here), row 1: in no piece
+    assert 110 <= sw.red() <= 190 and sw.red() == sw.green() == sw.blue(), ("grey swatch", sw.getRgb())
+    # a piece name with "/" still gives the file it prints
+    json.dump({"Wing/left": parts[:1], "Wing_left": parts[1:2]}, open(units, "w", encoding="utf-8"))
+    run = _run_units_map(tool, folder, units, "--out", out, "--only", "Wing/left", "--camera", cam["id"])
+    printed = [ln for ln in run.stdout.splitlines() if ln.endswith(".png")]
+    assert run.returncode == 0 and printed and all(os.path.isfile(p) for p in printed), (run.returncode, run.stdout,
+                                                                                        run.stderr)
+    # ... and never the file of another name that looks the same once cleaned
+    run2 = _run_units_map(tool, folder, units, "--out", out, "--only", "Wing_left", "--camera", cam["id"])
+    printed2 = [ln for ln in run2.stdout.splitlines() if ln.endswith(".png")]
+    assert run2.returncode == 0 and printed2 and set(printed2).isdisjoint(printed), ("own file per name", printed,
+                                                                                     printed2)
+    assert all(os.path.isfile(p) for p in printed + printed2)
+    # a picture that can't be written is an error
+    blocked = os.path.join(root, "blocked")
+    os.makedirs(os.path.join(blocked, f"only_{parts[0]}_{cam['id']}.png"))
+    run = _run_units_map(tool, folder, units, "--out", blocked, "--only", parts[0])
+    assert run.returncode != 0 and "could not write" in run.stderr, (run.returncode, run.stdout, run.stderr)
+    # a string instead of a list of part ids
+    json.dump({"Hull": parts[0]}, open(units, "w", encoding="utf-8"))
+    run = _run_units_map(tool, folder, units, "--out", out)
+    assert run.returncode != 0 and "list" in run.stderr and "Hull" in run.stderr, (run.returncode, run.stderr)
+    run = _run_units_map(tool, "--help")
+    assert run.returncode == 0 and '{"Hull": ["M1", "M3"]' in run.stdout and "--only NAME" in run.stdout, run.stdout
     shutil.rmtree(root, ignore_errors=True)
 
 

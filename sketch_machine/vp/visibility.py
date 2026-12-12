@@ -11,6 +11,31 @@ class VisibilityMixin:
         self.toggles_changed.emit()
         self._changed()
 
+    def set_purpose_view(self, mode, oid=None):
+        """Imports with proxies: show the render or the proxy form - of the whole scene (oid None) or of one import
+        (oid: a null of the import; a mesh hands it on to the null above it, so its render/proxy twin beside it follows
+        the same choice; mode None: as the scene). Display only, saved with the scene, one undo step."""
+        from ..core import hierarchy
+        core = self.scene.core
+        target = 0 if oid is None else read.purpose_holder(core, oid)
+        if target is None or target == 0 and 0 not in core.objects:
+            return
+        # the scene's choice also reaches the live parts: the null "Live" gives up its own (it starts with "proxy");
+        # a choice made per part stays
+        lift = [o.id for o in core.objects.values() if oid is None and o.kind == "null" and o.settings.get("live_root")
+                and o.settings.get(read.PURPOSE_KEY) is not None]
+        old = core.objects[target].settings.get(read.PURPOSE_KEY) if target in core.objects else None
+        if old == mode and not lift:
+            return
+        for n in lift:
+            hierarchy.settings_set(core, n, **{read.PURPOSE_KEY: None})
+        if old != mode:
+            hierarchy.settings_set(core, target, **{read.PURPOSE_KEY: mode})
+        core.step()
+        for vp in self.ws.viewports:
+            vp._changed()
+        self.toggles_changed.emit()
+
     def set_xray(self, on):
         self.xray = on
         self.toggles_changed.emit()

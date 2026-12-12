@@ -140,8 +140,8 @@ class ComponentEditMixin:
         return (ref, None) if ref is not None else None
 
     def _aid_under(self, pos):
-        """Plane or mesh under the cursor (drawing surfaces belong in surface mode)."""
-        id = self._surface_under(pos)[0]
+        """Plane (only at its border) or mesh under the cursor (drawing surfaces belong in surface mode)."""
+        id = self._plane_border_under(pos) or self._mesh_under(pos)[0]
         return id if read.kind(self.scene.core, id) in ("plane", "mesh") else None
 
     def _component_click(self, pos, how):
@@ -150,9 +150,9 @@ class ComponentEditMixin:
         if null is not None:
             return self._select_click(null, how)
         if comp == "point":
+            if how == "remove" and (line := self._insert_hit(pos)) is not None:
+                return self._insert_point(line)  # Ctrl + click on a line: insert point
             ref = self._point_under(pos)
-            if ref is None and how == "remove" and self._edge_under(pos) is not None:
-                return self._insert_point(pos)  # Ctrl + click on a line: insert point
             if ref is not None:
                 return self._apply_selection((), (), how, pts=[ref])
             if how == "add" and self._take_along(pos):
@@ -191,15 +191,67 @@ class ComponentEditMixin:
             self.selection = list(self.selection) + keep
         return bool(self.jump_to_object(pos, "add", components=False))
 
-    def _insert_point(self, pos):
-        """Ctrl + click in point mode: insert a point on the line under the cursor (and select it)."""
-        from ..core import tool as wz
+    def _insert_hit(self, pos):
+        """The line (hit of _edge_under) into which Ctrl + pressing here inserts a point, otherwise None: point mode, no
+        point and no null under the cursor. Asked by the click, by the drag and by the preview while hovering."""
+        if self.ws.component != "point" or self._null_under(pos) is not None or self._point_under(pos) is not None:
+            return None
         hit = self._edge_under(pos)
+        return hit if hit is not None and self._line_of(hit[0]) is not None else None
+
+    def _insert_preview(self, pos):
+        """Ctrl held in point mode: the point in space where a press would insert one, otherwise None."""
+        if not self._ctrl or not self.select_mode or self.ws.value_tool or pos is None:
+            return None
+        hit = self._insert_hit(pos)
+        return hit[2] if hit is not None else None
+
+    def _insert_drag(self, pos):
+        """Ctrl + pressing on a line and dragging on: insert a point there and move it at once, parallel to the screen
+        (as with the middle of the gizmo). Inserting and moving are one undo step each. -> has a drag begun?"""
+        hit = self._insert_hit(pos) if self._press_how == "remove" and not self.ws.axis_mode else None
+        if hit is None:
+            return False
+        self._insert_point(hit)
+        self._begin_transform(("center",), pos, self.transform_target, grab=hit[2])
+        self._ctrl_used = True  # (Ctrl meant the inserting, it does not snap the movement as well)
+        return True
+
+    def _point_drag(self, pos):
+        """Pressing on a point and dragging: the point moves at once, parallel to the screen at its depth - with the rest
+        of the selection if it belongs to it, otherwise it is selected first. Only points one sees (or has selected).
+        Shift and Ctrl are the selection rectangle. -> has a drag begun?"""
+        if self.ws.component != "point" or self._press_how != "replace" or self.ws.axis_mode:
+            return False
+        ref = self._point_under(pos)
+        if ref is None:
+            return False
+        at, chosen = self._point_pos(ref), self._is_chosen_point(ref)
+        if not chosen and not self.xray and selection.occluded(self._vis(), self._cam_projection(), at):
+            return False
+        if not chosen:
+            self._apply_selection((), (), "replace", pts=[ref])
+        self._begin_transform(("center",), pos, self.transform_target, grab=at)
+        return True
+
+    def _is_chosen_point(self, ref):
+        """Is this point (row of the point table) selected - also when another line names it?"""
+        return self._point_row(ref) in map(self._point_row, self.point_selection)
+
+    def _beneath_gizmo(self, pos):
+        """Is there something a click through a handle of the gizmo can select? Points and edges: only those; surface
+        mode: a surface, a mesh or a copy (planes lie behind everything and do not count)."""
+        if self.ws.axis_mode:
+            return False
+        if self.ws.component != "face":
+            return self._component_hover(pos) is not None
+        return (self._instance_surface_under(pos) or self._instance_line_under(pos) or self._mesh_under(pos)[0]) is not None
+
+    def _insert_point(self, hit):
+        """Insert a point where the line was hit (_insert_hit) and select it."""
+        from ..core import tool as wz
         core = self.scene.core
-        o = core.objects.get(hit[0][1]) if hit else None
-        ln = o.geo.line(hit[0][2]) if o is not None and o.kind == "lines" else None
-        if ln is None:
-            return
+        o, ln = self._line_of(hit[0])
         _, i, t = wz.next_position(o.geo.points(ln), o.transform.local(hit[2]))
         geo, k = wz.node_inserted(o.geo, ln.id, i, t)  # (as components.insert_point)
         core.write(o.id, geo=geo)

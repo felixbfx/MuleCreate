@@ -135,8 +135,8 @@ DE = {
         'Werkzeuge',
     'Magnet: stroke start and end snap to lines (snap radius in pixels) – off: draw freely':
         'Magnet: Strichanfang und -ende rasten an Linien ein (Fangradius in Pixeln) – aus: frei zeichnen',
-    'Smooth: the pen tip trails behind the cursor on a string (0 = off)':
-        'Smooth: Stiftspitze hängt an einer Schnur hinter dem Cursor (0 = aus)',
+    'Smooth: the pen tip trails behind the cursor on a string – its radius in world units, 1 mm to 10 m (0 = off)':
+        'Glätten: die Stiftspitze läuft dem Cursor an einer Schnur hinterher – ihr Radius in Welt-Einheiten, 1 mm bis 10 m (0 = aus)',
     'Switch swatches: grays ⇄ recently used colors':
         'Felder umschalten: Grautöne ⇄ zuletzt benutzte Farben',
     'Pressure sensitivity':
@@ -401,16 +401,26 @@ DE = {
         'nichts – normaler Export, ein neuer Brief',
     'Choose …':
         'Wählen …',
-    'Brief folder the running chat works in – this export becomes a review round in it':
-        'Brief-Ordner, in dem der laufende Chat arbeitet – dieser Export wird eine Review-Runde darin',
+    'Brief folder the running chat works in – this export becomes a review round in it. With another brief recipe below, the brief there changes its type instead.':
+        'Brief-Ordner, in dem der laufende Chat arbeitet – dieser Export wird eine Review-Runde darin. Mit einem anderen Brief-Recipe darunter wechselt der Brief dort stattdessen seinen Typ.',
+    'The brief in {0} changes its type: {1} → {2}. No review round and no second folder – notes, pictures and the way of working are renewed there, results stay. Start a new chat in this folder.':
+        'Der Brief in {0} wechselt seinen Typ: {1} → {2}. Keine Review-Runde und kein zweiter Ordner – Notizen, Bilder und Arbeitsweise werden dort erneuert, Ergebnisse bleiben. Starte in diesem Ordner einen neuen Chat.',
+    'Update brief':
+        'Brief aktualisieren',
+    '{0} already is a Sketch Brief. Update it with the scene „{1}“? Its notes and pictures are replaced, results stay. (For a separate brief, choose a folder outside of it.)':
+        '{0} ist schon ein Sketch Brief. Mit der Szene „{1}“ aktualisieren? Notizen und Ansichten darin werden ersetzt, Ergebnisse bleiben. (Für einen eigenen Brief einen Ordner außerhalb wählen.)',
+    'A run is already going on in {0}. Changing the type of the brief ends its way of working: rules, roles and hooks are replaced, results stay. Change it?':
+        'In {0} läuft schon ein Lauf. Der Typwechsel beendet dessen Arbeitsweise: Regeln, Rollen und Hooks werden ersetzt, Ergebnisse bleiben. Wechseln?',
+    '{0} file(s) in this brief had been changed since the last export. Mule saved them before replacing or removing them, in:\n{1}':
+        '{0} Datei(en) in diesem Brief waren seit dem letzten Export geändert. Mule hat sie vor dem Ersetzen oder Entfernen gesichert, in:\n{1}',
     'No review round – normal export':
         'Keine Review-Runde – normaler Export',
     'Builds on:':
         'Baut auf:',
     'There is no Sketch Brief (brief.json) there – choose the brief folder the running chat works in.':
         'Dort liegt kein Sketch Brief (brief.json) – wähl den Brief-Ordner, in dem der laufende Chat arbeitet.',
-    'Review round {0} – goes to {1} without picking a folder. No new rules, hooks or work folder: it holds only what changed in the notes since the last export, plus the current state. You paste the sentence into the running chat.':
-        'Review-Runde {0} – geht ohne Ordnerwahl nach {1}. Keine neuen Regeln, Hooks oder Arbeitsordner: drin steht nur, was sich an den Notizen seit dem letzten Export geändert hat, dazu der aktuelle Stand. Den Satz fügst du im laufenden Chat ein.',
+    'Review round {0} – goes to {1} without picking a folder. No new rules, hooks or work folder: it holds only what changed in the notes since the last export, plus the current state. You paste the sentence into the running chat. For another type of brief, choose its recipe below.':
+        'Review-Runde {0} – geht ohne Ordnerwahl nach {1}. Keine neuen Regeln, Hooks oder Arbeitsordner: drin steht nur, was sich an den Notizen seit dem letzten Export geändert hat, dazu der aktuelle Stand. Den Satz fügst du im laufenden Chat ein. Für einen anderen Brief-Typ wähl darunter dessen Recipe.',
     'Choose the brief folder of the running chat':
         'Brief-Ordner des laufenden Chats wählen',
     'Review round':
@@ -783,8 +793,8 @@ DE = {
         'Benutzt Rand von fremden Stroke-Objekten: {0}',
     '{0} duplicate line(s) merged with existing ones':
         '{0} doppelte Linie(n) mit vorhandenen zusammengelegt',
-    'Smooth maximum':
-        'Smooth-Maximum',
+    'Smooth: {0}':
+        'Glätten: {0}',
     'Plane: {0} (offset {1:+.2f})':
         'Ebene: {0} (Offset {1:+.2f})',
     'World':
@@ -823,8 +833,24 @@ DE = {
         'Kante',
     'Object':
         'Objekt',
-    'Click: point · Ctrl + click on a line: insert point · double-click: points of the loop/surface':
-        'Klick: Punkt · Strg + Klick auf Linie: Punkt einfügen · Doppelklick: Punkte des Loops/der Fläche',
+    'Click: point · drag a point: move it · Ctrl + click on a line: insert point (drag on: move it) · {key:surface.fill}: connect · {key:surface.loft}: smooth line · {key:surface.loft_straight}: straight line':
+        'Klick: Punkt · Punkt ziehen: verschieben · Strg + Klick auf Linie: Punkt einfügen (weiterziehen: verschieben) · {key:surface.fill}: verbinden · {key:surface.loft}: weiche Linie · {key:surface.loft_straight}: gerade Linie',
+    'First select points ({key:comp.point}): {key:surface.fill} connects two, {key:surface.loft} draws a smooth line through several':
+        'Erst Punkte wählen ({key:comp.point}): {key:surface.fill} verbindet zwei, {key:surface.loft} zieht eine weiche Linie durch mehrere',
+    'These points belong to different objects – lines connect only inside one object. Merge the objects first: select them, {key:object.to_new_object}':
+        'Diese Punkte gehören zu verschiedenen Objekten – Linien verbinden sich nur innerhalb eines Objekts. Erst die Objekte zusammenlegen: auswählen, {key:object.to_new_object}',
+    'These points are already connected like this':
+        'Diese Punkte sind schon so verbunden',
+    'Points connected – Ctrl + drag on the line: insert a point and shape it':
+        'Punkte verbunden – Strg + Ziehen auf der Linie: Punkt einfügen und formen',
+    'Straight line through {0} points':
+        'Gerade Linie durch {0} Punkte',
+    'Smooth line through {0} points':
+        'Weiche Linie durch {0} Punkte',
+    'The edges between these points do not enclose a surface. {key:surface.loft}: smooth line through the points, {key:surface.loft_straight}: straight':
+        'Die Kanten zwischen diesen Punkten umschließen keine Fläche. {key:surface.loft}: weiche Linie durch die Punkte, {key:surface.loft_straight}: gerade',
+    'Straight loft: {0} surfaces through {1} sections':
+        'Gerader Loft: {0} Flächen durch {1} Querschnitte',
     'Click: surface · double-click: surface with its lines':
         'Klick: Fläche · Doppelklick: Fläche samt Linien',
     'Convert to brush stroke (current color)':
@@ -1007,6 +1033,8 @@ DE = {
         '{0} Stufen',
     'smooth':
         'fließend',
+    '{0} {1} – mouse left/right, wheel, 0–9 · click/Enter confirms, right-click/Esc cancels':
+        '{0} {1} – Maus links/rechts, Mausrad, 0–9 · Klick/Enter bestätigt, Rechtsklick/Esc bricht ab',
     '{0} {1:.2f} – mouse left/right, wheel, 0–9 · click/Enter confirms, right-click/Esc cancels':
         '{0} {1:.2f} – Maus links/rechts, Mausrad, 0–9 · Klick/Enter bestätigt, Rechtsklick/Esc bricht ab',
     'Hardness':
@@ -1037,8 +1065,8 @@ DE = {
         'Punkte ziehen: immer hart',
     'Hardness {0:.2f} at {1} spot(s)':
         'Härte {0:.2f} an {1} Stelle(n)',
-    '{0} edge(s) smoothed ({1:.0%})':
-        '{0} Kante(n) geglättet ({1:.0%})',
+    '{0} edge(s) smoothed (radius {1})':
+        '{0} Kante(n) geglättet (Radius {1})',
     'Now editing: {0} – double-click something else to jump on':
         'Bearbeitet jetzt: {0} – Doppelklick auf etwas anderes springt weiter',
     '{0} selected (frozen) – move with the gizmo, its lines stay':
@@ -1201,22 +1229,8 @@ DE = {
         'Letztes Review: {0}',
     'Send Review':
         'Review absenden',
-    'Review sent – transcribing, then tell Claude':
-        'Review abgeschickt – wird transkribiert, danach sag Claude Bescheid',
-    'Review ready – write “Review is ready” in the Claude chat (the sentence is on the clipboard, Ctrl+V)':
-        'Review bereit – im Claude-Chat „Review ist da“ schreiben (der Satz liegt in der Zwischenablage, Strg+V)',
     'Transcribing …':
         'Transkribiere …',
-    'Claude is working …':
-        'Claude arbeitet …',
-    'Claude is calling Mule tools right now. If nothing comes for two minutes, this turns off by itself. Click: turn it off now':
-        'Claude ruft gerade Mule-Werkzeuge auf. Kommt zwei Minuten nichts mehr, geht die Anzeige von selbst aus. Klick: Anzeige jetzt ausschalten',
-    'Ready – tell Claude':
-        'Bereit – sag Claude Bescheid',
-    'Write “Review is ready” in the Claude chat – the sentence is on the clipboard (Ctrl+V). Click again: copy it again':
-        'Im Claude-Chat „Review ist da“ schreiben – der Satz liegt in der Zwischenablage (Strg+V). Nochmal klicken: Satz erneut kopieren',
-    'Finish the review: stop recording, transcribe, back up the scene (review_backups) – then tell Claude in the chat; the drafts appear all at once in the open scene':
-        'Review fertig machen: Aufnahme beenden, transkribieren, Backup der Szene (review_backups) – dann im Claude-Chat Bescheid sagen; die Entwürfe erscheinen auf einmal in der offenen Szene',
     'No review recorded yet – F9 starts one':
         'Noch kein Review aufgenommen – F9 startet eins',
     'Review sent – transcribing, then tell your AI assistant':
@@ -1543,8 +1557,8 @@ DE = {
         'Die Bilder der Einführung fehlen in diesem Ordner – online: {0}',
     'Ask your own AI':
         'Mit der eigenen KI fragen',
-    'AI_HANDBOOK.md describes every function, shortcut and workflow of Mule – written for AIs.\n\nGive the file to your AI (Claude, ChatGPT, Codex …): drag it into the chat or attach it, then just ask, e.g. “How do I make a tube in Mule?”':
-        'AI_HANDBOOK.md beschreibt alle Funktionen, Kürzel und Abläufe von Mule – geschrieben für KIs.\n\nGib die Datei deiner KI (Claude, ChatGPT, Codex …): in den Chat ziehen oder anhängen, dann einfach fragen, z. B. „Wie mache ich in Mule eine Röhre?“',
+    'AI_HANDBOOK.md describes every function, shortcut and workflow of Mule – written for AIs.\n\nGive the file to your AI assistant: drag it into the chat or attach it, then just ask, e.g. “How do I make a tube in Mule?”':
+        'AI_HANDBOOK.md beschreibt alle Funktionen, Kürzel und Abläufe von Mule – geschrieben für KIs.\n\nGib die Datei deinem KI-Assistenten: in den Chat ziehen oder anhängen, dann einfach fragen, z. B. „Wie mache ich in Mule eine Röhre?“',
     'Show the file':
         'Datei zeigen',
     'Open online':
@@ -1597,6 +1611,8 @@ DE = {
         'Recipe-Ordner öffnen',
     'Reload':
         'Neu einlesen',
+    'Reload everything: read every import again whose files changed and load the newest deliveries of the live folder – no undo step, nothing is sent':
+        'Alles neu einlesen: jeden Import, dessen Dateien sich geändert haben, erneut lesen und die neuesten Lieferungen des Live-Ordners laden – kein Undo-Schritt, nichts wird gesendet',
     'Brief recipe:':
         'Brief-Recipe:',
     'Mule Default ({0})':
@@ -1647,8 +1663,8 @@ DE = {
         'Dateien: {0} (Brief-Ordner {1}, Arbeitsordner {2})',
     'Checksum: {0}':
         'Prüfsumme: {0}',
-    'Hooks – commands Claude Code runs on your machine ({0}):':
-        'Hooks – Befehle, die Claude Code auf deinem Rechner ausführt ({0}):',
+    'Hooks – commands the AI assistant runs on your machine ({0}):':
+        'Hooks – Befehle, die der KI-Assistent auf deinem Rechner ausführt ({0}):',
     '• none':
         '• keine',
     'Allowed without asking:':
@@ -1709,8 +1725,8 @@ DE = {
         'Protokoll des letzten Starts',
     'your own MCP entries for brief folders':
         'eigene MCP-Einträge für Brief-Ordner',
-    'your own MCP entries for Codex':
-        'eigene MCP-Einträge für Codex',
+    'your own MCP entries for the AI assistant':
+        'eigene MCP-Einträge für den KI-Assistenten',
     'Program: {0}':
         'Programm: {0}',
     '   Mule writes nothing in here. Deleting this folder = removing Mule.':
@@ -1759,8 +1775,8 @@ DE = {
         'Diese Runde bringt die neuere Version {1} statt {0} in den laufenden Brief.',
     "Careful: another author than the brief's („{0}“ instead of „{1}“) – check the recipe in its folder first.":
         'Achtung: anderer Autor als beim Brief („{0}“ statt „{1}“) – prüf das Recipe vorher in seinem Ordner.',
-    'Further settings for Claude Code:':
-        'Weitere Einstellungen für Claude Code:',
+    'Further settings for the AI assistant:':
+        'Weitere Einstellungen für den KI-Assistenten:',
     'NOT CHECKED – cannot be read: {0}. This overview does not show what is in it.':
         'NICHT GEPRÜFT – nicht lesbar: {0}. Was darin steht, zeigt diese Übersicht nicht.',
     'unreadable settings – not checked':
@@ -1845,10 +1861,18 @@ DE = {
         '&Konvertieren (echte Geometrie)',
     '&Surfaces':
         '&Flächen',
-    'Fill':
-        'Fläche füllen',
-    'Loft':
-        'Loft durch Querschnitte',
+    'Fill (two points: connect)':
+        'Fläche füllen (zwei Punkte: verbinden)',
+    'Loft (points: smooth line)':
+        'Loft durch Querschnitte (Punkte: weiche Linie)',
+    'Straight Loft (points: straight line)':
+        'Gerader Loft (Punkte: gerade Linie)',
+    'Fill · connect two points':
+        'Fläche füllen · zwei Punkte verbinden',
+    'Loft · smooth line through points':
+        'Loft durch Querschnitte · weiche Linie durch Punkte',
+    'Straight loft · straight line through points':
+        'Gerader Loft · gerade Linie durch Punkte',
     'Loft Ring (last cross-section back to the first)':
         'Loft ringförmig (letzter Querschnitt zurück zum ersten)',
     'Split Loft':
@@ -1908,7 +1932,7 @@ DE = {
     'Loop by Net Flow':
         'Loop nach Netzfluss',
     'Cleanup':
-        'Cleanup',
+        'Aufräumen',
     'Perspective':
         'Perspektive',
     'Top':
@@ -1917,6 +1941,8 @@ DE = {
         'Front',
     'Right':
         'Right',
+    'Facing the selection':
+        'Gerade auf die Auswahl',
     'Frame Selection':
         'Auswahl fokussieren',
     'Home':
@@ -1991,10 +2017,6 @@ DE = {
         'Einführung beim Start anbieten',
     'Asks once at startup whether you want to see the introduction in pictures':
         'Fragt beim Start einmal, ob du die Einführung in Bildern sehen möchtest',
-    'Chalkboard (dark viewport)':
-        'Kreidetafel (dunkler Viewport)',
-    'Off: drawing paper. Also the moon button at the top right':
-        'Aus: Zeichenpapier. Auch der Mond-Knopf oben rechts',
     'Color view':
         'Farbansicht',
     'Off: everything in black and white. Also the palette button at the top':
@@ -2143,6 +2165,10 @@ DE = {
         'Ansicht Top',
     'Front view':
         'Ansicht Front',
+    'Look straight at the selection':
+        'Gerade auf die Auswahl schauen',
+    'Look at the selection: first select lines, points or a surface (at least two points)':
+        'Auf die Auswahl schauen: erst Linien, Punkte oder eine Fläche wählen (mindestens zwei Punkte)',
     'Right view':
         'Ansicht Right',
     'Pen ↔ brush':
@@ -2471,12 +2497,12 @@ DE = {
         '{0}  |  Stroke: {1}  |  Stift: {2}  |  Auswahl: {3}  |  Werkzeug: {4} [{5}]  |  {key:tool.pen} Stift · {key:tool.eraser} Radierer · {key:draw.colorize}: Fläche einfärben · {key:mode.edit}: Edit · {key:mode.notes}: Notizen · Strg: einrasten · {key:hold.penetrate} Gerade durchs Mesh',
     'AXIS MODE – gizmo moves only the pivot ({0})  |  {key:edit.translate}: move · {key:edit.rotate}: rotate axes · hold {key:hold.vsnap}: snap to line ends/midpoints and plane corners · Ctrl: steps · right-click → reset axis · {key:edit.axis_mode}: back':
         'ACHSENMODUS – Gizmo bewegt nur den Pivot ({0})  |  {key:edit.translate}: verschieben · {key:edit.rotate}: Achsen drehen · {key:hold.vsnap} halten: auf Linienenden/-mitten und Ebenen-Ecken einrasten · Strg: Schritte · Rechtsklick → Achse zurücksetzen · {key:edit.axis_mode}: zurück',
-    'NOTES ({0})  |  double-click: new note (on a line: attached to it) · drag: move (Shift: vertical only) · drag at the ring or with Ctrl: another leader line · double-click: heading · {key:notes.rotate}: rotate · right-click: size, alignment · ⤢: note board large · {key:notes.delete}: delete · Esc/{key:mode.notes}: back to drawing':
-        'NOTIZEN ({0})  |  Doppelklick: neue Notiz (auf einer Linie: daran angeheftet) · Ziehen: verschieben (Shift: nur senkrecht) · am Ring bzw. mit Strg ziehen: weitere Hinweislinie · Doppelklick: Überschrift · {key:notes.rotate}: drehen · Rechtsklick: Größe, Ausrichtung · ⤢: Notizbrett groß · {key:notes.delete}: löschen · Esc/{key:mode.notes}: zurück zum Zeichnen',
+    'NOTES ({0})  |  double-click: new note (on a line: attached to it) · drag: move (Shift: vertical only) · drag at the ring or with Ctrl: another leader line · double-click: heading · {key:notes.rotate}: rotate · right-click: size, alignment · ⤢: note board large · {key:notes.delete}: delete · Esc/{key:mode.notes}: back':
+        'NOTIZEN ({0})  |  Doppelklick: neue Notiz (auf einer Linie: daran angeheftet) · Ziehen: verschieben (Shift: nur senkrecht) · am Ring bzw. mit Strg ziehen: weitere Hinweislinie · Doppelklick: Überschrift · {key:notes.rotate}: drehen · Rechtsklick: Größe, Ausrichtung · ⤢: Notizbrett groß · {key:notes.delete}: löschen · Esc/{key:mode.notes}: zurück',
     'ERASER – {0:.0f} px  |  drag: erase lines and paint (only at the depth of the nearest hit; hold {key:hold.penetrate}: through everything) · Ctrl: lines only · Ctrl+Shift: delete whole lines · Ctrl + wheel / Ctrl + RMB: size · {key:tool.pen}: pen · {key:mode.edit}: Edit':
         'RADIERER – {0:.0f} px  |  Ziehen: Linien und Malerei wegradieren (nur in der Tiefe des vordersten Treffers; {key:hold.penetrate} gehalten: durch alles) · Strg: nur Linien · Strg+Shift: ganze Linien löschen · Strg + Mausrad / Strg + RMB: Größe · {key:tool.pen}: Stift · {key:mode.edit}: Edit',
-    'EDIT {0} ({key:comp.point}/{key:comp.edge}/{key:comp.face}) – {1} selected · gizmo: {2}  |  {3} · {key:select.linked}: connected · Shift: add · Ctrl: deselect · drag: rectangle · {key:mode.edit}/Esc: back to drawing':
-        'EDIT {0} ({key:comp.point}/{key:comp.edge}/{key:comp.face}) – {1} gewählt · Gizmo: {2}  |  {3} · {key:select.linked}: Verbundenes · Shift: hinzufügen · Strg: abwählen · Ziehen: Rechteck · {key:mode.edit}/Esc: zurück zum Zeichnen',
+    'EDIT {0} ({key:comp.point}/{key:comp.edge}/{key:comp.face}) – {1} selected · gizmo: {2}  |  {3} · {key:select.linked}: connected · Shift: add · Ctrl: deselect · drag: rectangle · Esc: clear the selection · {key:mode.edit}: back to drawing':
+        'EDIT {0} ({key:comp.point}/{key:comp.edge}/{key:comp.face}) – {1} gewählt · Gizmo: {2}  |  {3} · {key:select.linked}: Verbundenes · Shift: hinzufügen · Strg: abwählen · Ziehen: Rechteck · Esc: Auswahl aufheben · {key:mode.edit}: zurück zum Zeichnen',
     'MULTI – {0} surfaces – click a surface: add/remove · {key:draw.multi}: multi off':
         'MULTI – {0} Flächen – Klick auf Fläche: dazu/weg · {key:draw.multi}: Multi aus',
     ' – click more surfaces: add · {key:draw.multi}: multi off':
@@ -2507,8 +2533,8 @@ DE = {
         'Achse auf Auswahl: erst Punkte oder Kanten wählen (Edit, {key:mode.edit})',
     'Instance: you are editing the source „{0}“ – each of its {1} instance(s) changes with it. To make one independent: select the instance, {key:object.convert}.':
         'Instanz: bearbeitet wird die Quelle „{0}“ – jede ihrer {1} Instanz(en) ändert sich mit. Eigenständig machen: Instanz wählen, {key:object.convert}.',
-    'Loft: select at least two cross-sections (lines or drawing surfaces), then {key:surface.loft} – ring loft ({key:surface.loft_ring}) at least three.':
-        'Loft: mindestens zwei Querschnitte wählen (Linien oder Zeichenflächen), dann {key:surface.loft} – ringförmig ({key:surface.loft_ring}) mindestens drei.',
+    'Loft: select at least two cross-sections (lines or drawing surfaces), then {key:surface.loft} (straight from section to section: {key:surface.loft_straight}) – ring loft ({key:surface.loft_ring}) at least three.':
+        'Loft: mindestens zwei Querschnitte wählen (Linien oder Zeichenflächen), dann {key:surface.loft} (gerade von Querschnitt zu Querschnitt: {key:surface.loft_straight}) – ringförmig ({key:surface.loft_ring}) mindestens drei.',
     'Split loft: select the whole loft (surface mode) or two neighboring cross-sections, then {key:surface.split_loft}':
         'Loft teilen: ganzen Loft (Flächenmodus) oder zwei benachbarte Querschnitte wählen, dann {key:surface.split_loft}',
     'Color: first select a surface to draw on (click), then {key:draw.colorize}':
@@ -2589,8 +2615,8 @@ DE = {
         'Auch Rechtsklick auf das Drahtgitter',
     'Focal length of new viewports':
         'Brennweite neuer Viewports',
-    'Full-frame focal length (24 mm vertical): small = wide angle. Applies to newly opened viewports':
-        'Kleinbild-Brennweite (vertikal 24 mm): klein = weitwinklig. Gilt für neu geöffnete Viewports',
+    'Full-frame focal length (24 mm vertical): small = wide angle. Applies to newly opened viewports; View → Camera → Lens changes the current one (and sets this)':
+        'Kleinbild-Brennweite (vertikal 24 mm): klein = weitwinklig. Gilt für neu geöffnete Viewports; Ansicht → Kamera → Objektiv ändert den aktuellen (und setzt diese)',
     ' mm':
         ' mm',
     'Mouse wheel':
@@ -2601,6 +2627,10 @@ DE = {
         'Zoomen',
     'Move plane':
         'Ebene schieben',
+    'Zoom to the cursor':
+        'Zum Mauszeiger zoomen',
+    'What lies under the cursor stays there and comes closer. Off: towards the middle of the image':
+        'Was unter dem Mauszeiger liegt, bleibt dort und kommt näher. Aus: zur Bildmitte',
     'Invert zoom direction':
         'Zoomrichtung umkehren',
     'Mouse wheel and dragging with the right mouse button':
@@ -2739,4 +2769,479 @@ DE = {
         'Mule ist auf dem neuesten Stand ({0}).',
     '{0} Instance':
         '{0} Instanz',
+    # Live review (live.py, live_panel.py)
+    'in your message':
+        'in deiner Nachricht',
+    'sent':
+        'abgeschickt',
+    'being worked on':
+        'in Arbeit',
+    'approved':
+        'abgenommen',
+    'new':
+        'neu',
+    'seen':
+        'gesehen',
+    'Start Review Round':
+        'Review-Runde starten',
+    'Stop Review Round':
+        'Review-Runde beenden',
+    'Review Round':
+        'Review-Runde',
+    'Review Round – like the daily with your supervisor: walk through everything, talk it through in context, send it once. Your AI assistant turns it into notes and then works on its own. For the first brief and for big changes that belong together':
+        'Review-Runde – wie das Daily mit dem Supervisor: alles durchgehen, im Zusammenhang besprechen, einmal abschicken. Dein KI-Assistent macht Notizen daraus und arbeitet dann selbstständig. Für den ersten Brief und große Änderungen, die zusammengehören',
+    'Live Review – like a live session with your supervisor: agents build, you watch. Every click and sentence goes straight to them, like dropping a screenshot into the chat. For small corrections while it is built':
+        'Live-Review – wie eine Live-Session mit dem Supervisor: Agenten bauen, du schaust zu. Jeder Klick und jeder Satz geht sofort an sie, wie ein Screenshot in den Chat. Für kleine Korrekturen, während gebaut wird',
+    'Review: talk your feedback while you walk through the scene – as a Review Round (collect, then hand over) or as a Live Review (straight to the agents while they build)':
+        'Review: Feedback einsprechen, während du durch die Szene gehst – als Review-Runde (sammeln, dann übergeben) oder als Live-Review (sofort an die Agenten, während sie bauen)',
+    'The agents keep building; what you started to say is sent first':
+        'Die Agenten bauen weiter; was du angefangen hast, geht vorher noch raus',
+    'Stop the Live Review first':
+        'Erst das Live-Review beenden',
+    'The recording is kept – Send Review hands it over':
+        'Die Aufnahme bleibt erhalten – „Review abschicken“ übergibt sie',
+    'Send or stop the Review Round first':
+        'Erst die Review-Runde abschicken oder beenden',
+    'Like the daily with your supervisor: everything in context, sent once – for the first brief and for big changes. Your AI assistant then works on its own':
+        'Wie das Daily mit dem Supervisor: alles im Zusammenhang, einmal abgeschickt – für den ersten Brief und große Änderungen. Dein KI-Assistent arbeitet danach selbstständig',
+    'Like a live session: agents build, you watch – every click goes straight to them, like a screenshot in the chat':
+        'Wie eine Live-Session: Agenten bauen, du schaust zu – jeder Klick geht sofort an sie, wie ein Screenshot in den Chat',
+    'A Review Round is recording – send or stop it first':
+        'Eine Review-Runde nimmt gerade auf – erst abschicken oder beenden',
+    'Live Review – like a live session with your supervisor: agents deliver parts into a folder while they build, Mule shows them at once. Click a part, talk, press Enter: it goes straight back to them. For the first brief and big changes that belong together: a Review Round (Review menu).':
+        'Live-Review – wie eine Live-Session mit dem Supervisor: Agenten liefern ihre Teile in einen Ordner, während sie bauen, Mule zeigt sie sofort. Teil anklicken, sprechen, Enter: es geht direkt an sie zurück. Für den ersten Brief und große Änderungen, die zusammengehören: eine Review-Runde (Menü Review).',
+    'Live Review …':
+        'Live-Review …',
+    'Start Live Review …':
+        'Live-Review starten …',
+    'Stop Live Review':
+        'Live-Review beenden',
+    'Copy Text for the Agent':
+        'Text für den Agenten kopieren',
+    'One sentence with the folder – paste it into the chat with your agent, it finds everything else there':
+        'Ein Satz mit dem Ordner – in den Chat mit deinem Agenten einfügen, alles Weitere findet er dort',
+    'Swap parts as they arrive':
+        'Teile sofort austauschen',
+    'Part':
+        'Teil',
+    'Version':
+        'Version',
+    'State':
+        'Zustand',
+    'Folder for the live review (parts come in, feedback goes out)':
+        'Ordner für das Live-Review (Teile kommen herein, Feedback geht hinaus)',
+    'The folder cannot be used: {0}':
+        'Der Ordner lässt sich nicht benutzen: {0}',
+    'Text for the agent is on the clipboard (Ctrl+V in the chat)':
+        'Der Text für den Agenten liegt in der Zwischenablage (Strg+V im Chat)',
+    'Agents deliver parts as USD into a folder, Mule shows them at once. Click a part, talk, press Enter: the message goes back to the agents.':
+        'Agenten liefern Teile als USD in einen Ordner, Mule zeigt sie sofort. Teil anklicken, sprechen, Enter: Die Nachricht geht an die Agenten zurück.',
+    'loading {0} part(s) …':
+        '{0} Teil(e) werden geladen …',
+    '{0} new version(s) are waiting':
+        '{0} neue Version(en) warten',
+    '{0} message(s) are being written down …':
+        '{0} Nachricht(en) werden aufgeschrieben …',
+    'No parts yet – the folder “parts” is empty':
+        'Noch keine Teile – der Ordner „parts“ ist leer',
+    'cannot be read':
+        'nicht lesbar',
+    'loading …':
+        'lädt …',
+    '{0:,} triangles':
+        '{0:,} Dreiecke',
+    'Note: {0}':
+        'Notiz: {0}',
+    'From: {0}':
+        'Von: {0}',
+    'Fly There':
+        'Hinfliegen',
+    'Approve':
+        'Abnehmen',
+    'Show version {0}':
+        'Version {0} zeigen',
+    ' (newest)':
+        ' (neueste)',
+    'just talk, or type here':
+        'einfach sprechen oder hier tippen',
+    'Send  ⏎':
+        'Abschicken  ⏎',
+    'The marked parts are good as they are':
+        'Die markierten Teile sind gut, wie sie sind',
+    'Discard':
+        'Verwerfen',
+    'Nothing is sent. Ctrl+Z only takes back the last mark':
+        'Nichts wird abgeschickt. Strg+Z nimmt nur die letzte Marke zurück',
+    'the whole scene':
+        'die ganze Szene',
+    'no sound':
+        'kein Ton',
+    'Answer to {0}':
+        'Antwort auf {0}',
+    'another Mule window is showing it':
+        'ein anderes Mule-Fenster zeigt ihn gerade',
+    '1 stroke':
+        '1 Strich',
+    '{0} strokes':
+        '{0} Striche',
+    '1 picture':
+        '1 Bild',
+    '{0} pictures':
+        '{0} Bilder',
+    'also points at {0}':
+        'zeigt auch auf {0}',
+    'Picture for your feedback':
+        'Bild für dein Feedback',
+    'Add  ⏎':
+        'Hinzufügen  ⏎',
+    'Into your feedback (Enter)':
+        'In dein Feedback (Enter)',
+    'Throw the picture away (Esc)':
+        'Bild verwerfen (Esc)',
+    'Paint as on the board ({key:board.pen}: pen, {key:board.eraser}: eraser, Ctrl+wheel: width, hold still: straight line or shape) · Ctrl+Z: back · Enter: into your feedback · Esc: discard':
+        'Malen wie im Board ({key:board.pen}: Stift, {key:board.eraser}: Radierer, Strg+Mausrad: Breite, still halten: gerade Linie oder Form) · Strg+Z: zurück · Enter: ins Feedback · Esc: verwerfen',
+    '1 mark':
+        '1 Marke',
+    '{0} marks':
+        '{0} Marken',
+    'Live':
+        'Live',
+    'Agents deliver parts as USD while they build, you walk through, click and talk – every message goes straight back to them':
+        'Agenten liefern beim Bauen Teile als USD, du gehst hindurch, klickst und sprichst – jede Nachricht geht sofort an sie zurück',
+    'Live review ended: another scene is open':
+        'Live-Review beendet: eine andere Szene ist offen',
+    '“{0}” cannot be read: {1}':
+        '„{0}“ ist nicht lesbar: {1}',
+    'Approved: {0}':
+        'Abgenommen: {0}',
+    'The message could not be written: {0}':
+        'Die Nachricht ließ sich nicht schreiben: {0}',
+    '{0} sent: {1}':
+        '{0} abgeschickt: {1}',
+    'Live review with Mule: read {0} first, deliver every part there and react to my feedback until I say stop.':
+        'Live-Review mit Mule: Lies zuerst {0}, liefere jedes Teil dort ab und reagiere auf mein Feedback, bis ich Stopp sage.',
+    'Review: look at what was built and say what you want – a Review Round (the daily: everything in context, sent once) or a Live Review (agents build, every click goes straight to them). The note board stays beside the view':
+        'Review: anschauen, was gebaut wurde, und sagen, was du willst – als Review-Runde (das Daily: alles im Zusammenhang, einmal abgeschickt) oder als Live-Review (Agenten bauen, jeder Klick geht direkt an sie). Das Note-Board bleibt neben der Ansicht',
+    'Review Round – like the daily with your supervisor: everything in context, sent once (Send Review), for the first brief and big changes. Click again: stop':
+        'Review-Runde – wie das Daily mit deinem Supervisor: alles im Zusammenhang, einmal abgeschickt (Review abschicken), für den ersten Brief und große Änderungen. Noch mal klicken: stopp',
+    'Live Review – like a live session: agents build, you watch, every click goes straight to them. Click again: stop':
+        'Live-Review – wie eine Live-Session: Agenten bauen, du schaust zu, jeder Klick geht direkt an sie. Noch mal klicken: stopp',
+    'Mark (on while recording in the Review tab): a click sets a mark, drag draws a stroke, right click paints on a picture of the view':
+        'Markieren (im Review-Tab während der Aufnahme an): Klick setzt eine Marke, Ziehen zeichnet einen Strich, Rechtsklick malt auf ein Bild der Ansicht',
+    'Width of the marker pen – Ctrl+wheel or Ctrl + right drag in the view, as with the brush':
+        'Breite des Markierstifts – Strg+Mausrad oder Strg + rechts ziehen in der Ansicht, wie beim Pinsel',
+    'The agents keep building; what you started to say is sent first. Mule keeps loading what they still deliver until every message is answered':
+        'Die Agenten bauen weiter; was du angefangen hast zu sagen, geht vorher noch raus. Mule lädt weiter, was sie noch liefern, bis jede Nachricht beantwortet ist',
+    'Marker pen: {0}':
+        'Markierstift: {0}',
+    'Live Review: agents still working …':
+        'Live-Review: Agenten arbeiten noch …',
+    '{0} v{1} delivered':
+        '{0} v{1} geliefert',
+    'answers {0}':
+        'beantwortet {0}',
+    'Stop Waiting for the Agents':
+        'Nicht mehr auf die Agenten warten',
+    '{0} message(s) are not answered yet. Mule stops watching the live folder – what arrives later loads at the next Live Review':
+        '{0} Nachricht(en) noch nicht beantwortet. Mule beobachtet den Live-Ordner nicht mehr – was später ankommt, lädt beim nächsten Live-Review',
+    'Live Review ended: every message is answered':
+        'Live-Review beendet: jede Nachricht ist beantwortet',
+    'Live Review stopped – Mule keeps loading what the agents still deliver ({0} open message(s))':
+        'Live-Review gestoppt – Mule lädt weiter, was die Agenten noch liefern ({0} offene Nachricht(en))',
+    'Other Folder …':
+        'Anderer Ordner …',
+    'A live review in a folder you choose (with a brief, Mule uses the live folder in its work folder by itself)':
+        'Ein Live-Review in einem Ordner deiner Wahl (mit Brief nimmt Mule von selbst den Live-Ordner in dessen Arbeitsordner)',
+    'Live Review: agents still working … ({0} open message(s)) – not recording, Mule loads what they deliver and stops by itself when all are answered':
+        'Live-Review: Agenten arbeiten noch … ({0} offene Nachricht(en)) – keine Aufnahme, Mule lädt, was sie liefern, und hört von selbst auf, wenn alle beantwortet sind',
+    'REVIEW  |  left: Review Round (●) or Live Review (⚡) · while it records: a click marks, dragging draws a stroke, right click paints on a picture of the view, a click on a picture in the note board marks it · Ctrl+wheel: width of the marker pen · Alt or Space: navigate':
+        'REVIEW  |  links: Review-Runde (●) oder Live-Review (⚡) · während der Aufnahme: Klick markiert, Ziehen zeichnet einen Strich, Rechtsklick malt auf ein Bild der Ansicht, Klick auf ein Bild im Note-Board markiert es · Strg+Mausrad: Breite des Markierstifts · Alt oder Leertaste: navigieren',
+    'Magenta':
+        'Magenta',
+    'Orange':
+        'Orange',
+    'White':
+        'Weiß',
+    'Load New Deliveries: bring in what the agents delivered since – without a Live Review, nothing is recorded or sent. Stops by itself. Right click: choose the folder':
+        'Neue Lieferungen laden: holt, was die Agenten inzwischen geliefert haben – ohne Live-Review, nichts wird aufgenommen oder geschickt. Hört von selbst auf. Rechtsklick: Ordner wählen',
+    'Loading new deliveries …':
+        'Lade neue Lieferungen …',
+    'Stops looking into the live folder; what is not loaded yet comes at the next Live Review or Load New Deliveries':
+        'Schaut nicht mehr in den Live-Ordner; was noch nicht geladen ist, kommt beim nächsten Live-Review oder „Neue Lieferungen laden“',
+    'Stop Loading':
+        'Laden stoppen',
+    'Looking for new deliveries in {0} …':
+        'Suche neue Lieferungen in {0} …',
+    'Watch Live Folder':
+        'Live-Ordner beobachten',
+    'New deliveries come in by themselves while the scene is open – without a review, nothing recorded or sent. Stays on until you switch it off':
+        'Neue Lieferungen kommen von selbst rein, solange die Szene offen ist – ohne Review, nichts wird aufgenommen oder geschickt. Bleibt an, bis du es ausschaltest',
+    'Watch Live Folder: new deliveries come in by themselves while the scene is open – no review, nothing recorded or sent. Click again: stop':
+        'Live-Ordner beobachten: neue Lieferungen kommen von selbst rein, solange die Szene offen ist – ohne Review, nichts wird aufgenommen oder geschickt. Nochmal klicken: aus',
+    'Watching {0} – new deliveries come in by themselves':
+        'Beobachte {0} – neue Lieferungen kommen von selbst rein',
+    'Stopped watching the live folder':
+        'Live-Ordner wird nicht mehr beobachtet',
+    'A Live Review is running – it loads new deliveries anyway':
+        'Ein Live-Review läuft – es lädt neue Lieferungen sowieso',
+    'Stop Watching':
+        'Beobachten beenden',
+    'Watching the live folder – no review, new deliveries come in by themselves':
+        'Beobachte den Live-Ordner – kein Review, neue Lieferungen kommen von selbst rein',
+    'Watching live folder':
+        'Beobachte Live-Ordner',
+    'Stops watching the live folder; what arrives later comes at the next Live Review, Load New Deliveries or Watch':
+        'Hört auf, den Live-Ordner zu beobachten; was danach kommt, lädt das nächste Live-Review, Neue Lieferungen laden oder Beobachten',
+    'Load From …':
+        'Laden aus …',
+    'Load New Deliveries from a folder you choose – for a scene that has none yet, or another one':
+        'Neue Lieferungen aus einem Ordner deiner Wahl laden – für eine Szene, die noch keinen hat, oder einen anderen',
+    'Live folder to load from (the folder with parts/ inside)':
+        'Live-Ordner zum Laden (der Ordner mit parts/ darin)',
+    'Load New Deliveries looks in: {0}':
+        'Neue Lieferungen laden schaut in: {0}',
+    "This scene has no live folder yet: Load New Deliveries uses its brief's, or asks you":
+        'Diese Szene hat noch keinen Live-Ordner: Neue Lieferungen laden nimmt den ihres Briefs oder fragt dich',
+    'Load New Deliveries From …':
+        'Neue Lieferungen laden aus …',
+    'Looking for new deliveries …':
+        'Suche neue Lieferungen …',
+    'Nothing new in the live folder':
+        'Nichts Neues im Live-Ordner',
+    '{0} new part(s) loaded':
+        '{0} neue(s) Teil(e) geladen',
+    'Load New Deliveries':
+        'Neue Lieferungen laden',
+    'Bring in what the agents delivered since – without starting a Live Review: no recording, nothing goes to them. Stops by itself when everything new is in':
+        'Holt, was die Agenten inzwischen geliefert haben – ohne ein Live-Review zu starten: keine Aufnahme, nichts geht an sie. Hört von selbst auf, wenn alles Neue da ist',
+    'Mule is watching the live folder – new parts come in by themselves':
+        'Mule schaut schon in den Live-Ordner – neue Teile kommen von selbst',
+    'Live folder to load from':
+        'Live-Ordner, aus dem geladen wird',
+    'Loading new deliveries – no review, it stops by itself':
+        'Lade neue Lieferungen – kein Review, hört von selbst auf',
+    'New Mule &Project…':
+        'Neues Mule-&Projekt …',
+    'Lay out a project folder (references, recordings, assets, Mule scenes, built, output) and save the scene into it: brief and live folder are then found without asking':
+        'Legt einen Projektordner an (Referenzen, Aufnahmen, Assets, Mule-Szenen, Gebautes, Ausgabe) und speichert die Szene hinein: Brief- und Live-Ordner findet Mule dann ohne Nachfragen',
+    "Choose or make the project folder (its name is the project's name)":
+        'Projektordner wählen oder anlegen (sein Name ist der Projektname)',
+    'New Mule Project':
+        'Neues Mule-Projekt',
+    '„{0}“ lies inside the Mule project „{1}“ – choose a folder outside of it.':
+        '„{0}“ liegt im Mule-Projekt „{1}“ – wähle einen Ordner außerhalb davon.',
+    '„{0}“ already has content. Add the Mule folders to it? Nothing that is there is changed or moved.':
+        '„{0}“ enthält schon etwas. Die Mule-Ordner dazulegen? Was da ist, wird weder geändert noch verschoben.',
+    'Mule project: {0}':
+        'Mule-Projekt: {0}',
+    'Save the scene into the project':
+        'Szene ins Projekt speichern',
+    'Align Sketch Scale to Delivery …':
+        'Sketch-Größe an Lieferung angleichen …',
+    'Scale the sketch evenly – the same in all directions, around the origin – to the size of what the agents delivered. One undo step; the delivered parts stay':
+        'Skaliert den Sketch gleichmäßig – in alle Richtungen gleich, um den Ursprung – auf die Größe dessen, was die Agenten geliefert haben. Ein Rückgängig-Schritt; die gelieferten Teile bleiben',
+    'Align Scale …':
+        'Größe angleichen …',
+    'Align Scale needs a sketch and delivered parts in the scene':
+        'Zum Angleichen braucht es einen Sketch und gelieferte Teile in der Szene',
+    'The delivery is {0:.2f} times as large as your sketch. Scale the sketch to it – evenly in all directions, around the origin? The delivered parts stay as they are; Ctrl+Z takes it back.':
+        'Die Lieferung ist {0:.2f}-mal so groß wie dein Sketch. Den Sketch daran angleichen – gleichmäßig in alle Richtungen, um den Ursprung? Die gelieferten Teile bleiben, wie sie sind; Strg+Z nimmt es zurück.',
+    'The first delivery is in.':
+        'Die erste Lieferung ist da.',
+    'Align Scale':
+        'Größe angleichen',
+    'Sketch scaled by {0:.2f}':
+        'Sketch mit {0:.2f} skaliert',
+    '&Lens':
+        '&Objektiv',
+    'Lens':
+        'Objektiv',
+    'Custom …':
+        'Eigene …',
+    'Custom ({0} mm) …':
+        'Eigene ({0} mm) …',
+    'Lens: {0} mm':
+        'Objektiv: {0} mm',
+    'Inside a shot camera its own focal length applies – Esc leaves the camera':
+        'In einer Shot-Kamera gilt ihre eigene Brennweite – Esc verlässt die Kamera',
+    'The framing stays – only the perspective changes. Also for new viewports.':
+        'Der Ausschnitt bleibt – nur die Perspektive ändert sich. Gilt auch für neue Viewports.',
+    'Draft from the AI assistant':
+        'Entwurf vom KI-Assistenten',
+    'AI: draft “{0}” at a part – {key:edit.undo} undoes it':
+        'KI: Entwurf „{0}“ an einem Bauteil – {key:edit.undo} macht ihn rückgängig',
+    '{0:,} instances (shown only)':
+        '{0:,} Instanzen (nur angezeigt)',
+    ', {0:,} instances shown only':
+        ', {0:,} Instanzen nur angezeigt',
+    'inst.':
+        'Inst.',
+    'Show colors':
+        'Farben zeigen',
+    'While a Live Review runs, parts are tinted by their state: purple new, green updated after your feedback, red being built, orange in your message. A part you clicked once has no color':
+        'Während eine Live-Review läuft, sind Teile nach ihrem Zustand getönt: lila neu, grün überarbeitet nach deinem Feedback, rot in Arbeit, orange in deiner Nachricht. Ein Teil, das du einmal angeklickt hast, hat keine Farbe',
+    'Approved':
+        'Abgenommen',
+    'Also tint approved parts turquoise':
+        'Abgenommene Teile auch türkis tönen',
+    'Outline':
+        'Umrandung',
+    'Also draw an outline on the edge of each colored part':
+        'Zusätzlich eine Umrandung am Rand jedes gefärbten Teils',
+    'updated':
+        'überarbeitet',
+    'in the scene':
+        'in der Szene',
+    'in the scene – v{0} waits':
+        'in der Szene – v{0} wartet',
+    'Make Live Again':
+        'Wieder live schalten',
+    'Good as it is: the part is copied out of the live folder and taken into the scene for good':
+        'Gut so: das Teil wird aus dem Live-Ordner kopiert und fest in die Szene übernommen',
+    'Approved and taken into the scene: {0} (copy in {1})':
+        'Abgenommen und fest in die Szene übernommen: {0} (Kopie in {1})',
+    'Approved, but could not be copied (stays live): {0}':
+        'Abgenommen, aber nicht kopierbar (bleibt live): {0}',
+    '“{0}” cannot be made live: its file is missing':
+        '„{0}“ kann nicht wieder live werden: die Datei fehlt',
+    'Taken into the scene: {0}':
+        'Fest in der Szene: {0}',
+    'Atmosphere':
+        'Atmosphäre',
+    'Atmosphere …':
+        'Atmosphäre …',
+    'Atmosphere on: haze by distance – right-click for density and presets':
+        'Atmosphäre an: Dunst nach Entfernung – Rechtsklick für Dichte und Voreinstellungen',
+    'Atmosphere off':
+        'Atmosphäre aus',
+    'Visibility':
+        'Sichtweite',
+    'How far one sees: there the haze has swallowed 95 %':
+        'Wie weit man sieht: dort hat der Dunst 95 % geschluckt',
+    'Haze height':
+        'Dunsthöhe',
+    'Above this height above the ground the haze thins out quickly':
+        'Über dieser Höhe über dem Boden wird der Dunst schnell dünner',
+    'Start':
+        'Beginn',
+    'No haze nearer than this to the camera':
+        'Näher an der Kamera kein Dunst',
+    'Strength':
+        'Stärke',
+    'At most this much haze, even in the far distance':
+        'Höchstens so viel Dunst, auch ganz in der Ferne',
+    'Sun glow':
+        'Sonnenschein',
+    'The haze brightens toward the sun':
+        'Der Dunst wird zur Sonne hin heller',
+    'Light haze':
+        'Leichter Dunst',
+    'Haze':
+        'Dunst',
+    'Fog':
+        'Nebel',
+    'Morning fog':
+        'Morgennebel',
+    'Drawing paper: light viewport with pencil strokes':
+        'Zeichenpapier: heller Viewport mit Bleistiftstrichen',
+    "Sky: the sky of the scene's sun behind everything – low sun, evening sky":
+        'Himmel: der Himmel zur Sonne der Szene hinter allem – tiefe Sonne, Abendhimmel',
+    'Viewport background':
+        'Viewport-Hintergrund',
+    "Drawing paper, chalkboard (dark, chalk strokes) or sky (follows the scene's sun). Also the Look button at the top right":
+        'Zeichenpapier, Kreidetafel (dunkel, Kreidestriche) oder Himmel (folgt der Sonne der Szene). Auch über den Look-Knopf oben rechts',
+    'Sky':
+        'Himmel',
+    'Imports':
+        'Importe',
+    'Render':
+        'Render',
+    'Proxy':
+        'Proxy',
+    'Imports: render form':
+        'Importe: Render-Form',
+    'Imports: proxy form':
+        'Importe: Proxy-Form',
+    'Show form':
+        'Form zeigen',
+    'As the scene (Imports switch at the top)':
+        'Wie die Szene (Schalter „Importe“ oben)',
+    'Render form':
+        'Render-Form',
+    'Proxy form':
+        'Proxy-Form',
+    'See-through (X-Ray)':
+        'Durchsicht (X-Ray)',
+    'Wireframe':
+        'Drahtgitter',
+    'Click: weld + merge (close gaps, split lines back into one) – arrow: more cleanup. Acts on the selection; with “Global” on the whole scene':
+        'Klick: Verschweißen + Zusammenführen (Lücken schließen, geteilte Linien wieder zu einer) – Pfeil: weiteres Aufräumen. Wirkt auf die Auswahl, mit „Global“ auf die ganze Szene',
+    'More':
+        'Mehr',
+    'See-through while held (select hidden parts too)':
+        'Durchsicht, solange gehalten (auch Verdecktes wählen)',
+    'Look':
+        'Look',
+    'Drawn':
+        'Gezeichnet',
+    'Realistic':
+        'Realistisch',
+    'Exposure':
+        'Belichtung',
+    'Drawn light: in steps, readable shapes':
+        'Gezeichnetes Licht: in Stufen, gut lesbare Formen',
+    'Exposure of the realistic light (EV): left darker, right brighter':
+        'Belichtung des realistischen Lichts (EV): links dunkler, rechts heller',
+    'Realistic light for imported meshes: sun, sky and ground bounce, exposure and tone mapping (strokes and surfaces stay drawn)':
+        'Realistisches Licht für importierte Meshes: Sonne, Himmel und Bodenreflexion, Belichtung und Tonemapping (Striche und Flächen bleiben gezeichnet)',
+    'Light from an HDRI image (Radiance .hdr): its brightest spot is the sun, the rest the sky light':
+        'Licht aus einem HDRI-Bild (Radiance .hdr): die hellste Stelle ist die Sonne, der Rest das Himmelslicht',
+    "No HDRI: light from the scene's sun":
+        'Kein HDRI: Licht von der Sonne der Szene',
+    'Show as background':
+        'Als Hintergrund zeigen',
+    'Turn the HDRI about the vertical (degrees)':
+        'HDRI um die Senkrechte drehen (Grad)',
+    'HDRI …':
+        'HDRI …',
+    'HDRI image':
+        'HDRI-Bild',
+    'HDRI (*.hdr)':
+        'HDRI (*.hdr)',
+    'This HDRI could not be read (only Radiance .hdr)':
+        'Dieses HDRI ließ sich nicht lesen (nur Radiance .hdr)',
+    'Rotation':
+        'Drehung',
+    '“{0}” left the live review – its versions stay in the archive':
+        '„{0}“ hat das Live-Review verlassen – seine Versionen bleiben im Archiv',
+    'Imports and live parts: show the finished render form or the light proxy form (display only; pictures for the AI assistant always show the render form). Parts with the USD purpose "render" vanish from the proxy form, parts with "proxy" from the render form, parts without a purpose show in both. Live parts start in the proxy form until you switch here. Per import or live part: right-click in the outliner':
+        'Importe und Live-Teile: die fertige Render-Form oder die leichte Proxy-Form zeigen (nur Anzeige; Bilder für den KI-Assistenten zeigen immer die Render-Form). Teile mit dem USD-Purpose „render“ verschwinden in der Proxy-Form, Teile mit „proxy“ in der Render-Form, Teile ohne Purpose zeigen sich in beiden. Live-Teile starten in der Proxy-Form, bis du hier umschaltest. Je Import oder Live-Teil: Rechtsklick im Outliner',
+    'Nothing to switch: nothing in this scene has the USD purpose "render" or "proxy" (on meshes or point instancer prototypes) - imports and live parts alike. Everything shows in both forms.':
+        'Nichts umzuschalten: Nichts in dieser Szene hat den USD-Purpose „render“ oder „proxy“ (an Meshes oder Point-Instancer-Prototypen) – bei Importen wie bei Live-Teilen. Alles zeigt sich in beiden Formen.',
+    'Load Latest':
+        'Neueste laden',
+    '{0} changed file(s) read again':
+        '{0} geänderte Datei(en) neu gelesen',
+    'Imports are up to date':
+        'Importe sind aktuell',
+    '{0} could not be read':
+        '{0} nicht lesbar',
+    '{0} older import(s) got their proxy form':
+        '{0} ältere(r) Import(e) haben ihre Proxy-Form bekommen',
+    'See-through (X-Ray): everything semi-transparent, hidden parts softly visible – in Edit clicks and rectangles also select what is hidden. Right-click: opacity, material':
+        'Durchsicht (X-Ray): alles halbtransparent, Verdecktes zart sichtbar – im Edit wählen Klicks und Rahmen auch Verdecktes. Rechtsklick: Deckkraft, Material',
+    'Wireframe: in see-through adds the edges of imported meshes – right-click: opacity':
+        'Drahtgitter: zeigt in der Durchsicht die Kanten importierter Meshes – Rechtsklick: Deckkraft',
+    'Bright':
+        'Hell',
+    'Dark':
+        'Dunkel',
+    'Look of the view: bright (drawing paper), dark (chalkboard) or sky':
+        'Look der Ansicht: hell (Zeichenpapier), dunkel (Tafel) oder Himmel',
+    'Load the newest deliveries of the live folder':
+        'Die neuesten Lieferungen aus dem Live-Ordner laden',
+    'Reload: read the files of this import again if they changed (e.g. reworked in Houdini)':
+        'Neu laden: die Dateien dieses Imports neu lesen, falls sie sich geändert haben (z. B. in Houdini überarbeitet)',
+    'every imported file that changed on disk (e.g. reworked in Houdini) is read again, and what the agents delivered since comes in – no undo step, nothing recorded or sent. Stops by itself. Right click: choose the live folder':
+        'jede importierte Datei, die sich auf der Platte geändert hat (z. B. in Houdini überarbeitet), wird neu gelesen, und was die Agenten seitdem geliefert haben, kommt herein – kein Undo-Schritt, nichts wird aufgenommen oder gesendet. Hört von selbst auf. Rechtsklick: Live-Ordner wählen',
 }

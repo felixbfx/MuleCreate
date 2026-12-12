@@ -280,7 +280,7 @@
    ],
    [
     3,
-    "Shift+F: a curved surface through all of them (Ctrl+Shift+F: ring back to the first)"
+    "Shift+F: a curved surface through all of them (Ctrl+Shift+F: straight from section to section, Ctrl+Alt+F: ring back to the first)"
    ],
    [
     null,
@@ -330,7 +330,7 @@
    ],
    [
     2,
-    "Ctrl+click on a line: a new point there, selected – drag it to reshape the line"
+    "Ctrl+click on a line: a new point there, selected – keep dragging to reshape the line at once"
    ],
    [
     null,
@@ -482,7 +482,7 @@
    ],
    [
     null,
-    "Then choose a folder; start your AI assistant (Claude Code, Codex …) in that brief folder"
+    "Then choose a folder; start your AI assistant in that brief folder"
    ]
   ]
  },

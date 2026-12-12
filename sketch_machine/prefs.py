@@ -46,8 +46,10 @@ PREFS = [
        choices=(("", "System"), ("1", "100 %"), ("1.25", "125 %"), ("1.5", "150 %"), ("2", "200 %")), restart=True),
     _P("key_tips", True, "bool", INTERFACE, "Show keys in tooltips", "Off: tooltips without the key in brackets"),
     # --- Viewport
-    _P("viewport_dark", False, "bool", VIEWPORT, "Chalkboard (dark viewport)",
-       "Off: drawing paper. Also the moon button at the top right"),
+    _P("viewport_backdrop", "paper", "choice", VIEWPORT, "Viewport background",
+       "Drawing paper, chalkboard (dark, chalk strokes) or sky (follows the scene's sun). Also the Look button at the "
+       "top right",
+       choices=(("paper", "Drawing paper"), ("chalk", "Chalkboard"), ("sky", "Sky"))),
     _P("color_view", True, "bool", VIEWPORT, "Color view", "Off: everything in black and white. Also the palette "
     "button at the top"),
     _P("pencil_color", "", "color", VIEWPORT, "Pencil color (paper)", "Color of pencil lines on the drawing paper"),
@@ -65,11 +67,14 @@ PREFS = [
     _P("wire_opacity", 0.25, "float", VIEWPORT, "Wireframe opacity", "Also right-click on the wireframe button",
        lo=0.0, hi=1.0, factor=100, suffix=" %"),
     _P("focal_mm", 12.0 / math.tan(math.radians(22.5)), "float", VIEWPORT, "Focal length of new viewports",
-       "Full-frame focal length (24 mm vertical): small = wide angle. Applies to newly opened viewports", lo=10.0,
+       "Full-frame focal length (24 mm vertical): small = wide angle. Applies to newly opened viewports; "
+       "View → Camera → Lens changes the current one (and sets this)", lo=10.0,
        hi=200.0, decimals=1, suffix=" mm"),
     # --- Input & navigation
     _P("wheel_mode", "zoom", "choice", INPUT, "Mouse wheel", "The other function is then on Shift + wheel. [ and ] and Shift + right mouse button also move the plane",
        choices=(("zoom", "Zoom"), ("plane", "Move plane"))),
+    _P("zoom_to_cursor", True, "bool", INPUT, "Zoom to the cursor", "What lies under the cursor stays there and comes "
+       "closer. Off: towards the middle of the image"),
     _P("zoom_invert", False, "bool", INPUT, "Invert zoom direction", "Mouse wheel and dragging with the right mouse "
     "button"),
     _P("nav_keys", "both", "choice", INPUT, "Navigate with", "Hold + mouse: orbit, pan, zoom",
@@ -92,7 +97,6 @@ PREFS = [
        hi=1000.0, decimals=3, suffix=" m"),
     # --- Drawing
     _P("pen_max_world", 50.0, "float", DRAWING, "Largest stroke width", "Upper limit for pen, brush and line thickness (world units)", lo=0.01, hi=5000.0, decimals=2, suffix=" m"),
-    _P("smooth_max_factor", 8.0, "float", DRAWING, "Smooth maximum", "Radius of the string at full Smooth slider, in pen radii", lo=0.5, hi=100000.0, decimals=1),
     _P("cleanup_dist", 0.02, "float", DRAWING, "Cleanup snap distance", "Close gaps, weld, fuse: ends closer than this in space are joined. Also in the Cleanup menu", lo=0.001, hi=1.0, decimals=3, suffix=" m"),
     _P("board_pen", 4.0, "float", DRAWING, "Pen width on the note board", "In board units, the same at every zoom",
        lo=0.3, hi=200.0, decimals=1),

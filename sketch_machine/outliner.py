@@ -15,11 +15,11 @@ import math
 import re
 
 import shiboken6
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QIcon, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QGridLayout, QHeaderView, QLabel,
-                               QStyledItemDelegate,
-                               QLineEdit, QMenu, QSlider, QTreeWidget, QTreeWidgetItem,
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QIcon, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QHeaderView,
+                               QLabel, QStyledItemDelegate,
+                               QLineEdit, QMenu, QSlider, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import brief, counters, keymap, prefs, theme, ui
@@ -31,6 +31,7 @@ PAINT_ROLE = Qt.UserRole + 40  # row "Painting" of a line object: its id
 OPT_ROLE = Qt.UserRole + 41  # option row (panel on expand): id of its object or surface
 NAME, MATERIAL, BRIEF, INFO, EYE = range(5)  # columns
 COLUMN_WIDTHS = {NAME: 170, MATERIAL: 84, BRIEF: 76, INFO: 76}  # default widths (draggable, stored per machine)
+RELOAD_ROLE = Qt.UserRole + 7  # row gets the reload symbol: "import" or "live"
 BRIEF_ROLE = Qt.UserRole + 2  # row has a brief field: (text, own level?) – drawn like a dropdown
 COLOR_ROLE = Qt.UserRole + 1  # color of the null under which the row lies (QColor) – stripe and tint
 KIND_INFO = {"null": "Null", "symmetry": tr("Symmetry"), "array": "Array", "instance": tr("Instance")}
@@ -132,6 +133,7 @@ class Outliner(QTreeWidget):
             root.setFont(0, font)
         self.addTopLevelItems(list(self.roots))
         self.expandAll()
+        self.reload_all = self._reload_all_button()
         # what the outliner shows - exactly one row per id (object or surface) for as long as it exists
         self._core = None  # the core scene whose state the rows show
         self._rev = -1  # its number at the last follow-up
@@ -399,6 +401,10 @@ class Outliner(QTreeWidget):
                 n = o.geo.net.triangle_count if not missing else 0
                 count = f"{n:,}" if tr("tris") != "Dr." else f"{n:,}".replace(",", ".")
                 info = tr("missing") if missing else f"{count} {tr('tris')}"
+                sc = None if missing else o.geo.net.scatter
+                if sc is not None:  # copies that are only shown (grass, forest): how many
+                    k = f"{sc.instance_count:,}" if tr("tris") != "Dr." else f"{sc.instance_count:,}".replace(",", ".")
+                    info = (f"{info} · " if n else "") + f"{k} {tr('inst.')}"
                 if active:
                     info += tr(" · active")
                 pale |= missing
@@ -445,6 +451,11 @@ class Outliner(QTreeWidget):
         else:
             item.setData(MATERIAL, BRIEF_ROLE, None)
             item.setToolTip(MATERIAL, "")
+        root = self._reload_roots().get(oid) if fl is None else None
+        item.setIcon(INFO, ui.icon("load_new") if root else QIcon())
+        item.setData(INFO, RELOAD_ROLE, root)
+        item.setToolTip(INFO, "" if not root else tr("Load the newest deliveries of the live folder") if root == "live"
+                        else tr("Reload: read the files of this import again if they changed (e.g. reworked in Houdini)"))
         item.setIcon(EYE, ui.icon("eye_off" if hidden else "eye"))
         item.setToolTip(EYE, tr("Show") if hidden else keymap.fmt(tr('Hide ({key:hide.hide}) – '
         '{key:hide.unhide} shows everything')))
@@ -705,6 +716,51 @@ class Outliner(QTreeWidget):
     def _roots(self):
         for root in self.roots:  # do not show empty groups (e.g. no meshes)
             root.setHidden(root.childCount() == 0)
+        # "Reload" at "Import": only when there is something to read again (an import or the live group)
+        self.reload_all.setVisible(bool(self._reload_roots()))
+
+    def _reload_all_button(self):
+        """Framed "Reload" button in the "Import" row, right after its name (Felix 11.12.: the small symbol per import
+        was too hidden): reads every changed import again and loads the live folder's newest deliveries. A real widget
+        in the row (setItemWidget) - the category row is never rebuilt, only its children; it hides with the row."""
+        box = QWidget()
+        box.setObjectName("reloadAllBox")
+        box.setStyleSheet("#reloadAllBox { background: transparent; }")
+        box.setAttribute(Qt.WA_TranslucentBackground)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(0)
+        font = self.meshes_root.font(0)
+        lay.addSpacing(QFontMetrics(font).horizontalAdvance(self.meshes_root.text(0)) + 14)  # the name stays readable
+        button = QToolButton()
+        button.setObjectName("reloadAll")
+        button.setText(tr("Reload"))
+        button.setIcon(ui.icon("load_new"))
+        button.setIconSize(QSize(18, 18))
+        button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setToolTip(tr("Reload everything: read every import again whose files changed and load the newest "
+                             "deliveries of the live folder – no undo step, nothing is sent"))
+        button.setStyleSheet(
+            f"QToolButton#reloadAll {{ background: {ui.RAISED}; color: {ui.TEXT}; border: 1px solid {ui.LINE};"
+            f" border-radius: 4px; padding: 1px 8px 1px 5px; font-weight: 600; }}"
+            f"QToolButton#reloadAll:hover {{ border: 1px solid {ui.ACCENT}; color: {ui.ACCENT}; }}"
+            f"QToolButton#reloadAll:pressed {{ background: {ui.ACCENT_SOFT}; }}")
+        button.clicked.connect(self._reload_everything)
+        lay.addWidget(button)
+        lay.addStretch(1)
+        self.setItemWidget(self.meshes_root, NAME, box)
+        self.meshes_root.setSizeHint(NAME, QSize(-1, max(box.sizeHint().height(), 24)))
+        button.setVisible(False)
+        return button
+
+    def _reload_everything(self):
+        """The "Reload" button: what Load Latest does - all imports, then the live folder's newest deliveries."""
+        win = self.window()
+        if hasattr(win, "load_latest"):
+            win.load_latest()
+        self.vp.setFocus()
 
     def _selection(self):
         """selection of the viewport on the rows; newly chosen from the viewport: groups above open, scroll there."""
@@ -753,6 +809,8 @@ class Outliner(QTreeWidget):
             return self._binding_menu(k)
         if column == MATERIAL and hit is not None and item.data(MATERIAL, BRIEF_ROLE) is not None:
             return self._material_menu(k)
+        if column == INFO and item.data(INFO, RELOAD_ROLE) and hit is not None and self._on_symbol(item):
+            return self._reload(k, item.data(INFO, RELOAD_ROLE))
         if column == EYE and hit is not None:
             o, fl = hit
             self.vp.set_hidden(k, not (fl.settings.get("hidden") if fl is not None else not o.visible))
@@ -762,6 +820,44 @@ class Outliner(QTreeWidget):
             # change (_on_selection was not asked) – the click means the whole object
             self._from_outliner = True
             self.vp.set_selection([k])
+        self.vp.setFocus()
+
+    def mouseReleaseEvent(self, e):
+        """Where the click ended: itemClicked (emitted in here) only says the row and the column - the reload symbol
+        fills only the left end of the info cell (_on_symbol)."""
+        self._click_at = e.position().toPoint()
+        try:
+            super().mouseReleaseEvent(e)
+        finally:
+            self._click_at = None
+
+    def _on_symbol(self, item):
+        """Did the click hit the reload symbol of the row (the icon at the left of the info cell, about 20 px), not
+        just somewhere in the cell? The symbol is a place: without a mouse position nothing is hit."""
+        at = getattr(self, "_click_at", None)
+        if at is None:
+            return False
+        cell = self.visualRect(self.indexFromItem(item, INFO))
+        return cell.left() <= at.x() < cell.left() + max(20, self.iconSize().width() + 6)
+
+    def _reload_roots(self):
+        """refresh.reload_roots, once per core revision (asked by every row)."""
+        from . import refresh
+        rev = (getattr(self._core, "rev", None), len(self._core.objects))  # (quiet writes - live parts - keep rev)
+        if getattr(self, "_reload_rev", object()) != rev or getattr(self, "_reload_core", None) is not self._core:
+            self._reload_map, self._reload_rev, self._reload_core = refresh.reload_roots(self._core), rev, self._core
+        return self._reload_map
+
+    def _reload(self, k, kind):
+        """Reload symbol: an import's files again (its objects only), or the live folder's newest deliveries."""
+        win = self.window()
+        if not hasattr(win, "load_latest"):
+            return
+        oid = self._wo[k][0] if k in self._wo else k
+        if kind == "live":
+            win.load_latest(imports=False)
+        else:
+            win.load_latest(only={oid, *self._core.below(oid)}, deliveries=False)
         self.vp.setFocus()
 
     def _shift_expand(self, item, on):
@@ -929,6 +1025,19 @@ class Outliner(QTreeWidget):
             menu.addAction(tr("Ungroup") + "\t" + keymap.label("object.ungroup"), self.vp.dissolve_null)
         if obj is not None and obj.parent is not None:
             menu.addAction(tr("To top level"), lambda: self.vp.set_parent(self._selected_ids(), None))
+        core = self.vp.scene.core
+        # import with proxies: render or proxy form just for this part of the scene (else as the scene) - the choice
+        # belongs to the null; on a mesh it is that of the null above it (its twin beside it follows the same choice)
+        holder = read.purpose_holder(core, obj.id) if obj is not None and obj.kind in ("null", "mesh") else None
+        if holder is not None and (obj.kind == "null" or obj.settings.get("purpose") in ("render", "proxy")) \
+                and read.has_proxies(core, holder):
+            forms = menu.addMenu(tr("Show form"))
+            own = core.objects[holder].settings.get(read.PURPOSE_KEY)
+            for mode, text in ((None, tr("As the scene (Imports switch at the top)")), ("render", tr("Render form")),
+                               ("proxy", tr("Proxy form"))):
+                a = forms.addAction(text, lambda m=mode: self.vp.set_purpose_view(m, holder))
+                a.setCheckable(True)
+                a.setChecked(own == mode)
         menu.addSeparator()
         if is_null:
             menu.addAction(tr("Expand with everything below\tShift+click on the arrow"),

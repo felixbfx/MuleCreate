@@ -147,7 +147,10 @@ TOOLS = [
                     "L# line, S# stroke object, F# surface, M# mesh), „Hier!“ marks the artist set on purpose, "
                     "camera changes, the selection and the open note board, what the artist changed themself "
                     "during the review (notes they created, pictures and texts they put on boards, lines they drew), "
-                    "plus the drafts already written from this review. Without review: the newest one (list of all "
+                    "plus the drafts already written from this review. Strokes the artist drew over the view are "
+                    "marks with their color; several strokes together usually tell ONE improvement – read them "
+                    "together (the collected pictures sammel_N.jpg show them at once; strokes taken back with Ctrl+Z "
+                    "are listed and do not count). Without review: the newest one (list of all "
                     "at the top). The first call after a "
                     "recording may take a few minutes (local transcription). Then turn it into draft notes – see "
                     "review_note.",
@@ -157,8 +160,8 @@ TOOLS = [
          "additionalProperties": False}},
     {"name": "review_moment", "annotations": READ_ONLY,
      "description": "Pictures of moments of a review recording: the sketch rendered from the camera the artist had "
-                    "at that time, with the cursor drawn in as a magenta ring – to see what the artist was talking "
-                    "about. Pictures cost tokens: look at ONE moment per component first (its best pointing – a "
+                    "at that time, with every stroke the artist had drawn by then and the cursor as a magenta ring "
+                    "– to see what the artist was talking about. Pictures cost tokens: look at ONE moment per component first (its best pointing – a "
                     "mark, a spoken „hier“ or a cursor rest) and add more only when text and pointing do not "
                     "settle what is meant. Small by default (800 px – enough to check what is meant); detail=true "
                     "for full size when you must read small things. times: seconds in the review (at most 6).",
@@ -195,7 +198,9 @@ TOOLS = [
                     "when they end. Build on what the artist did during the review: a note they created or a board "
                     "they filled is theirs – do not make a second note for the same point; look at it (note_images) "
                     "and add to it (note = its N#) only what they said and is not there yet; lines they drew while "
-                    "talking usually show what they mean – look at them in review_moment. t_end = "
+                    "talking usually show what they mean – look at them in review_moment. The board pictures show "
+                    "every stroke drawn at their moment, in its color; for a stroke mark the arrow goes onto the "
+                    "stroke, a painted picture (right click) is taken as it is – no clean copy of it. t_end = "
                     "when they end. The note hangs at what was under the cursor at t (anchor) – pass anchor with a "
                     "part id when the artist clearly meant another part, „none“ for a point without a place. parts: "
                     "further parts the artist meant too („all these windows“) – the octopus arms. A point about an "
@@ -282,6 +287,23 @@ TOOLS = [
              "required": ["path"], "additionalProperties": False}},
          "text": {"type": "string"}},
          "required": ["files"], "additionalProperties": False}},
+    {"name": "part_note",
+     "description": "Hang a new DRAFT note with pictures at a part of the scene – for what the artist asked you for "
+                    "about a part, e.g. in a Live Review „make a picture of this house from here and put it on a "
+                    "note at it“. The artist checks the draft in Mule (✓ accepts it, or deletes it); do not ask "
+                    "before. part: a part id as in scene_brief (M#, S#, F#, L#, H#) or the name of a live part "
+                    "(as published with mule_live.py). title: short, the part in general terms; left out: the first "
+                    "line of text. text: what it shows, in the artist's language – only what was asked and what "
+                    "you made, nothing invented. files: pictures from disk (path absolute or relative to the scene "
+                    "file's folder, caption, at = u, v from 0 to 1 where an arrow from the text points). A part that already has a note: put the pictures on that note instead "
+                    "(insert_images with its N#), unless the artist wants a separate one.",
+     "inputSchema": {"type": "object", "properties": {
+         "part": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"},
+         "files": {"type": "array", "maxItems": 12, "items": {"type": "object", "properties": {
+             "path": {"type": "string"}, "caption": {"type": "string"},
+             "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+             "required": ["path"], "additionalProperties": False}}},
+         "required": ["part", "text"], "additionalProperties": False}},
     {"name": "edit_note",
      "description": "Change the text of a note – ONLY when the artist explicitly asks you to (e.g. to improve a note "
                     "you wrote or one of theirs), or a review draft you are writing right now (review_note); never "
@@ -450,7 +472,7 @@ class Tools:
         vp = self.vp
         look = None if xray is None else {"xray": 0.6 if xray else None}
         if view == "current":
-            return [{"type": "image", "data": _png(vp.clean_image(look=look)), "mimeType": "image/png"}]
+            return [{"type": "image", "data": _png(vp.clean_image(look=look, fog=True)), "mimeType": "image/png"}]  # (as the artist sees it: haze if on)
         heroes = {h["name"]: h for h in brief.board_heroes(vp.scene)}
         names = {name: (back, ortho) for name, back, ortho in brief.VIEWS}
         if view not in heroes and view not in names:
@@ -469,7 +491,7 @@ class Tools:
             saved = vp.planes_visible
             vp.planes_visible = False
             try:
-                img = vp.clean_image(aspect=aspect, look=look)
+                img = vp.clean_image(aspect=aspect, look=look, fog=True)
             finally:
                 vp.planes_visible = saved
                 vp.update()
@@ -682,6 +704,77 @@ class Tools:
             parts.append("Not a picture Mule can read: " + ", ".join(unreadable) + ".")
         return [{"type": "text", "text": " ".join(parts)}]
 
+    def _picture_files(self, files, on_board=()):
+        """Picture files from disk -> (shots for the board, missing, unreadable, already on the board)."""
+        import hashlib
+        from .note_board import image_file_bytes, _ext_of
+        base = os.path.dirname(os.path.abspath(self.w.location)) if self.w.location else os.getcwd()
+        shots, missing, unreadable, twice = [], [], [], []
+        for f in (files or [])[:12]:
+            path = os.path.expanduser(f["path"])
+            path = path if os.path.isabs(path) else os.path.join(base, path)
+            if not os.path.isfile(path):
+                missing.append(f["path"])
+                continue
+            data = image_file_bytes(path)
+            if data is None:
+                unreadable.append(f["path"])
+                continue
+            if hashlib.sha1(data).hexdigest()[:16] + (_ext_of(data) or ".jpg") in on_board:
+                twice.append(os.path.basename(path))
+                continue
+            uv = tuple(f["at"]) if f.get("at") else None
+            shots.append((data, None, uv, (f.get("caption") or "").strip() or None))
+        return shots, missing, unreadable, twice, base
+
+    def part_note(self, part, text, title=None, files=None):
+        import numpy as np
+        from PySide6.QtWidgets import QGraphicsScene
+        from . import notes
+        from .core import notes as core_notes
+        from .note_board import review_items
+        from .note_tool import NEW_OFFSET_PX
+        scene, vp = self.vp.scene, self.vp
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("empty text")
+        maps = self._ids()
+        pid = (part or "").strip()
+        # the part itself: of a live part with proxies its render twin (read.form_part), never the stand-in
+        live = next((o for o in scene.core.objects.values()
+                     if o.kind == "mesh" and pid in (o.settings.get("live"), o.settings.get("live_fixed"))
+                     and read.form_part(scene.core, o.id) == o.id), None)
+        if live is not None:
+            pid = maps["mid"].get(live.id, pid)
+        anc = self._anchor_for(maps, {"ziel": None}, pid)
+        shots, missing, unreadable, _twice, base = self._picture_files(files)
+        if files and not shots:
+            raise ValueError("no picture could be read: " + ", ".join(missing + unreadable)
+                             + f" (relative paths start at {base})")
+        c, at = vp.cam, np.array(anc["point"], float)
+        wpp = float(vp._world_per_px(max(float((at - c.eye) @ -c.back), 1e-3)))
+        where = at + notes.right_vector(None, c.right) * NEW_OFFSET_PX[0] * wpp + notes.UP * NEW_OFFSET_PX[1] * wpp
+        first = text.splitlines()[0].strip().lstrip("-•*– ").strip()
+        title = (title or first).strip()[:60]
+        gscene = QGraphicsScene()
+        pics, texts = review_items(scene, gscene, text, shots)
+        gscene.clear()
+        new_id = core_notes.created(scene.core, title, np.asarray(where, float), "m", anchors=[anc],
+                                    board={"items": pics + texts},
+                                    review={"review": "", "t": 0, "by": "ai"})
+        scene.core.step()
+        vp._changed()
+        self.w._update_title()
+        self.w.statusBar().showMessage(keymap.fmt(tr('AI: draft “{0}” at a part – {key:edit.undo} undoes it'))
+                                       .format(title), 8000)
+        key = self._ids()["nid"].get(new_id, "N?")
+        out = f"Draft {key} „{title}“ hangs at {part} with {len(shots)} picture(s); the artist accepts or deletes it."
+        if missing:
+            out += " Not found: " + ", ".join(missing) + "."
+        if unreadable:
+            out += " Not a picture Mule can read: " + ", ".join(unreadable) + "."
+        return [{"type": "text", "text": out}]
+
     def edit_note(self, old="", new="", title=None, note=None):
         from .note_board import edit_note_text, open_note_id
         if not old and not (title or "").strip():
@@ -720,8 +813,9 @@ class Tools:
         return maps
 
     def _label(self, maps, e):
-        """“L12 (S2 wing)” / “M4 fuselage” for a target or marker event."""
-        core, id = self.vp.scene.core, e.get("obj")
+        """“L12 (S2 wing)” / “M4 fuselage” for a target or marker event (a proxy mesh: the part it stands for)."""
+        core = self.vp.scene.core
+        id = read.form_part(core, e.get("obj"))
         there = id is not None and read.find(core, id) is not None
         oid = None
         if there:
@@ -805,6 +899,25 @@ class Tools:
                  f"{sum(1 for e in events if e['typ'] == 'marke')} „Hier!“ mark(s), "
                  f"{sum(1 for e in events if e['typ'] == 'brettmarke')} board mark(s), "
                  f"{len(rv.cameras(events))} camera change(s)."]
+        from .live import color_name
+        raw = rv.read_log(folder, raw=True)
+        strokes = [e for e in events if e["typ"] == "marke" and e.get("strich")]
+        if strokes:
+            lines.append(f"Strokes: {len(strokes)} (drawn over the view, they stay until the review ends – several "
+                         "together usually tell one improvement). Every picture (marks, review_moment, the drafts' "
+                         "board pictures) shows all strokes still drawn at that moment.")
+        sets = [e for e in raw if e["typ"] == "sammelbild"]
+        if sets:
+            lines.append("Pictures with every stroke still drawn (in the review folder; after a series of strokes and "
+                         "at the end): " + "; ".join(
+                             f"{e['bild']} @{rv.clock(e['t'])} – strokes " + ", ".join(
+                                 f"{n} {color_name((e.get('farben') or {}).get(str(n)))}" for n in e.get("striche", ()))
+                             for e in sets))
+        back = rv.taken_back(raw)
+        if back:
+            lines.append("Taken back with Ctrl+Z (not part of the feedback; shown only before): " + ", ".join(
+                f"mark {n} ({rv.clock(a)}–{rv.clock(b)}" + (f", {color_name(c)}" if c else "") + ")"
+                for n, a, b, c in back))
         by_pic = {}
         for e in events:
             if e["typ"] == "brettmarke" and e.get("datei"):
@@ -836,8 +949,10 @@ class Tools:
             maps = self._ids()
             for e in events:
                 if e["typ"] == "marke":
-                    lines.append(f"[{rv.clock(e['t'])}] mark {e['n']}" + (f" on {self._label(maps, e)}"
-                                                                           if e.get("obj") is not None else ""))
+                    kind = (f" (stroke drawn in {color_name(e.get('farbe'))}, see its picture)" if e.get("strich") else
+                            " (picture of the view the artist painted on)" if e.get("skizze") else "")
+                    lines.append(f"[{rv.clock(e['t'])}] mark {e['n']}{kind}" + (f" on {self._label(maps, e)}"
+                                                                                 if e.get("obj") is not None else ""))
                 elif e["typ"] == "brettmarke":
                     lines.append(f"[{rv.clock(e['t'])}] {self._board_mark_text(maps, e)}")
             return [{"type": "text", "text": "\n".join(lines)}]
@@ -859,7 +974,10 @@ class Tools:
                 bits.append("cursor on " + ", ".join(
                     f"{self._label(maps, e)} @{rv.clock(e['t'])}" for e in s["targets"][:6]))
             if s["marks"]:
-                bits.append("MARK " + ", ".join(f"{e['n']} @{rv.clock(e['t'])}" for e in s["marks"]))
+                bits.append("MARK " + ", ".join(
+                    f"{e['n']}" + (f" (stroke, {color_name(e.get('farbe'))})" if e.get("strich") else
+                                   " (painted picture)" if e.get("skizze") else "") + f" @{rv.clock(e['t'])}"
+                    for e in s["marks"]))
             for e in s.get("board_marks") or ():
                 bits.append(f"{self._board_mark_text(maps, e)} @{rv.clock(e['t'])}")
             spoken = [w for w in said if s["start"] - 0.1 <= w["t"] <= s["end"] + 0.1]
@@ -886,18 +1004,38 @@ class Tools:
             lines.append(f"… {rest} more piece(s): call again with start={start + len(page)}")
         return [{"type": "text", "text": "\n".join(lines)}]
 
-    def _render_at(self, cam, look=None):
-        """Image from a recorded camera (aspect ratio of the view back then – the cursor shares fit)."""
+    def _render_at(self, cam, look=None, strokes=()):
+        """Image from a recorded camera (aspect ratio of the view back then – the cursor shares fit). strokes: marke
+        entries with strich (review.strokes_at) – drawn in, as the artist saw them then. -> image (and on
+        self._stroke_uv: {n: middle of each stroke in the picture, fractions})."""
         import numpy as np
         from . import brief
+        from . import review as rv
         vp = self.vp
+        self._stroke_uv = {}
         with brief._keep_camera(vp) as c:
             c.set_state(np.array(cam["target"], float), float(cam["dist"]), np.array(cam["rot"], float))
             c.ortho = bool(cam.get("ortho"))
             saved = vp.planes_visible
             vp.planes_visible = False
             try:
-                return vp.clean_image(aspect=max(cam.get("w", 1), 1) / max(cam.get("h", 1), 1), look=look)
+                aspect = max(cam.get("w", 1), 1) / max(cam.get("h", 1), 1)
+                img = vp.clean_image(aspect=aspect, look=look)
+                if not strokes:
+                    return img
+                from PySide6.QtGui import QImage
+                img = img.convertToFormat(QImage.Format_RGB32)
+                # the picture has the view's vertical field of view at the recorded aspect: x scales by the aspects
+                w, h = max(vp.width(), 1), max(vp.height(), 1)
+                squeeze = (w / h) / aspect
+                for e in strokes:
+                    xy, ok = vp.project(np.asarray(e["strich"], float))
+                    uv = [(0.5 + (a[0] / w - 0.5) * squeeze, a[1] / h) for a, good in zip(xy, ok) if good]
+                    if len(uv) < 2:
+                        continue
+                    rv.paint_stroke(img, uv, e["n"], rv.color_of(e.get("farbe")), e.get("breite"), cam.get("w"))
+                    self._stroke_uv[e["n"]] = uv[len(uv) // 2]
+                return img
             finally:
                 vp.planes_visible = saved
                 vp.update()
@@ -913,6 +1051,8 @@ class Tools:
         from PySide6.QtGui import QColor, QImage, QPainter, QPen
         from . import review as rv
         folder, events = self._review(review)
+        from .live import color_name
+        raw = rv.read_log(folder, raw=True)  # (strokes taken back later were still there before)
         if not times:
             raise ValueError("give times (seconds)")
         look = None if xray is None else {"xray": 0.6 if xray else None}
@@ -923,7 +1063,8 @@ class Tools:
             if m["kamera"] is None:
                 out.append({"type": "text", "text": f"{rv.clock(t)}: no camera recorded"})
                 continue
-            img = self._render_at(m["kamera"], look).convertToFormat(QImage.Format_RGB32)
+            drawn = rv.strokes_at(raw, float(t))
+            img = self._render_at(m["kamera"], look, drawn).convertToFormat(QImage.Format_RGB32)
             uv = self._cursor_uv(m)
             if uv is not None:
                 p = QPainter(img)
@@ -936,6 +1077,8 @@ class Tools:
                 p.end()
             cams = rv.cameras(events)
             label = (f"at {rv.clock(t)} – cam #{cams.index(m['kamera']) + 1}"
+                     + (f" – {len(drawn)} stroke(s) drawn: " + ", ".join(
+                         f"{e['n']} {color_name(e.get('farbe'))}" for e in drawn[-12:]) if drawn else "")
                      + (f" – cursor on {self._label(maps, m['ziel'])}" if m["ziel"] else
                         " – cursor outside the view" if uv is None else ""))
             out += [{"type": "text", "text": label + ":"},
@@ -997,7 +1140,10 @@ class Tools:
         pts = read.part_points(scene.core, id)
         if pts is None or not len(pts):
             raise ValueError(f"part {anchor} has no geometry to point at")
-        c = pts.mean(axis=0)
+        # on the part where it comes closest to what the artist pointed at (several notes on one big part then
+        # do not all land on the same spot); without pointing: the point nearest its middle
+        e = m.get("ziel")
+        c = np.array(e["point"], float) if e is not None and e.get("point") is not None else pts.mean(axis=0)
         return core_notes.anchor(pts[int(np.argmin(np.linalg.norm(pts - c, axis=1)))])
 
     def _review_backup(self, folder):
@@ -1121,22 +1267,31 @@ class Tools:
             raise ValueError("no camera recorded in this review")
         maps = self._ids()
 
+        raw = rv.read_log(folder, raw=True)
+
         def shot(at):
             near = rv.pointing_near(events, float(at), words)
             at = near["t"] if near is not None else at
             mm = rv.moment(events, float(at))
             if near is None:
                 mm["maus"] = None  # no pointing place: better no arrow than a wrong one
-            img = self._render_at(mm["kamera"])
+            c = mm["kamera"]
+            view = {"target": c["target"], "dist": c["dist"], "rot": c["rot"], "ortho": bool(c.get("ortho"))}
+            if near is not None and near.get("skizze") and near.get("bild"):  # a picture the artist painted on:
+                path = os.path.join(folder, near["bild"])                    # that one, not a clean duplicate
+                if os.path.isfile(path):
+                    with open(path, "rb") as f:
+                        return f.read(), view, ((near["x"], near["y"]) if near.get("x") is not None else None)
+            # the view with every stroke the artist saw then; the arrow goes onto the stroke the note is about
+            img = self._render_at(c, None, rv.strokes_at(raw, float(at)))
+            stroke_uv = self._stroke_uv.get(near.get("n")) if near is not None and near.get("strich") else None
             longest = max(img.width(), img.height())
             if longest > SNAP_MAX:
                 img = img.scaled(img.width() * SNAP_MAX // longest, img.height() * SNAP_MAX // longest)
             buf = QBuffer()
             buf.open(QIODevice.WriteOnly)
             img.convertToFormat(QImage.Format_RGB32).save(buf, "JPG", SNAP_QUALITY)
-            c = mm["kamera"]
-            view = {"target": c["target"], "dist": c["dist"], "rot": c["rot"], "ortho": bool(c.get("ortho"))}
-            return bytes(buf.data()), view, self._cursor_uv(mm)
+            return bytes(buf.data()), view, stroke_uv or self._cursor_uv(mm)
 
         copied = self._review_backup(folder)
         batch = getattr(self, "_batch", False)

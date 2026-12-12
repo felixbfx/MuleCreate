@@ -146,6 +146,17 @@ def read_binary(path):
     return from_bytes(buf)
 
 
+def read_head(path):
+    """Only the tree of a scene file, without its blocks (point tables, pictures stay unread: their places are left as
+    {"@a": …}/{"@b": …}) – names, kinds and settings such as mesh paths, fast even for big scenes."""
+    if not is_binary(path):
+        return read(path)
+    with open(path, "rb") as f:
+        f.seek(len(MAGIC))
+        n = int.from_bytes(f.read(8), "little")
+        return json.loads(f.read(n).decode("utf-8"))
+
+
 def as_bytes(doc):
     """Tree with fields -> bytes in block format (like a binary file; for the system clipboard)."""
     packed = pack(doc)

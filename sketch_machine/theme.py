@@ -123,6 +123,19 @@ DARK_TUPLES = {  # (name, index) -> rgba for colors in tuples/dicts
 DARK_VALUES = {"PAPER_STAIN": 0.03, "PAPER_GRAIN": 0.075, "PAPER_VIGNETTE": 0.2, "STROKE_GRAIN": 1.55,
                "SURFACE_PAPER_GRAIN": 0.04, "TRACING_VIEW_MILK": 0.5, "PAPER_VIEW_SHADE": 0.1}
 dark = False
+sky = False  # sky mode: the background is the sky of the scene's sun (sky.py), otherwise like drawing paper
+BACKDROPS = ("paper", "chalk", "sky")
+
+
+def backdrop():
+    return "sky" if sky else "chalk" if dark else "paper"
+
+
+def set_backdrop(name):
+    """Viewport background: drawing paper, chalkboard or sky (driven by the sun; colours of the paper mode)."""
+    global sky
+    sky = name == "sky"
+    set_dark(name == "chalk")
 
 
 def _lookup(key):

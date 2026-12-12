@@ -17,12 +17,13 @@ from . import brief, brief_v4, recipes, ui
 from .i18n import tr
 
 
-def autoprompt(name, folder, task):
+def autoprompt(name, folder, task, switch=False):
     """Sentence for the AI chat after the export – the same for every model (comparison), with Mule tools
-    (MCP) if the AI has them. It comes with the recipe (template "start"; review round: "review_start")."""
+    (MCP) if the AI has them. It comes with the recipe (template "start"; review round: "review_start"). switch:
+    the brief this builds on changes its type – a start sentence for a new chat, not a review round."""
     from . import i18n, review_round
     task = task or {}
-    if review_round.is_brief(task.get("based_on")):  # review round
+    if not switch and review_round.is_brief(task.get("based_on")):  # review round
         base = review_round.base_of(task["based_on"])
         recipe = brief_v4.recipe_of(base) or recipes.Missing(recipes.read_lock(base))
         text = recipe.render("review_start", {"round": review_round.round_number(folder or ""), "project_name": name,
@@ -66,7 +67,8 @@ class BriefDialog(QDialog):
         self.based_on.setReadOnly(True)
         self.based_on.setPlaceholderText(tr("nothing – normal export, a new brief"))
         pick = QPushButton(tr("Choose …"))
-        pick.setToolTip(tr("Brief folder the running chat works in – this export becomes a review round in it"))
+        pick.setToolTip(tr("Brief folder the running chat works in – this export becomes a review round in it. With "
+        "another brief recipe below, the brief there changes its type instead."))
         pick.clicked.connect(self._pick_based_on)
         unpick = QPushButton("×")
         unpick.setToolTip(tr("No review round – normal export"))
@@ -114,8 +116,15 @@ class BriefDialog(QDialog):
         form.addRow("", self.recipe_info)
         self._recipes = {}
         from . import prefs
-        self._fill_recipes(task.get("recipe") or prefs.get("brief_recipe") or recipes.DEFAULT_ID)
-        self.recipe_combo.currentIndexChanged.connect(self._sync)
+        # the recipe for a new brief; "Builds on" shows the recipe of that brief until the artist picks one here – a
+        # different one then changes the brief's type (Felix, 2026-12-04)
+        self._recipe_picked = False
+        self._new_brief_recipe = task.get("recipe") or prefs.get("brief_recipe") or recipes.DEFAULT_ID
+        self._fill_recipes(self._new_brief_recipe)
+        self._follow_brief()
+        self.recipe_combo.currentIndexChanged.connect(self._pick_recipe)
+        self.recipe_combo.activated.connect(self._pick_recipe)  # also when the one already shown is chosen
+        self.based_on.textChanged.connect(self._follow_brief)
 
         # timing cameras (only if there are any): stepped as in Mule or linear between the poses
         self.timing_combo = QComboBox()
@@ -209,7 +218,6 @@ class BriefDialog(QDialog):
             self.based_on_info.setText(self.based_on_text())
             self.layout().setRowVisible(self.based_on_info, bool(self.based_on_info.text()))
         if hasattr(self, "recipe_info"):
-            self.recipe_row.setEnabled(self.round_folder() is None)
             self.recipe_info.setText(self.recipe_text())
             self.recipe_info.setToolTip(self.recipe_tip())
         if not hasattr(self, "points"):
@@ -220,7 +228,9 @@ class BriefDialog(QDialog):
         self.points.set_summary(points_summary(len(hints)))
         if getattr(self, "_prompt_auto", False):
             self._filling = True
-            self.prompt.setPlainText(autoprompt(self.name, self.round_folder() or self.folder, self.values()))
+            switch = self.switch_folder()
+            self.prompt.setPlainText(autoprompt(self.name, switch or self.round_folder() or self.folder, self.values(),
+                                                bool(switch)))
             self._filling = False
 
     def _show_prompt_box(self, on):
@@ -229,6 +239,37 @@ class BriefDialog(QDialog):
             self.adjustSize()
 
     # ---- brief recipe
+
+    def _pick_recipe(self, *_):
+        self._recipe_picked = True
+        self._sync()
+
+    def _follow_brief(self, *_):
+        """As long as no recipe was picked in this dialog: the one of the brief this builds on, otherwise the one for
+        new briefs."""
+        from . import review_round
+        if self._recipe_picked:
+            return
+        b = self.based_on.text().strip()
+        lock = recipes.read_lock(review_round.base_of(b)) if review_round.is_brief(b) else None
+        k = self.recipe_combo.findData((lock or {}).get("id") or self._new_brief_recipe)
+        if k < 0:
+            k = self.recipe_combo.findData(recipes.DEFAULT_ID)
+        self.recipe_combo.blockSignals(True)
+        self.recipe_combo.setCurrentIndex(max(k, 0))
+        self.recipe_combo.blockSignals(False)
+        self._sync()
+
+    def switch_folder(self):
+        """The brief this builds on when a recipe other than its own was picked: the brief changes its type in place.
+        Otherwise None (review round or new brief)."""
+        from . import review_round
+        b = self.based_on.text().strip()
+        wanted = self.recipe_combo.currentData()
+        if not (self._recipe_picked and wanted and review_round.is_brief(b)):
+            return None
+        base = review_round.base_of(b)
+        return base if (recipes.read_lock(base) or {}).get("id") != wanted else None
 
     def _fill_recipes(self, wanted):
         """Recipes into the list; broken ones are shown but cannot be chosen. A wanted recipe that is missing falls
@@ -273,7 +314,7 @@ class BriefDialog(QDialog):
         recipe Mule did not check, hooks without their programs, a missing recipe). The rest is in the tooltip."""
         from . import review_round
         b = self.based_on.text().strip()
-        if b and review_round.is_brief(b):
+        if b and review_round.is_brief(b) and not self.switch_folder():
             base = review_round.base_of(b)
             lock = recipes.read_lock(base) or {}
             r = brief_v4.recipe_of(base)
@@ -373,6 +414,7 @@ class BriefDialog(QDialog):
     def _made_recipe(self, r, sentence):
         """New recipe: choose it, sentence for a Claude session into the clipboard, open its folder."""
         from PySide6.QtWidgets import QApplication, QMessageBox
+        self._recipe_picked = True
         self._fill_recipes(r.id)
         QApplication.clipboard().setText(sentence)
         self.recipe_made = r.path  # tests: no folder window
@@ -443,6 +485,7 @@ class BriefDialog(QDialog):
                 return None
         finally:
             recipes.discard(r)
+        self._recipe_picked = True
         self._fill_recipes(installed.id)
         return installed
 
@@ -450,7 +493,7 @@ class BriefDialog(QDialog):
         """Folder of the review round when "Builds on" points to a brief, otherwise None."""
         from . import review_round
         b = self.based_on.text().strip()
-        if not b or not review_round.is_brief(b):
+        if not b or not review_round.is_brief(b) or self.switch_folder():
             return None
         return review_round.next_folder(b)
 
@@ -463,10 +506,16 @@ class BriefDialog(QDialog):
         if not review_round.is_brief(b):
             return tr("There is no Sketch Brief (brief.json) there – choose the brief folder the running chat works "
             "in.")
+        switch = self.switch_folder()
+        if switch:
+            old = recipes.read_lock(switch) or {}
+            return tr("The brief in {0} changes its type: {1} → {2}. No review round and no second folder – notes, "
+            "pictures and the way of working are renewed there, results stay. Start a new chat in this "
+            "folder.").format(os.path.normpath(switch), old.get("name") or old.get("id") or "–", self.recipe().name)
         target = review_round.next_folder(b)
         return tr("Review round {0} – goes to {1} without picking a folder. No new rules, hooks or work folder: it "
         "holds only what changed in the notes since the last export, plus the current state. You paste the "
-        "sentence into the running chat.").format(
+        "sentence into the running chat. For another type of brief, choose its recipe below.").format(
             review_round.round_number(target), os.path.normpath(target))
 
     def _pick_based_on(self):
@@ -475,7 +524,9 @@ class BriefDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, tr("Choose the brief folder of the running chat"), start)
         if d:
             from . import review_round
-            self.based_on.setText(os.path.normpath(review_round.base_of(d)))
+            inside = os.path.join(d, f"{self.name}_brief")  # the folder around the brief was picked
+            base = review_round.brief_around(d) or (inside if review_round.is_brief(inside) else d)
+            self.based_on.setText(os.path.normpath(base))
 
     def clarified_text(self):
         """What was clarified, for reading (summary, then question → answer)."""
@@ -521,11 +572,13 @@ class BriefDialog(QDialog):
         return self.timing_combo.currentData()
 
     def values(self):
-        """Assignment as stored (only what was specified)."""
+        """Assignment as stored (only what was specified). A review round keeps the recipe of its brief and does not
+        change the one for new briefs."""
+        recipe = (self._new_brief_recipe if self.round_folder() else self.recipe_combo.currentData()) or ""
         return brief.task_clean({
             "task": self.task.text(), "notes": self.notes.toPlainText(),
             "based_on": self.based_on.text(),
-            "recipe": self.recipe_combo.currentData() or ""})
+            "recipe": recipe})
 
 
 def points_summary(n):
@@ -554,7 +607,7 @@ def summary_text(r):
         out.append(tr("Forked from: {0}").format(r.forked_from))
     out.append(tr("Files: {0} (brief folder {1}, work folder {2})").format(sm["files"], len(sm["brief"]), len(sm["work"])))
     out.append(tr("Checksum: {0}").format(recipes.digest(r)[:16]))
-    out += ["", tr("Hooks – commands Claude Code runs on your machine ({0}):").format(len(sm["hooks"]))]
+    out += ["", tr("Hooks – commands the AI assistant runs on your machine ({0}):").format(len(sm["hooks"]))]
     out += [f"• {e}: {clean(c)}" for e, c in sm["hooks"]] or [tr("• none")]
     if sm["allow"] or sm["mode"]:
         out += ["", tr("Allowed without asking:") + " " + ", ".join(sm["allow"] or ["–"])
@@ -562,7 +615,7 @@ def summary_text(r):
     if sm["mcp"]:
         out += ["", tr("Own MCP servers: {0}").format(", ".join(sm["mcp"]))]
     if sm["other"]:
-        out += ["", tr("Further settings for Claude Code:")]
+        out += ["", tr("Further settings for the AI assistant:")]
         out += [f"• {f}: {k} = {clean(v)}" for f, k, v in sm["other"][:12]]
     if sm["unreadable"]:
         out += ["", tr("NOT CHECKED – cannot be read: {0}. This overview does not show what is in it.").format(

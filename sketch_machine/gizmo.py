@@ -116,7 +116,7 @@ class TransformGizmo:
 
     # --- Display ---
     def draw(self, p, target):
-        if not self.tool:
+        if not self.tool or self._drag and self._drag["direct"]:
             return
         pivot = target.pivot()
         center = self._screen(pivot)
@@ -226,19 +226,22 @@ class TransformGizmo:
             return None
         return eye + ((point - eye) @ normal) / denom * d
 
-    def begin(self, handle, pos, target):
-        """Start a drag. What is remembered is the total travel since the start ("total") and how much of it is
-        already applied ("applied") – so one can snap with Ctrl, even in the middle of a drag."""
-        pivot = target.pivot().copy()
+    def begin(self, handle, pos, target, grab=None):
+        """Start a drag. What is remembered is the total travel since the start ("total") and how much of it is already
+        applied ("applied") – so one can snap with Ctrl, even in the middle of a drag. grab: not the gizmo is dragged but
+        this point of the selection itself – it always moves (whatever tool is chosen), parallel to the screen at its
+        own depth, and the gizmo stays hidden until the drag is over."""
+        tool = self.tool if grab is None else "translate"
+        pivot = np.array(target.pivot() if grab is None else grab, float)
         axes = self.axes(target).copy()
         # A drag belongs to the tool it began with: T/R/E during the drag choose the tool of the NEXT drag (one drag
         # is one kind of movement – CoreTarget writes it from its start)
-        drag = {"handle": handle, "target": target, "pivot": pivot, "axes": axes, "tool": self.tool,
-                "center": self._screen(pivot), "last_pos": pos}
+        drag = {"handle": handle, "target": target, "pivot": pivot, "axes": axes, "tool": tool,
+                "center": self._screen(pivot), "last_pos": pos, "direct": grab is not None}
         if handle[0] == "axis":
             t = self._axis_param(pos, pivot, axes[:, handle[1]])
             drag["t0"] = t if t is not None else 0.0
-            drag["applied"] = 1.0 if self.tool == "scale" else 0.0
+            drag["applied"] = 1.0 if tool == "scale" else 0.0
         elif handle[0] in ("ring", "view"):
             drag["angle"] = self._screen_angle_for(drag, pos)
             drag["total"] = drag["applied"] = 0.0
@@ -247,13 +250,13 @@ class TransformGizmo:
             i, j = handle[1], handle[2]
             drag["normal"] = np.cross(axes[:, i], axes[:, j])
             drag["hit0"] = self._plane_hit(pos, pivot, drag["normal"])
-            if self.tool == "scale":  # reference: distance along the diagonal of the square
+            if tool == "scale":  # reference: distance along the diagonal of the square
                 drag["diag"] = (axes[:, i] + axes[:, j]) / math.sqrt(2)
                 drag["d0"] = (drag["hit0"] - pivot) @ drag["diag"] if drag["hit0"] is not None else 0.0
                 drag["applied"] = 1.0
             else:
                 drag["applied"] = np.zeros(3)
-        elif handle == ("center",) and self.tool == "translate":
+        elif handle == ("center",) and tool == "translate":
             drag["hit0"] = self._view_plane_hit(pos, pivot)
             drag["applied"] = np.zeros(3)
         else:  # center when scaling: uniform

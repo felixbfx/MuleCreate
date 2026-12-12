@@ -7,7 +7,7 @@ import numpy as np
 
 from .. import theme
 from .. import counters
-from .common import SHADOW_LIB
+from .common import FOG_LIB, LOOK_LIB, PLACED_LIB, SHADOW_LIB
 from .occlusion import OCCL_ACC_MESH_FS, OCCL_MESH_FS, PICK_FS
 
 
@@ -22,10 +22,12 @@ in vec3 in_pos;
 in vec3 in_color;
 out vec3 v_world;
 out vec3 v_color;
+""" + PLACED_LIB + """
 void main() {
-    v_world = (model * vec4(in_pos, 1.0)).xyz;
+    vec4 p = placed(in_pos);
+    v_world = (model * p).xyz;
     v_color = in_color;
-    gl_Position = mvp * vec4(in_pos, 1.0);
+    gl_Position = mvp * p;
 }
 """
 
@@ -42,28 +44,35 @@ uniform vec3 sun_col;
 uniform vec3 sky_col;
 uniform float away_dark;
 uniform float shadow_dark;
+uniform float mono;  // 1: colour view off - the mesh colour as its brightness only
 in vec3 v_world;
 in vec3 v_color;
 out vec4 f_color;
-""" + SHADOW_LIB + """
+""" + SHADOW_LIB + FOG_LIB + LOOK_LIB + """
 void main() {
     // Surface normal from screen derivatives: no normals needed, flat shaded
     vec3 n = normalize(cross(dFdx(v_world), dFdy(v_world)));
     vec3 l = normalize(eye - v_world);
     if (dot(n, l) < 0.0) n = -n;  // the side that is seen
+    vec3 base = mono > 0.5 ? vec3(dot(v_color, vec3(0.2126, 0.7152, 0.0722))) : v_color;
     vec3 c;
-    if (light_on > 0.5) {
+    if (light_on > 0.5 && look_real > 0.5) {
+        // realistic look (look.py): linear sun + sky hemisphere + ground bounce, exposure, ACES
+        float nl = dot(n, sun_dir);
+        float sh = in_shadow(v_world + (nl >= 0.0 ? n : -n) * lift + sun_dir * lift);
+        c = look_shade(base, n, max(nl, 0.0) * (1.0 - sh));
+    } else if (light_on > 0.5) {
         // Light mode: sun, far side and shadow as with the surfaces
         float nl = dot(n, sun_dir);
         float k = band(smoothstep(-0.25, 0.9, nl));
         float sh = band(in_shadow(v_world + (nl >= 0.0 ? n : -n) * lift + sun_dir * lift));
         float lit = min(mix(1.0 - away_dark, 1.0, k), 1.0 - shadow_dark * sh);
-        c = v_color * sun_and_sky(n, lit, sky_col) * mix(sky_col, sun_col, k * (1.0 - sh));
+        c = base * sun_and_sky(n, lit, sky_col) * mix(sky_col, sun_col, k * (1.0 - sh));
     } else {
         float d = band(dot(n, l));
-        c = v_color * (0.72 + 0.28 * d);  // imported meshes: mid grey, flat shaded (pencil stays readable)
+        c = base * (0.72 + 0.28 * d);  // imported meshes: mid grey, flat shaded (pencil stays readable)
     }
-    f_color = vec4(mix(c, tint.rgb, tint.a), alpha);
+    f_color = vec4(fogged(mix(c, tint.rgb, tint.a), v_world), alpha);
 }
 """
 
@@ -71,10 +80,15 @@ void main() {
 WIRE_VS = """
 #version 330
 uniform mat4 mvp;
+uniform mat4 model;
 uniform float bias;  // share of the depth: edges lie slightly in front of their surface
 in vec3 in_pos;
+out vec3 v_world;
+""" + PLACED_LIB + """
 void main() {
-    gl_Position = mvp * vec4(in_pos, 1.0);
+    vec4 p = placed(in_pos);
+    v_world = (model * p).xyz;
+    gl_Position = mvp * p;
     gl_Position.z -= bias * gl_Position.w;
 }
 """
@@ -83,9 +97,11 @@ void main() {
 WIRE_FS = """
 #version 330
 uniform vec4 color;  // wireframe of the meshes: edge colour with the opacity of the slider
+in vec3 v_world;
 out vec4 f_color;
+""" + FOG_LIB + """
 void main() {
-    f_color = color;
+    f_color = vec4(fogged(color.rgb, v_world), color.a);
 }
 """
 
@@ -168,8 +184,19 @@ def _release_mesh_data(alive):
             res.release()
 
 
+def drawn(geo):
+    """Does an imported mesh show anything: solid triangles or a scatter."""
+    return bool(geo.triangle_count) or getattr(geo, "scatter", None) is not None
+
+
 class _MeshBuffers:
     def __init__(self, ctx, geo, shade_prog, pick_prog, occl_prog, occl_acc_prog):
+        self.shade = self.pick = self.occl = self.occl_acc = None
+        self._ctx, self._vbo, self._wire, self._edge_buf = ctx, None, None, None
+        progs = {"shade": shade_prog, "pick": pick_prog, "occl": occl_prog, "occl_acc": occl_acc_prog}
+        self.scatter = _ScatterBuffers(ctx, geo.scatter, progs) if getattr(geo, "scatter", None) is not None else None
+        if not geo.triangle_count:  # (only scatter: no buffers of size 0)
+            return
         # moderngl checks context membership: bind the shared GL buffers here only as foreign buffers
         vbo, cbo, ibo = (b if b.ctx is ctx else ctx.external_buffer(b.glo, b.size) for b in _mesh_data(ctx, geo)[:3])
         attrs = [(vbo, "3f", "in_pos"), (cbo, "3f", "in_color")]
@@ -177,20 +204,74 @@ class _MeshBuffers:
         self.pick = ctx.vertex_array(pick_prog, [(vbo, "3f", "in_pos")], index_buffer=ibo, index_element_size=4)
         self.occl = ctx.vertex_array(occl_prog, [(vbo, "3f", "in_pos")], index_buffer=ibo, index_element_size=4)
         self.occl_acc = ctx.vertex_array(occl_acc_prog, [(vbo, "3f", "in_pos")], index_buffer=ibo, index_element_size=4)
-        self._ctx, self._vbo, self._wire, self._edge_buf = ctx, vbo, None, None
+        self._vbo = vbo
 
     def wire(self, prog, geo):
         """Edges for the wireframe - created only on first switch-on."""
-        if self._wire is None:
+        if self._wire is None and self._vbo is not None and len(geo.edges):
             self._edge_buf = self._ctx.buffer(geo.edges.tobytes())
             self._wire = self._ctx.vertex_array(prog, [(self._vbo, "3f", "in_pos")], index_buffer=self._edge_buf,
                                                 index_element_size=4)
         return self._wire
 
     def release(self):
-        for res in (self.shade, self.pick, self.occl, self.occl_acc, self._wire, self._edge_buf):
+        for res in (self.shade, self.pick, self.occl, self.occl_acc, self._wire, self._edge_buf, self.scatter):
             if res is not None:
                 res.release()
+
+
+class _ScatterBuffers:
+    """The copies of a scatter on the graphics card: the prototypes once (points, colors, triangles, edges), per
+    prototype a buffer with the placements of its instances (3 rows each) - drawn with one instanced call per
+    prototype and pass. The vertex arrays per pass are made at their first use (the wireframe only when it is on)."""
+
+    def __init__(self, ctx, sc, progs):
+        self.sc, self.ctx, self.progs = sc, ctx, dict(progs)
+        self._pos = ctx.buffer(sc.vertices.tobytes())
+        self._col = ctx.buffer(sc.colors.tobytes())
+        self._tri = ctx.buffer(sc.faces.tobytes())
+        self._edge = ctx.buffer(sc.edges.tobytes()) if len(sc.edges) else None
+        self._inst = {}
+        for k, (first, n) in enumerate(sc.proto_instances):
+            if n and sc.proto_faces[k, 1]:
+                self._inst[k] = ctx.buffer(np.ascontiguousarray(sc.matrices[first:first + n]).tobytes())
+        self._vaos = {}
+
+    def _vao(self, name, k, prog):
+        key = (name, k)
+        vao = self._vaos.get(key)
+        if vao is None:
+            attrs = [(self._pos, "3f", "in_pos")]
+            if "in_color" in prog:
+                attrs.append((self._col, "3f", "in_color"))
+            attrs.append((self._inst[k], "4f 4f 4f/i", "i_r0", "i_r1", "i_r2"))
+            vao = self._vaos[key] = self.ctx.vertex_array(prog, attrs, index_buffer=self._edge if name == "wire" else self._tri,
+                                                          index_element_size=4)
+        return vao
+
+    def render(self, name, prog):
+        """All instances with prog (its other uniforms set by the caller: mvp and model of the object)."""
+        if name == "wire" and self._edge is None:
+            return
+        prog["instanced"].value = 1.0
+        try:
+            for k, buf in self._inst.items():
+                first, n = (self.sc.proto_edges if name == "wire" else self.sc.proto_faces)[k]
+                if not n:
+                    continue
+                per = 2 if name == "wire" else 3
+                self._vao(name, k, prog).render(moderngl.LINES if name == "wire" else moderngl.TRIANGLES,
+                                                vertices=int(n) * per, first=int(first) * per,
+                                                instances=int(self.sc.proto_instances[k, 1]))
+                counters.C["zeichenaufrufe"] += 1
+        finally:
+            prog["instanced"].value = 0.0
+
+    def release(self):
+        for res in list(self._vaos.values()) + list(self._inst.values()) + [self._pos, self._col, self._tri, self._edge]:
+            if res is not None:
+                res.release()
+        self._vaos, self._inst = {}, {}
 
 
 def _box_corners(m):
@@ -301,6 +382,16 @@ class MeshesMixin:
             buf.geo = geo  # keeps the id stable as long as the buffer lives
         return buf
 
+    def _render_mesh(self, name, prog, geo):
+        """The solid triangles and the scatter of an imported mesh in one pass (name: shade, pick, occl, occl_acc) -
+        the uniforms of the entry (mvp, model …) are set by the caller."""
+        bufs = self._mesh_buffers(geo)
+        vao = getattr(bufs, name)
+        if vao is not None:
+            vao.render(moderngl.TRIANGLES)
+        if bufs.scatter is not None:
+            bufs.scatter.render(name, prog)
+
     def release_unused(self, geos):
         alive = {id(g) for g in geos}
         for key in [k for k in self._meshes if k not in alive]:
@@ -315,7 +406,9 @@ class MeshesMixin:
         memo = self._block_memo
         if memo is not None and memo[0] is meshes and memo[2] is self._block:
             return memo[1]
-        eligible = [(m, t) for m, t in meshes if m.original and not m.missing and m.geo.triangle_count]
+        # (a mesh with scatter stays on its own: the block holds solid triangles, the copies are drawn instanced)
+        eligible = [(m, t) for m, t in meshes if m.original and not m.missing and m.geo.triangle_count
+                    and getattr(m.geo, "scatter", None) is None]
         block = self._block
         if len(eligible) < BLOCK_MIN:
             if block is not None:
@@ -383,6 +476,8 @@ class MeshesMixin:
         self._light_uniforms(prog, surface=True)  # light mode: sun and shadow like with the surfaces
         prog["eye"].value = tuple(float(x) for x in light_eye)
         prog["alpha"].value = alpha
+        if "mono" in prog:
+            prog["mono"].value = 0.0 if theme.COLOR_VIEW else 1.0
         if "lift" in prog:
             # check point a few texels of the shadow map away from the mesh: otherwise it shadows itself
             prog["lift"].value = max(getattr(self, "_shadow_lift", 0.02), 3.0 * getattr(self, "_shadow_texel", 0.0))
@@ -390,12 +485,12 @@ class MeshesMixin:
             if isinstance(mesh, _MeshBlock):
                 self._draw_block(mesh, "shade", vp, light_eye=light_eye, alpha=alpha)
                 continue
-            if mesh.geo.triangle_count == 0:
+            if not drawn(mesh.geo):
                 continue
             prog["mvp"].write(common_mod._mat_bytes(vp @ mesh.xform))
             prog["model"].write(common_mod._mat_bytes(mesh.xform))
             prog["tint"].value = tint
-            self._mesh_buffers(mesh.geo).shade.render(moderngl.TRIANGLES)
+            self._render_mesh("shade", prog, mesh.geo)
 
     @staticmethod
     def _unblock(meshes):
@@ -417,6 +512,8 @@ class MeshesMixin:
             self._light_uniforms(prog, surface=True)
             prog["eye"].value = tuple(float(x) for x in light_eye)
             prog["alpha"].value = alpha
+            if "mono" in prog:
+                prog["mono"].value = 0.0 if theme.COLOR_VIEW else 1.0
             if "lift" in prog:
                 prog["lift"].value = max(getattr(self, "_shadow_lift", 0.02), 3.0 * getattr(self, "_shadow_texel", 0.0))
         elif name == "occl":
@@ -437,16 +534,22 @@ class MeshesMixin:
         toward the camera (depth) so edges on their own surface do not flicker."""
         prog = self.wire_prog
         prog["bias"].value = float(bias)
+        self._fog_uniforms(prog)
         ink = theme.rgb(theme.STROKE_COLOR)
         for mesh, tint in self._unblock(meshes):
-            if mesh.geo.triangle_count == 0:
+            if not drawn(mesh.geo):
                 continue
             prog["mvp"].write(common_mod._mat_bytes(vp @ mesh.xform))
             if "model" in prog:
                 prog["model"].write(common_mod._mat_bytes(mesh.xform))
             t = float(tint[3])
             prog["color"].value = (*(a + (b - a) * t for a, b in zip(ink, tint[:3])), float(alpha))
-            self._mesh_buffers(mesh.geo).wire(prog, mesh.geo).render(moderngl.LINES)
+            bufs = self._mesh_buffers(mesh.geo)
+            wire = bufs.wire(prog, mesh.geo)
+            if wire is not None:
+                wire.render(moderngl.LINES)
+            if bufs.scatter is not None:
+                bufs.scatter.render("wire", prog)
 
 
 # sibling modules used at call time (imported last: they import names from this module)

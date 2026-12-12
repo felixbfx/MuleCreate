@@ -3,4 +3,4 @@ Written by Mule on {{date}}. **This is not a new brief and not a new run.** It c
 ## How to take it in
 1. Read this file completely and open every picture it names, the whole boards included.
 2. Fit the review into the running work. Where a note here contradicts something established, the note wins (commitment 4: the artist's newest word) – list each case in your answer (established · now · source).
-3. It starts a new round: as `CONTRACT.md` (commitment 1) says, propose the goal of this round as checkable criteria and your updated run brief, ask only what the review leaves open, each question with a marked picture, and build only after the artist confirms. Nothing here asks you to start over.
+3. It starts a new round: as `CONTRACT.md` (commitment 1) says, propose the goal of this round with its criteria in a short message (shape in `FIRST_MESSAGE.md`), update `plan.md`, ask only what the review leaves open, each question with a marked picture, and build only after the artist confirms. Nothing here asks you to start over.

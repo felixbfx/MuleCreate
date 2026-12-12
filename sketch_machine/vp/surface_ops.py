@@ -23,12 +23,98 @@ class SurfaceOpsMixin:
             self._pick_count += 1
             for cid in new:
                 rank[cid] = self._pick_count
+        points = self.point_selection  # the same for points: a line through them follows the clicks
+        order = getattr(self, "_point_rank", None)
+        if order is None or not points:
+            order = self._point_rank = {}
+        for r in [r for r in order if r not in points]:
+            del order[r]
+        fresh = [r for r in points if r not in order]
+        if fresh:
+            step = max(order.values(), default=0) + 1
+            order.update({r: step for r in fresh})
 
-    def do_loft(self, wrap=False):
-        """Shift+F (Ctrl+Shift+F: ring): loft through the chosen cross-sections - lines (connected pieces count as one
-                cross-section), via the core (core/surfaces.loft), ONE undo step. A chosen partial piece is exactly this piece
+    # --- Point mode: lines and surfaces from selected points (F, Shift+F, Ctrl+Shift+F) ---
+    def _chosen_rows(self):
+        """(object, [row of its point table]) of the selected points in the order of the clicks (several picked at once:
+        the short way through them) - or None with a notice: fewer than two, or points of several objects."""
+        self._track_pick_order()
+        refs = self._unique_points([r for r, _hit in self._valid_points()])
+        if len(refs) < 2:
+            self.notify(keymap.fmt(tr('First select points ({key:comp.point}): {key:surface.fill} connects two, '
+                                      '{key:surface.loft} draws a smooth line through several')))
+            return None
+        if len({r[1] for r in refs}) > 1:
+            self.notify(keymap.fmt(tr('These points belong to different objects – lines connect only inside one object. '
+                                      'Merge the objects first: select them, {key:object.to_new_object}')))
+            return None
+        o = self.scene.core.objects[refs[0][1]]
+        rows = [self._point_row(r)[1] for r in refs]
+        ranks = [self._point_rank.get(r, 0) for r in refs]
+        if len(set(ranks)) == len(ranks):
+            rows = [row for _k, row in sorted(zip(ranks, rows))]
+        elif len(rows) > 2:
+            from ..core import draw
+            rows = [rows[k] for k in draw.in_order(o.geo.P[rows])]
+        return o, rows
+
+    def line_through_points(self, straight=False):
+        """One line through the selected points: smooth (Shift+F) or straight from point to point (Ctrl+Shift+F; F with
+        two points). The points stay selected. One undo step. -> id of the line or None"""
+        from ..core import draw
+        hit = self._chosen_rows()
+        if hit is None:
+            return None
+        o, rows = hit
+        core, geo = self.scene.core, o.geo
+        user = geo.user()
+        width = [float(np.mean([geo.line(i).width[k] for i, k in user[row]])) for row in rows]
+        lid = core.new_id()
+        new = draw.through_points(geo, lid, rows, width, straight)
+        if new is None:
+            return self.notify(tr("These points are already connected like this"))
+        core.write(o.id, geo=new)
+        core.step()
+        self._changed()
+        self.notify(tr("Points connected – Ctrl + drag on the line: insert a point and shape it") if len(rows) == 2 else
+                    (tr("Straight line through {0} points") if straight else tr("Smooth line through {0} points"))
+                    .format(len(rows)))
+        return lid
+
+    def _fill_points(self):
+        """F in point mode: two points -> a straight line; more -> the surface inside the edges between them."""
+        refs = self._unique_points([r for r, _hit in self._valid_points()])
+        if len(refs) <= 2:
+            return self.line_through_points(straight=True)
+        from ..core import tool
+        keep = (list(self.selection), list(self.point_selection))
+        self.selection = []
+        self._convert_selection("edge")
+        ends = [("pt", r[1], r[2], k) for r, (_o, ln) in ((r, self._line_of(r)) for r in self.edge_selection)
+                for k in tool.node(ln)] + [("pt", r[1], r[2], k) for r in self.seg_selection for k in (r[3], r[4])]
+        reached = {self._point_row(r) for r in ends}
+        made = self._surface_create("f") if all(self._point_row(r) in reached for r in refs) else None
+        if made is None:
+            self.scene.core.discard()  # (lines split for the attempt go back)
+            self.selection, self.point_selection = keep
+            self.edge_selection, self.seg_selection = [], []
+            self._changed()
+            self.notify(keymap.fmt(tr('The edges between these points do not enclose a surface. {key:surface.loft}: smooth '
+                                      'line through the points, {key:surface.loft_straight}: straight')))
+        return made
+
+    def do_loft_key(self, straight=False):
+        """Shift+F (smooth) and Ctrl+Shift+F (straight): through points a line, through cross-sections a loft."""
+        if self.select_mode and self.ws.component == "point":
+            return self.line_through_points(straight)
+        return self.do_loft(straight=straight)
+
+    def do_loft(self, wrap=False, straight=False):
+        """Shift+F (straight: Ctrl+Shift+F, wrap: ring, Ctrl+Alt+F): loft through the chosen cross-sections - lines
+                (connected pieces count as one cross-section), via the core (core/surfaces.loft), ONE undo step. A chosen partial piece is exactly this piece
                 as a cross-section (Felix 24 Nov): the line is split at the points of the piece; if no loft results from it,
-                nothing is left standing. Cross-sections in the order of the selection (otherwise they end up by position)."""
+                nothing is left standing. Cross-sections in the order of the selection (otherwise they end up by position).
+                straight: flat from cross-section to cross-section, one surface per pair of neighbours."""
         from .. import loft as loft_geo
         from ..core import surfaces as fk
         self._track_pick_order()  # order of the selection (even if nothing was drawn since the last click)
@@ -36,7 +122,8 @@ class SurfaceOpsMixin:
         rank = dict(getattr(self, "_pick_rank", None) or {})
         keep = (list(self.edge_selection), list(self.seg_selection))
         few = keymap.fmt(tr('Loft: select at least two cross-sections (lines or drawing surfaces), then '
-        '{key:surface.loft} – ring loft ({key:surface.loft_ring}) at least three.'))
+        '{key:surface.loft} (straight from section to section: {key:surface.loft_straight}) – ring loft '
+        '({key:surface.loft_ring}) at least three.'))
 
         def abort(text):
             """No loft: what the command has already written (split pieces) goes back, the selection stays."""
@@ -83,9 +170,12 @@ class SurfaceOpsMixin:
         geo, replaced, parts = fk.hard_parts(geo, [cuts[i] for i in order], core.new_id, wrap)
         surfaces = wz.surfaces_with_replacement(o.surfaces, replaced) if replaced else o.surfaces
         new, names = [], []
-        for part in parts or [[cuts[i] for i in order]]:
+        spans = [(part, False) for part in parts or [[cuts[i] for i in order]]]
+        if straight and not wrap:  # between two cross-sections a loft is straight: one per pair of neighbours
+            spans = [([a, b], k > 0) for part, _g in spans for k, (a, b) in enumerate(zip(part[:-1], part[1:]))]
+        for part, goes_on in spans:
             geo, fl, surf_kind = fk.loft(geo, core.new_id(), fk.surfaces_name(core, "Loft", names), part, core.new_id,
-                                   wrap=wrap, projection=projection, width=width)
+                                   wrap=wrap, projection=projection, width=width, goes_on=goes_on)
             if fl is None:
                 return abort(tr("Loft: these cross-sections cannot form a loft"))
             if surf_kind == "curve_surface":
@@ -100,14 +190,13 @@ class SurfaceOpsMixin:
             self.selection = [f.id for f in new]
             self.edge_selection = []
             self._changed()
-            self.scene.active_surface = fid
-            self.notify(tr("Loft split at hard points: {0} surfaces through {1} sections").format(len(new), len(cuts)))
+            self.notify((tr("Straight loft: {0} surfaces through {1} sections") if straight else
+                         tr("Loft split at hard points: {0} surfaces through {1} sections")).format(len(new), len(cuts)))
             return fid
         fl = new[0]
         self.selection = [fid]
         self.edge_selection = []
         self._changed()
-        self.scene.active_surface = fid  # (handling: draw right after it)
         kind = {"curve_surface": tr("Curve surface (created as loft)"), "ring": tr("ring loft"),
                 "tube": tr("Tube")}.get(surf_kind, "Loft")
         self.notify(tr("{0}: {1} through {2} cross-sections").format(fl.name, kind, len(cuts)))
@@ -335,7 +424,9 @@ class SurfaceOpsMixin:
     def do_surface(self):
         """F: the one surface command. From the selected lines (gaps closed by the gap rule) a curve surface is
         created; if its grid would fold (outline kinked inward: L, U shape, star …), a fill surface instead. Decided
-        once on creation – afterwards the surface stays what it is."""
+        once on creation – afterwards the surface stays what it is. In point mode: _fill_points."""
+        if self.select_mode and self.ws.component == "point" and self.point_selection:
+            return self._fill_points()
         return self._surface_create("f")
 
     def do_patch(self):
@@ -407,7 +498,6 @@ class SurfaceOpsMixin:
         self.edge_selection = []
         self.selection = [f.id for f in new]
         self._changed()
-        self.scene.active_surface = new[0].id  # (handling: draw right after it)
         self.notify(text)
         return new[0].id
 

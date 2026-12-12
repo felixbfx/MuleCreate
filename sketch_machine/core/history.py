@@ -1,5 +1,6 @@
 """Undo history of the scene: a step collects the old references of every object written since the last step;
 undo/redo swap them back. Mixed into model.Scene (HistoryMixin)."""
+import contextlib
 import time
 
 import numpy as np
@@ -22,6 +23,7 @@ class Pick:
 
 
 class HistoryMixin:
+    _quiet = False  # quietly(): what is written now belongs to no undo step
     restored = None  # after undo/redo: the selection state of a Pick that was played back, else None
 
     def pick(self, before, after):
@@ -41,7 +43,24 @@ class HistoryMixin:
             return
         self._undo.append(Pick(before, after))
 
+    @contextlib.contextmanager
+    def quietly(self):
+        """Writes inside belong to no undo step: parts that come in from outside while the artist works (live.py), not
+        an action of the hand. Only while no step is open (when_idle) – otherwise a cancelled gesture would mix them up.
+        An older step can still bring back what it remembered of such an object - except the triangles of a mesh read
+        from a file (Load Latest, refresh.py): undo/redo keep the current ones as long as the mesh comes from the same
+        source (_swap, _same_source). A live part whose file changes with every version is looked after by its writer
+        (live.LiveSession._restore)."""
+        assert not self._open, "in the middle of a step"
+        self._quiet = True
+        try:
+            yield
+        finally:
+            self._quiet = False
+
     def _remember(self, oid, parts):
+        if self._quiet:
+            return
         if not self._open:
             self._order = tuple(self.objects)  # order before the step: once per step (audit A7)
         if oid not in self._open:
@@ -129,9 +148,12 @@ class HistoryMixin:
                     self._gone[oid] = self.rev
                     self._gone.move_to_end(oid)
             else:
+                back = dict(zip(model.PARTS, old))
                 if o is None:
                     o = self.objects[oid] = model.Object(oid)
-                self._set(o, dict(zip(model.PARTS, old)))
+                elif _same_source(o, back):  # (the file's triangles are not the history's: the ones read last stay)
+                    back["geo"] = o.geo
+                self._set(o, back)
         if tuple(self.objects) != order and set(order) == set(self.objects):
             self.objects = {oid: self.objects[oid] for oid in order}
         return against
@@ -170,6 +192,18 @@ class HistoryMixin:
                 self.check(strict=True)
             return True
         return False
+
+
+SOURCE = ("path", "prim", "purpose", "live", "live_copy")  # settings of a mesh that say which file state it shows
+
+
+def _same_source(o, back):
+    """Is the mesh o, played back to the parts back, read from the same source as now? Then its geometry block stays
+    what the file gave last (Load Latest) - a step that changed the source (path, prim, purpose) brings back its own."""
+    if o.kind != "mesh" or back["kind"] != "mesh":
+        return False
+    now, then = o.settings or {}, back["settings"] or {}
+    return all(now.get(k) == then.get(k) for k in SOURCE)
 
 
 def _same_parts(old, new):

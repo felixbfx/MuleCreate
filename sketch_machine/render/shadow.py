@@ -188,12 +188,12 @@ class ShadowMixin:
             if isinstance(mesh, meshes_mod._MeshBlock):
                 self._draw_block(mesh, "pick", self._shadow_vp)
                 continue
-            if mesh.geo.triangle_count == 0:
+            if not meshes_mod.drawn(mesh.geo):
                 continue
             prog["mvp"].write(common_mod._mat_bytes(self._shadow_vp @ mesh.xform))
             prog["model"].write(common_mod._mat_bytes(mesh.xform))
             prog["mesh_index"].value = float(i + 1)
-            self._mesh_buffers(mesh.geo).pick.render(moderngl.TRIANGLES)
+            self._render_mesh("pick", prog, mesh.geo)
 
 
 # sibling modules used at call time (imported last: they import names from this module)

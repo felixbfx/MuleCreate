@@ -12,7 +12,7 @@ Mule ships three recipes:
   AI proposes the goal of the round and its own run brief, the artist confirms; the sketch binds form; a pass needs a
   picture and an independent check; honest reports), `LESSONS.md` (one page of experience from earlier runs), the
   library `lessons/` (one short file per field, read only when the build touches it), one-line `CLAUDE.md`,
-  `AGENTS.md` and `GEMINI.md` that point at `START_HERE.md` – so Claude Code, Codex, Gemini or any other agent finds
+  `AGENTS.md` and `GEMINI.md` that point at `START_HERE.md` – so every agent finds
   the contract on its own – and the measuring tools in the work folder. No hooks, no roles, no levels.
 - **Mule Legacy** (`sketch_machine/brief_package/`, id `default`) – Mule's earlier package (v5.5): a conducting main
   chat, roles, gate hooks, levels, round goals enforced by hooks. It keeps the id `default`, so briefs made with it
@@ -97,6 +97,8 @@ brief_interface = 1              # the version of what Mule offers (this page); 
 forked_from = "default v5.0"     # optional: what it started from
 running_marker = "work/review/started"   # optional: this file exists = a run has begun (see below)
 changes = "CHANGES.md"           # optional: quoted into review rounds when the version goes up
+
+leave = ["brief/image/"]         # optional: these files stay when another recipe takes over the brief (see below)
 
 [templates]                      # Mustache templates Mule fills with its facts (below); only "start" is required
 start = "templates/start.md"
@@ -207,6 +209,7 @@ Written on every export; without the template there is no `project.md`. Facts:
 | `artist_tools_noted` | the project note or the task notes have text (where the artist may name tools) |
 | `bible` | path of the workflow bible of earlier Mule projects |
 | `boards`, `board_sections` | whole-board pictures and their section pictures |
+| `approved_count`, `approved` | look pictures the artist approved in an image brief in the same folder (`image/approved/`); per picture `image` and, where the file name matches a hero camera, `camera` and `sketch`. `brief.md` lists them for every recipe |
 | `uncaptioned` | reference pictures without a caption |
 | `videos` | reference videos |
 
@@ -241,7 +244,8 @@ procedure in it disagrees with the way of working the brief came with (`CLAUDE.m
 ### Review rounds: `review_start`, `review_intro`, `package_update`
 
 A review round ("Builds on" in the dialog) is feedback for a running chat. It always uses **the recipe the brief was
-made with** – the dialog's choice does not apply.
+made with**. Picking another recipe in the dialog makes no review round: the brief changes its type in place, with the
+`start` sentence of the new recipe for a new chat.
 
 - `review_start` – the sentence for the chat. Facts: `round` (number), `project_name`, `round_dir`.
 - `review_intro` – the top of `review.md`, before Mule lists what changed in the notes. Facts: `date`, `base` (the
@@ -264,7 +268,9 @@ folder and the new one does not write (from the lock's file list). This is delib
 brief folder, where an AI or a download could change it:
 - only in the brief folder – never in the work folder, which holds the run's results and may serve two briefs (old
   tools there simply stay);
-- never while a run is in progress (`running_marker` of the old or the new recipe);
+- never while a run is in progress (`running_marker` of the old or the new recipe) – unless the artist changes the
+  brief's type on purpose ("Builds on" with another recipe, after a question);
+- never what the old recipe lists under `leave`: tools its results were made with (Mule Image: `image/`);
 - never Mule's content (judged by the real file name, so short names like `BRIEF~1.JSO` do not get past), never a
   `keep` file of the old or the new recipe, never the run marker, never a link.
 
@@ -277,6 +283,9 @@ round brings a newer version into a running brief:
   change that file;
 - when both changed, the new version goes in and the run's version is kept in `work/_kept/<date>/<path>`;
 - brief files (rules, roles, hooks) always come from the new version; a copy the run changed is kept aside first.
+
+The same holds for a new export into a brief that is already there, also with another recipe, and for files that are
+removed: what was changed since it was installed is kept aside first, and Mule says so (since v0.99.315).
 
 `review.md` lists every such file. Locks without hashes (older briefs) keep every differing file aside before
 replacing it.

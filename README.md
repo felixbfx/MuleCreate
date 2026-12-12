@@ -153,6 +153,10 @@ file `mule.log` from `%APPDATA%\Mule`, and if possible the scene and a screensho
 
 Contact for anything that does not fit an issue: **mulecreate@gmail.com**.
 
+## Credits
+
+Mule Create is developed by Felix Barthel, with Claude (Anthropic) as co-developer.
+
 ## License
 
 Copyright (C) 2026 Felix Barthel

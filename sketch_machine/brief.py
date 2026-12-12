@@ -25,6 +25,7 @@ from . import components, i18n, paths
 from .camera import view_for_back
 from .core import curve_surface as kf
 from .core import read, loft_surface as lf, model
+from .core import selection
 
 FORMAT = "sketch-brief"
 VERSION = 1
@@ -94,25 +95,32 @@ def _visible(scene):
                 if not fl.settings.get("hidden") and read.has_shape(o, fl)]
     surface_from = {fl.id: (o, fl) for o in lines for fl in o.surfaces}
     owner = {fid: o for fid, (o, _fl) in surface_from.items()}
-    meshes = [o for o in core.objects.values() if o.kind == "mesh" and not gone(o)]
+    # (proxy meshes - USD purpose - are a light stand-in of their render twin beside them, no part of their own: the
+    # brief, its pictures and the part ids take the render form, whatever form the viewport shows; what points at a
+    # proxy means the part it stands for, read.form_part)
+    meshes = [o for o in core.objects.values() if o.kind == "mesh" and not gone(o)
+              and o.settings.get("purpose") != "proxy"]
+    stand_ins = [o for o in core.objects.values() if o.kind == "mesh" and not gone(o)
+                 and o.settings.get("purpose") == "proxy"]
     nulls = [o for o in core.objects.values() if o.kind == "null" and not gone(o)]
     shown = {fl.id for fl in surfaces} | {m.id for m in meshes}
 
     def on_hidden_host(c):
-        """Painting on a surface (with a shape) or mesh that is not shown stays out."""
-        fid = read.plane(c)
+        """Painting on a surface (with a shape) or mesh that is not shown stays out. On a proxy mesh it lies on the
+        part the proxy stands for (read.form_part: render twin, or the null of a proxy-only mesh)."""
+        fid = read.form_part(core, read.plane(c))
         if fid is None or fid in shown:
             return False
         if fid in surface_from:
             return read.has_shape(*surface_from[fid])
         host = core.objects.get(fid)
-        return host is not None and host.kind == "mesh"
+        return host is not None and (host.kind == "mesh" or host.kind == "null" and gone(host))
     curves = [(st, c) for st in strokes for c in read.parts(st)
               if len(read.points(st, c)) > 1 and not read.part_hidden(c)
               and not (read.is_paint(c) and on_hidden_host(c)) and read.image(c) is None]
     by_id = {**{o.id: o for o in strokes + nulls}, **{fl.id: fl for fl in surfaces}, **{m.id: m for m in meshes}}
     return {"strokes": strokes, "surfaces": surfaces, "meshes": meshes, "nulls": nulls, "curves": curves,
-            "owner": owner, "by_id": by_id, "core": core}
+            "owner": owner, "by_id": by_id, "core": core, "stand_ins": stand_ins}
 
 
 def _net(vis, f):
@@ -222,8 +230,8 @@ def analyse(scene, locate=True, focus=None):
         if paint:  # paint stroke: color on the surface, no construction line (order: higher lies on top)
             entry["paint"] = True
             entry["paint_order"] = read.order(c)
-            on = read.plane(c)
-            if on in fid or on in mid:  # painted on a surface or an imported mesh
+            on = read.form_part(core, read.plane(c))  # (on a proxy: the part it stands for)
+            if on in fid or on in mid or on in hid:  # painted on a surface or an imported mesh (or its group)
                 entry["on"] = ids[on]
         axis = _axis_name(chord) if straight else None
         if axis:
@@ -301,6 +309,7 @@ def analyse(scene, locate=True, focus=None):
     # meshes
     data["meshes"] = [{"id": mid[m.id], "name": m.name, "file": read.mesh_path(scene, m),
                        "missing": read.mesh_missing(m), "triangles": int(read.mesh_net(m).triangle_count),
+                       **_scatter_entry(read.mesh_net(m).scatter),
                        **({"prim": m.settings["prim"]} if m.settings.get("prim") else {}),
                        "bounds": _bbox(read.mesh_frame(m)) if not read.mesh_missing(m) else None} for m in vis["meshes"]]
 
@@ -337,7 +346,7 @@ def analyse(scene, locate=True, focus=None):
 
     def member(m):
         """Arm of the note octopus -> entry; "missing": the part is deleted; None: hidden (never in the brief)."""
-        obj = objects.get(m.obj_id)
+        obj = objects.get(read.form_part(core, m.obj_id))  # (an arm on a proxy: the part it stands for)
         if obj is None or (m.curve_id is not None and m.curve_id not in all_parts):
             return {"missing": True}
         if isinstance(obj, model.Object) and obj.kind == "null":  # group: everything visible in it is meant too
@@ -421,7 +430,9 @@ def analyse(scene, locate=True, focus=None):
         data["task"] = task
     data["_focus"] = set()
     if focus:
-        picked = [o for o in (objects.get(i) for i in focus) if o is not None and o.id in ids]
+        # (a selected proxy: the part it stands for, once)
+        picked = list({o.id: o for o in (objects.get(read.form_part(core, i)) for i in focus)
+                       if o is not None and o.id in ids}.values())
         want = {o.id for o in picked}
         for o in picked:
             if o.id in hid:
@@ -619,11 +630,38 @@ def _tri_dist(p, v, tris):
     nn = np.maximum(np.linalg.norm(n, axis=1), 1e-30)
     h = np.einsum("ij,ij->i", p - a, n) / nn
     q = p - (h / nn)[:, None] * n  # foot point in the plane of the triangle
-    inside = ((np.einsum("ij,ij->i", np.cross(b - a, q - a), n) >= 0) &
+    # a degenerate triangle (no area, n = 0) has no plane: only its edges count – otherwise every "inside" test
+    # passes with 0 and it would lie at distance 0 from any point (a mesh with such triangles won every anchor)
+    flat = np.linalg.norm(n, axis=1) <= 1e-12 * np.maximum(np.einsum("ij,ij->i", b - a, b - a)
+                                                           + np.einsum("ij,ij->i", c - a, c - a), 1e-30)
+    inside = ~flat & ((np.einsum("ij,ij->i", np.cross(b - a, q - a), n) >= 0) &
               (np.einsum("ij,ij->i", np.cross(c - b, q - b), n) >= 0) &
               (np.einsum("ij,ij->i", np.cross(a - c, q - c), n) >= 0))
     edge = np.minimum(np.minimum(_seg_dist(p, a, b), _seg_dist(p, b, c)), _seg_dist(p, c, a))
     return float(np.where(inside, np.abs(h), edge).min()) if len(tris) else math.inf
+
+
+def _scatter_entry(sc):
+    """What the brief says of a mesh's scatter (copies that are only shown): how many of how many kinds."""
+    if sc is None:
+        return {}
+    return {"instances": int(sc.instance_count), "instance_kinds": int(sc.kinds),
+            "instance_triangles": int(sc.triangle_count)}
+
+
+def _scatter_dist(m, p):
+    """World distance (approximately: to the boxes of its instances) from p to the scatter of mesh m - inf without."""
+    sc = m.geo.net.scatter
+    if sc is None or not sc.instance_count:
+        return math.inf
+    xform = read.mesh_matrix(m)
+    a = xform[:3, :3]
+    try:
+        local = np.linalg.solve(a, p - xform[:3, 3])
+    except np.linalg.LinAlgError:
+        return math.inf
+    gap = np.maximum(np.maximum(sc.lo - local, local - sc.hi), 0.0)
+    return float(np.sqrt((gap * gap).sum(axis=1)).min()) * float(np.linalg.svd(a, compute_uv=False).min())
 
 
 def _near_tris(m, p, reach):
@@ -653,20 +691,32 @@ _TRI_BOXES = weakref.WeakKeyDictionary()  # geometry -> (faces, min, max) of its
 
 def _locate(vis, point, reach):
     """What lies at the fixed anchor point of a note: (kind, object) of the nearest visible surface, the nearest
-    mesh or stroke object (closer than reach), otherwise None."""
+    mesh or stroke object (closer than reach), otherwise None. A point on a proxy mesh means the part it stands for
+    (read.form_part: its render twin, or its null as a group)."""
     p = np.asarray(point, float)
     best = (reach, None)
+    stands_for = {}
+    for m in vis.get("stand_ins", ()):  # (the viewport asks with what it shows - proxies included - and no stand-ins)
+        meant = vis["by_id"].get(read.form_part(vis["core"], m.id))
+        if meant is not None:
+            stands_for[m.id] = ("mesh" if meant.kind == "mesh" else "group", meant)
     for f in vis["surfaces"]:
         mesh = _net(vis, f)
         if mesh is not None and len(mesh[1]) and not model.helper_surface(f):
             d = _tri_dist(p, np.asarray(mesh[0], float), np.asarray(mesh[1]))
             if d < best[0]:
                 best = (d, ("surface", f))
-    for m in vis["meshes"]:
-        if read.mesh_missing(m) or not len(m.geo.net.faces):
+    for m in list(vis["meshes"]) + [m for m in vis.get("stand_ins", ()) if m.id in stands_for]:
+        if read.mesh_missing(m):
             continue
         lo, hi = read.mesh_frame(m)
         if np.any(p < lo - best[0]) or np.any(p > hi + best[0]):
+            continue
+        hit = stands_for.get(m.id, ("mesh", m))
+        d = _scatter_dist(m, p)  # (a spot on grass or a tree: on its copies)
+        if d < best[0]:
+            best = (d, hit)
+        if not len(m.geo.net.faces):
             continue
         tris = _near_tris(m, p, best[0])
         if not len(tris):
@@ -676,7 +726,7 @@ def _locate(vis, point, reach):
         v = m.geo.net.vertices[used].astype(float) @ xform[:3, :3].T + xform[:3, 3]
         d = _tri_dist(p, v, inv.reshape(tris.shape))
         if d < best[0]:
-            best = (d, ("mesh", m))
+            best = (d, hit)
     for st, c in vis["curves"]:
         if not read.is_paint(c):
             pts = read.points(st, c)
@@ -897,9 +947,13 @@ def _frame_points(vis, objs):
             q = [read.points(o, c) for c in read.parts(o) if not read.part_hidden(c)]
             if q:
                 pts.append(read.with_copies(core, o.id, np.vstack(q)))
-        elif not read.mesh_missing(o) and len(o.geo.net.vertices):  # imported mesh
+        elif not read.mesh_missing(o) and (len(o.geo.net.vertices) or o.geo.net.scatter is not None):  # imported mesh
             geo, xform = o.geo.net, read.mesh_matrix(o)
             v = geo.vertices[::max(1, len(geo.vertices) // 5000)].astype(float)  # a sample suffices
+            if geo.scatter is not None:  # its copies: the corners of their boxes (a sample)
+                sc = geo.scatter
+                k = slice(None, None, max(1, sc.instance_count // 2500))
+                v = np.vstack([v.reshape(-1, 3), sc.lo[k], sc.hi[k]])
             pts.append(read.with_copies(core, o.id, v @ xform[:3, :3].T + xform[:3, 3]))
     return pts
 
@@ -1166,12 +1220,19 @@ def _occluded(vis, eye, point):
     d = d / length
     t_max = length * 0.98
     for m in vis["meshes"]:
-        if read.mesh_missing(m) or not len(m.geo.net.faces):
+        if read.mesh_missing(m):
             continue
         geo = m.geo.net
         lo, hi = read.mesh_frame(m)
         seg_lo, seg_hi = np.minimum(eye, point), np.maximum(eye, point)
         if np.any(hi < seg_lo) or np.any(lo > seg_hi):
+            continue
+        if geo.scatter is not None:  # trees and grass hide a spot as well (exactly: the triangles of the copies)
+            inv = np.linalg.inv(read.mesh_matrix(m))
+            got = selection.scatter_rays(geo.scatter).cut((inv @ np.append(eye, 1.0))[:3], inv[:3, :3] @ d)
+            if got is not None and got[0] < t_max:
+                return True
+        if not len(geo.faces):
             continue
         hit = _OCCL_CACHE.get(id(geo))
         if hit is None or hit[0] is not geo:
@@ -1864,6 +1925,7 @@ def write_markdown(data, views, path, scene_name):
                    "parts some colours look alike). Use it to tell which part you see where in the hero picture "
                    "(and in generated look images from that camera). Colour → part → notes that point at it: "
                    "`brief.json` → `id_colors`, per camera `cameras[].id_parts`."]
+    md += _approved_md(data.get("approved_pictures"))
     md.append("")
     pn = data.get("project_note") or {}
     if pn.get("text") or pn.get("images") or pn.get("drawings"):
@@ -2115,11 +2177,49 @@ def _clear_old_export(folder):
         shutil.rmtree(os.path.join(folder, sub), ignore_errors=True)
 
 
-def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, review_round=False):
+APPROVED_DIR = "image/approved"  # what the artist picked in an image brief (recipe Mule Image)
+
+
+def approved_pictures(folder, cameras=()):
+    """Look pictures the artist approved in this brief folder: [{"image", "camera"?, "sketch"?}] – with the hero
+    camera they were made from where the file name says it."""
+    d = os.path.join(folder, *APPROVED_DIR.split("/"))
+    if not os.path.isdir(d):
+        return []
+    by_key = {}
+    for c in cameras or ():
+        by_key[c["id"]] = by_key[c["id"].removeprefix("hero_")] = c
+    out = []
+    for f in sorted(os.listdir(d), key=str.casefold):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() not in (".png", ".jpg", ".jpeg", ".webp") or not os.path.isfile(os.path.join(d, f)):
+            continue
+        cam = by_key.get(stem.lower())
+        out.append({"image": f"{APPROVED_DIR}/{f}", **({"camera": cam["name"], "sketch": cam["image"]} if cam else {})})
+    return out
+
+
+def _approved_md(pics):
+    if not pics:
+        return []
+    return ["", f"## Approved look pictures ({len(pics)})",
+            "Made from this sketch and picked by the artist in the picture step before. They answer **how it looks and "
+            "is made**: materials, construction, density of detail, atmosphere. **Position, size and outline come from "
+            "the sketch**, never from these pictures; a form that is only in a picture is the image model's idea. The "
+            "artist's words in the task and the notes stand above them. Other generated pictures in this folder are "
+            "not approved.",
+            *[f"- `{p['image']}`" + (f" – camera „{p['camera']}“, same view of the sketch: `{p['sketch']}`"
+                                     if p.get("camera") else "") for p in pics]]
+
+
+def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, review_round=False, switch=False,
+           saved=None):
     """Write the Sketch Brief into folder; returns the list of written files. focus: ids of the selected
     objects - the brief names them as what is to be built (the rest is context). data: analysis already done
     (task dialog) - reused without focus, the task is read anew. review_round: folder is a
-    review round (review_round.py) - only review.md (what is new) and the current state, no brief.md, no package."""
+    review round (review_round.py) - only review.md (what is new) and the current state, no brief.md, no package.
+    switch: the brief in folder changes its type (recipe) on purpose, also when a run has begun.
+    saved (a list) gets the recipe files that had been changed in this brief and were put aside (work/_kept)."""
     os.makedirs(folder, exist_ok=True)
     _clear_old_export(folder)
     if data is None or focus:
@@ -2133,7 +2233,12 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         # a run in progress keeps its recipe (brief_v4.install leaves its files alone): brief.md and project.md are
         # then written with that recipe's texts too, never another one's – e.g. Mule Default into a running Legacy run
         from . import brief_v4, recipes
-        own = brief_v4.recipe_of(folder)
+        from . import review_round as rr
+        (data.get("task") or {}).pop("based_on", None)  # a brief of its own – nothing it builds on
+        data.pop("rounds_before", None)
+        if rr.rounds(folder):  # rounds of an earlier export here: the next one compares with this brief, not with them
+            data["rounds_before"] = rr.rounds(folder)[-1][0]
+        own = None if switch else brief_v4.recipe_of(folder)
         if own is not None and brief_v4.running(folder, own) and \
                 own.id != recipes.get((data.get("task") or {}).get("recipe")).id:
             data["task"] = {**(data.get("task") or {}), "recipe": own.id}
@@ -2187,6 +2292,9 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
         with open(os.path.join(folder, "brief.json"), "w", encoding="utf-8") as fh:
             json.dump(public, fh, indent=1, ensure_ascii=False)
         return [rr.write(public, folder, scene_name), "brief.json", "scene.usd"] + written
+    data["approved_pictures"] = approved_pictures(folder, data.get("cameras"))
+    if not data["approved_pictures"]:
+        del data["approved_pictures"]
     has_context = write_markdown(data, views, os.path.join(folder, "brief.md"), scene_name)
     data.pop("_notice", None)
     # the way of working (recipe: rules, roles, hooks, tools …)
@@ -2194,7 +2302,7 @@ def export(scene, viewport, folder, scene_name="sketch", focus=None, data=None, 
     wanted = (data.get("task") or {}).get("recipe")
     recipe = recipes.get(wanted)
     brief_v4.remove_old_core(folder)
-    files, notice = brief_v4.install(folder, scene_name, recipe)
+    files, notice = brief_v4.install(folder, scene_name, recipe, switch, saved)
     if wanted and recipe.id != wanted:  # said, never silent (the app asks before; MCP exports read it here)
         notice = (notice + " " if notice else "") + (f"The recipe „{wanted}“ is not installed or not usable – "
                                                      "the brief was made with Mule Default.")

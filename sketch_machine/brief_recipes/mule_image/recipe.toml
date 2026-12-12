@@ -1,7 +1,7 @@
 # Brief recipe for the picture step before 3D: look pictures from hero cameras. Format: docs/recipes.md
 id = "mule_image"
 name = "Mule Image"
-version = "v0.1"
+version = "v0.2"
 author = "Mule Create"
 summary = "Look pictures from the hero cameras before 3D – nothing is built."
 description = "Look pictures before 3D: ready prompts per hero camera, close views first, then wide views. Works by hand in a chat or with Claude and an image tool. Nothing is built."
@@ -11,6 +11,8 @@ harness = "any"
 brief_interface = 1
 forked_from = ""
 changes = "CHANGES.md"
+# the scripts stay when the brief becomes a build brief: the prompts and pictures in image/ were made with them
+leave = ["brief/image/"]
 
 [templates]
 start = "templates/start.md"

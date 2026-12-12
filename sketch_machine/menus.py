@@ -7,14 +7,16 @@ Window = panels · Help = learning and diagnosis.
 Keys come from the keymap (keymap.py). Menu commands of the main window get a real shortcut (Ctrl/F keys only);
 viewport commands only show their key after a tab - a real shortcut would build a surface while typing a note.
 """
+import math
 import os
 import re
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QCursor, QKeySequence
-from PySide6.QtWidgets import QApplication, QDockWidget, QMessageBox
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDockWidget, QDoubleSpinBox, QHBoxLayout, QLabel,
+                               QMessageBox, QSlider, QVBoxLayout, QWidget, QWidgetAction)
 
-from . import keymap, paths, recorder, review
+from . import keymap, paths, prefs, recorder, review
 from .i18n import tr
 
 
@@ -81,6 +83,10 @@ def _file_menu(w, menu):
     menu.addSeparator()
     _command(w, menu, tr("&Save"), "file.save", w.save_scene)
     _command(w, menu, tr("Save &as…"), "file.save_as", w.save_scene_as)
+    w.init_project_action = menu.addAction(tr("New Mule &Project…"), w.init_project)
+    w.init_project_action.setToolTip(tr("Lay out a project folder (references, recordings, assets, Mule scenes, built, "
+                                        "output) and save the scene into it: brief and live folder are then found "
+                                        "without asking"))
     menu.addSeparator()
     _command(w, menu, tr("&Import geometry…"), "file.import", w.import_geometry)
     export = menu.addMenu(tr("E&xport"))
@@ -146,8 +152,10 @@ def _object_menu(w, menu):
          "object.convert")
     menu.addSeparator()
     surf = menu.addMenu(tr("&Surfaces"))
-    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_surface())), tr("Fill"), "surface.fill")
-    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_loft())), tr("Loft"), "surface.loft")
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_surface())), tr("Fill (two points: connect)"), "surface.fill")
+    hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_loft_key())), tr("Loft (points: smooth line)"), "surface.loft")
+    _command(w, surf, tr("Straight Loft (points: straight line)"), "surface.loft_straight",
+             lambda: w.viewport.do_loft_key(straight=True))
     _command(w, surf, tr("Loft Ring (last cross-section back to the first)"), "surface.loft_ring",
              lambda: w.viewport.do_loft(wrap=True))
     hint(w, surf.addAction("", _vp(w, lambda vp: vp.do_patch())), tr("Curve surface"), "surface.patch")
@@ -178,6 +186,86 @@ def _toggle_axis_mode(vp):
     vp.set_axis_mode(not vp.ws.axis_mode)
 
 
+LENSES = (24, 35, 50, 75, 100, 135)  # mm, full frame
+
+
+def _lens_menu(w, menu):
+    """View → Camera → Lens: focal length of the current viewport; the framing stays, only the perspective changes."""
+    group = QActionGroup(menu)
+    group.setExclusive(True)
+    items = {}
+    for mm in LENSES:
+        a = menu.addAction(f"{mm} mm", lambda mm=mm: w.viewport.set_lens(mm))
+        a.setCheckable(True)
+        group.addAction(a)
+        items[mm] = a
+    menu.addSeparator()
+    own = menu.addAction(tr("Custom …"), lambda: lens_dialog(w.viewport))
+    own.setCheckable(True)
+    group.addAction(own)
+
+    def show():
+        vp = w.viewport
+        mm = vp.lens_mm()
+        hit = next((a for m, a in items.items() if abs(m - mm) < 0.05), None)
+        for a in group.actions():
+            a.setChecked(a is (hit or own))
+            a.setEnabled(vp._look is None)  # a shot camera has its own focal length
+        own.setText(tr("Custom …") if hit else tr("Custom ({0} mm) …").format(f"{mm:.0f}"))
+    menu.aboutToShow.connect(show)
+
+
+def lens_dialog(vp):
+    """Any focal length: slider (log scale) and number, live in the viewport; Cancel restores the lens and framing."""
+    if vp._look is not None:
+        return vp.set_lens(vp.lens_mm())  # (only the note why not)
+    pref = prefs.BY_KEY["focal_mm"]
+    lo, hi = pref.lo, pref.hi
+    start_mm, start_dist = vp.lens_mm(), vp.cam.dist
+    dlg = QDialog(vp.window())
+    dlg.setWindowTitle(tr("Lens"))
+    lay = QVBoxLayout(dlg)
+    row = QHBoxLayout()
+    slider = QSlider(Qt.Horizontal)
+    slider.setRange(0, 1000)
+    slider.setMinimumWidth(260)
+    box = QDoubleSpinBox()
+    box.setRange(lo, hi)
+    box.setDecimals(1)
+    box.setSuffix(" mm")
+    row.addWidget(slider, 1)
+    row.addWidget(box)
+    lay.addLayout(row)
+    note = QLabel(tr("The framing stays – only the perspective changes. Also for new viewports."))
+    note.setWordWrap(True)
+    lay.addWidget(note)
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    lay.addWidget(buttons)
+    to_slider = lambda mm: round(1000 * math.log(mm / lo) / math.log(hi / lo))
+    to_mm = lambda v: lo * (hi / lo) ** (v / 1000)
+
+    def set_both(mm, source=None):
+        for widget, value in ((slider, to_slider(mm)), (box, mm)):
+            if widget is not source:
+                widget.blockSignals(True)
+                widget.setValue(value)
+                widget.blockSignals(False)
+        vp.set_lens(mm)
+    slider.valueChanged.connect(lambda v: set_both(round(to_mm(v), 1), slider))
+    box.valueChanged.connect(lambda mm: set_both(mm, box))
+    set_both(start_mm)
+    dlg.lens_slider, dlg.lens_box = slider, box  # (tests)
+    vp._lens_dialog = dlg
+    if dlg.exec() != QDialog.Accepted:
+        vp.set_lens(start_mm, keep_framing=False)
+        vp.cam.dist = start_dist
+        vp.update_view()
+    vp._lens_dialog = None
+    return vp.lens_mm()
+
+
 def _view_menu(w, menu):
     cam = menu.addMenu(tr("&Camera"))
     for text, aid, fn in (
@@ -185,9 +273,11 @@ def _view_menu(w, menu):
             (tr("Top"), "view.top", lambda vp: vp.axis_view(_axis(1))),
             (tr("Front"), "view.front", lambda vp: vp.axis_view(_axis(2))),
             (tr("Right"), "view.right", lambda vp: vp.axis_view(_axis(0))),
-            (tr("Frame Selection"), "view.focus", _focus),
+            (tr("Facing the selection"), "view.selection", lambda vp: vp.selection_view()),
+            (tr("Frame Selection"), "view.focus", lambda vp: vp.focus_selection()),
             (tr("Home"), "view.home", lambda vp: vp.home())):
         hint(w, cam.addAction("", _vp(w, fn)), text, aid)
+    _lens_menu(w, cam.addMenu(tr("&Lens")))
     views = menu.addMenu(tr("&Viewport"))
     hint(w, views.addAction("", lambda: w.viewport.area and w.viewport.area.toggle_maximize(w.viewport)),
          tr("Maximize"), "view.maximize")
@@ -196,7 +286,17 @@ def _view_menu(w, menu):
     close = views.addAction(tr("Close viewport"), lambda: w.viewport.area and w.viewport.area.close_viewport(w.viewport))
     views.aboutToShow.connect(lambda: close.setEnabled(bool(w.viewport.area and w.viewport.area.count() > 1)))
     menu.addSeparator()
-    for action in (w.dark_action, w.color_view_action, w.notes_visible_action, w.planes_action, w.xray_action,
+    backdrop = menu.addMenu(tr("Look"))  # bright, dark, sky (like the row at the top right)
+    backdrop.addActions(list(w.backdrop_actions.values()))
+    res_box = QWidget()  # resolution of all surfaces: a number field (no longer in the top bar)
+    res_lay = QHBoxLayout(res_box)
+    res_lay.setContentsMargins(28, 2, 10, 4)
+    res_lay.addWidget(QLabel(tr("Resolution of all surfaces")))
+    res_lay.addWidget(w.res_spin)
+    res_holder = QWidgetAction(menu)
+    res_holder.setDefaultWidget(res_box)
+    menu.addAction(res_holder)
+    for action in (w.color_view_action, w.notes_visible_action, w.planes_action, w.xray_action,
                    w.wire_action):
         menu.addAction(action)
     layers = menu.addMenu(tr("Show"))  # mirror of the show/hide button next to X-Ray
@@ -206,15 +306,30 @@ def _view_menu(w, menu):
         a.setCheckable(True)
         a.toggled.connect(lambda on, c=check: c.setChecked(on))
         w.layer_menu_actions[name] = a
-    layers.aboutToShow.connect(lambda: [a.setChecked(w.layer_checks[n].isChecked())
-                                        for n, a in w.layer_menu_actions.items()])
+    layers.addSeparator()
+    group = QActionGroup(layers)
+    w.purpose_actions = {}
+    for mode, text in (("render", tr("Imports: render form")), ("proxy", tr("Imports: proxy form"))):
+        a = layers.addAction(text)
+        a.setCheckable(True)
+        a.setActionGroup(group)
+        a.triggered.connect(lambda _on=False, m=mode: w.choose_purpose(m))
+        w.purpose_actions[mode] = a
+    layers.aboutToShow.connect(lambda: ([a.setChecked(w.layer_checks[n].isChecked())
+                                         for n, a in w.layer_menu_actions.items()], w._sync_purpose()))
     menu.addSeparator()
     w.light_action = menu.addAction(tr("Light"))
     w.light_action.setCheckable(True)
     w.light_action.triggered.connect(lambda on: (w.viewport.set_light(on), w.viewport.setFocus()))
     bands = menu.addAction(tr("Light steps …"))  # slider; also via right-click on the light icon
     bands.triggered.connect(lambda: w.viewport.show_light_bands(QCursor.pos()))
-    menu.aboutToShow.connect(lambda: w.light_action.setChecked(bool(w.viewport.ws.light_on)))
+    w.fog_action = menu.addAction(tr("Atmosphere"))
+    w.fog_action.setCheckable(True)
+    w.fog_action.triggered.connect(lambda on: (w.viewport.set_fog(on), w.viewport.setFocus()))
+    atmo = menu.addAction(tr("Atmosphere …"))  # presets and sliders; also via right-click on the haze icon
+    atmo.triggered.connect(lambda: w.viewport.show_atmosphere(QCursor.pos()))
+    menu.aboutToShow.connect(lambda: (w.light_action.setChecked(bool(w.viewport.ws.light_on)),
+                                      w.fog_action.setChecked(bool(w.viewport.ws.fog_on))))
     # (language, start animation, line colors, point size, Color Compress: Preferences → Interface / Viewport)
 
 
@@ -225,19 +340,32 @@ def _axis(i):
     return v
 
 
-def _focus(vp):
-    vp.focus(vp.selection[0] if len(vp.selection) == 1 else vp._draw_target())
-
-
 def _brief_menu(w, menu):
     _command(w, menu, tr("Export Sketch &Brief…"), "brief.export", w.export_brief)
     menu.addSeparator()
-    w.review_action = QAction(tr("Start Review"), w)  # deliberately without a key (F9 held: crash 14.11.)
-    w.review_action.setToolTip(tr("Walk through the scene and talk your feedback: Mule records your voice and "
-                                  "remembers camera and cursor – your AI assistant turns it into draft notes"))
+    w.review_action = QAction(tr("Start Review Round"), w)  # deliberately without a key (F9 held: crash 14.11.)
+    w.review_action.setToolTip(tr("Review Round – like the daily with your supervisor: walk through everything, talk it through in context, send it once. Your AI assistant turns it into notes and then works on its own. For the first brief and for big changes that belong together"))
     w.review_action.triggered.connect(w.toggle_review)
     menu.addAction(w.review_action)
     w.addAction(w.review_action)
+    w.live_action = menu.addAction(tr("Live Review …"), w.open_live)
+    w.load_new_action = menu.addAction(tr("Load New Deliveries"), lambda: w.live_panel.load_new())
+    w.load_new_action.setToolTip(tr("Bring in what the agents delivered since – without starting a Live Review: no "
+                                    "recording, nothing goes to them. Stops by itself when everything new is in"))
+    w.load_from_action = menu.addAction(tr("Load New Deliveries From …"), lambda: w.live_panel.load_new(ask=True))
+    w.load_from_action.setToolTip(tr("Load New Deliveries from a folder you choose – for a scene that has none yet, or "
+                                     "another one"))
+    w.watch_action = menu.addAction(tr("Watch Live Folder"))
+    w.watch_action.setCheckable(True)
+    w.watch_action.setToolTip(tr("New deliveries come in by themselves while the scene is open – without a review, "
+                                 "nothing recorded or sent. Stays on until you switch it off"))
+    w.watch_action.toggled.connect(lambda on: w.live_panel.set_watching(on))
+    w.align_action = menu.addAction(tr("Align Sketch Scale to Delivery …"), lambda: w.align_sketch())
+    w.align_action.setToolTip(tr("Scale the sketch evenly – the same in all directions, around the origin – to the size "
+                                 "of what the agents delivered. One undo step; the delivered parts stay"))
+    w.live_action.setToolTip(tr("Live Review – like a live session with your supervisor: agents build, you watch. Every click and sentence goes straight to them, like dropping a screenshot into the chat. For small corrections while it is built"))
+    menu.setToolTipsVisible(True)
+    menu.addSeparator()
     menu.addAction(w._review_mark_action())  # the button next to "Review" uses it too (built beforehand)
     w.review_unmark_action = QAction(tr("Undo last mark\tCtrl+Z while marking"), w)
     w.review_unmark_action.triggered.connect(lambda: w.review.undo_mark())
@@ -245,6 +373,10 @@ def _brief_menu(w, menu):
     menu.addAction(w.review_unmark_action)
     w._mic_menu = menu.addMenu(tr("Microphone"))
     w._mic_menu.aboutToShow.connect(lambda: w._fill_mic_menu(w._mic_menu))
+    w.whisper_action = menu.addAction(tr("Set Up Transcription …"), w.open_whisper_setup)  # (the Review dropdown shows
+    # only while a review runs, so it lives here too)
+    menu.aboutToShow.connect(lambda: w.whisper_action.setText(
+        tr("Transcription set up ✓ – set up again …") if review.whisper_python() is not None else tr("Set Up Transcription …")))
     menu.addAction(tr("Open Reviews Folder"), lambda: _open_folder(review.reviews_dir()))
     menu.addSeparator()
     menu.addAction(tr("AI Assistant Connection …"), lambda: show_connection(w))
@@ -253,7 +385,7 @@ def _brief_menu(w, menu):
 def _window_menu(w, menu):
     outliner = w.findChild(QDockWidget, "outliner_dock")
     for dock, text in ((outliner, tr("Outliner")), (w.note_dock, tr("Note")), (w.timing_dock, tr("Shots")),
-                       (w.timeline_dock, tr("Timeline"))):
+                       (w.timeline_dock, tr("Timeline")), (w.live_dock, tr("Live"))):
         action = dock.toggleViewAction()  # a check mark each: opens a closed panel again
         action.setText(text)
         menu.addAction(action)

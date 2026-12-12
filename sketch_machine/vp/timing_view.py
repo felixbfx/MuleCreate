@@ -93,6 +93,7 @@ class TimingViewMixin:
         if on:
             if self.notes_mode:
                 self._leave_notes()
+            ws.review_tab = False
             ws.select_mode = False
             ws.free_draw = False  # free mode draws real lines – in timing there is only painting
             ws.multi_mode = False

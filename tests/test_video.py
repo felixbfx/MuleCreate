@@ -175,7 +175,14 @@ def test_brief_copies_video_and_asks_instead_of_splitting(h: H):
         md = f.read()
     with open(os.path.join(target, "project.md"), encoding="utf-8") as f:
         project = f.read()   # Mule Default (light brief): pictures to open in the project document
-    assert "**Videos** (1)" in project and "Ask which videos need a closer look before you cut frames" in project
+    # look at the overview sheet first, note each video in plan.md, ask in the first message before cutting frames;
+    # the contract and the shape of the first message carry that question into the first message
+    assert "**Videos** (1)" in project and "`videos/*_overview.jpg`" in project and "in `plan.md`" in project
+    assert "Ask in your first message which videos need a closer look before you cut frames" in project
+    with open(os.path.join(target, "CONTRACT.md"), encoding="utf-8") as f:
+        assert "everything `project.md` tells you to propose or ask" in f.read()
+    with open(os.path.join(target, "FIRST_MESSAGE.md"), encoding="utf-8") as f:
+        assert "which videos need a closer look" in f.read(), "the shape of the first message names the video question"
     assert "`videos/clip.mp4`" in md and "`videos/clip_overview.jpg`" in md
     with open(os.path.join(target, "brief.json"), encoding="utf-8") as f:
         entry = json.load(f)["notes"][0]["videos"][0]

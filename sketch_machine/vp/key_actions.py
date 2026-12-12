@@ -41,7 +41,7 @@ def _space(fn):
 
 
 SPACE = {
-    "view.focus": _space(lambda vp: vp.focus(vp.selection[0] if len(vp.selection) == 1 else vp._draw_target())),
+    "view.focus": _space(lambda vp: vp.focus_selection()),
     "view.home": _space(lambda vp: vp.home()),
     "view.new_plane": _space(lambda vp: vp.new_plane()),
     "view.new_stroke": _space(lambda vp: vp.new_stroke()),  # new stroke object (in the current group)
@@ -51,6 +51,7 @@ SPACE = {
     "view.top": _space(lambda vp: vp.axis_view(np.array([0, 1.0, 0]))),
     "view.front": _space(lambda vp: vp.axis_view(np.array([0, 0, 1.0]))),
     "view.right": _space(lambda vp: vp.axis_view(np.array([1.0, 0, 0]))),
+    "view.selection": _space(lambda vp: vp.selection_view()),
 }
 
 
@@ -93,7 +94,7 @@ def _edit(vp, e):
 def _notes(vp, e):
     if not _idle(vp):
         return False
-    return vp.set_notes_mode(not vp.notes_mode)
+    return vp.back_from_notes() if vp.notes_mode and not vp.ws.review_tab else vp.set_notes_mode(True)
 
 
 # --- drawing and edit -----------------------------------------------------------------------------------------------
@@ -242,7 +243,7 @@ def _fill(vp, e):
 
 
 def _loft(vp, e):
-    return vp.do_loft()
+    return vp.do_loft_key()
 
 
 def _extrude(vp, e):
@@ -255,6 +256,20 @@ def _slide(vp, e):
         if vp.select_mode and vp.ws.component == "point":
             vp.status_changed.emit(keymap.fmt(tr("Hold {key:hold.slide}: drag selected points – they slide along "
             "their line")))
+
+
+def _seethrough(vp, e):
+    """Hold in Edit: see-through (X-Ray) as long as the key is down - clicks and rectangles also catch what is hidden;
+    on release as before (was it on already, it stays on)."""
+    if not getattr(vp, "_seethrough_key", False) and not vp.xray:
+        vp._seethrough_key = True
+        vp.set_xray(True)
+
+
+def _seethrough_end(vp):
+    if getattr(vp, "_seethrough_key", False):
+        vp._seethrough_key = False
+        vp.set_xray(False)
 
 
 # --- notes (also over a shot note in Shots) ------------------------------------------------------------------------
@@ -342,6 +357,7 @@ HANDLERS = {
     "surface.loft": _loft,
     "surface.extrude": _extrude,
     "hold.slide": _slide,
+    "hold.seethrough": _seethrough,
     "notes.delete": _note("delete"),
     "notes.rotate": _note("rotate"),
     "notes.rename": _note("rename"),
@@ -362,4 +378,5 @@ RELEASE = {
     "hold.penetrate": lambda vp: vp._set_penetrate(False),
     "hold.vsnap": lambda vp: vp._set_vsnap(False),
     "hold.slide": lambda vp: setattr(vp, "_slide_key", False),
+    "hold.seethrough": _seethrough_end,
 }

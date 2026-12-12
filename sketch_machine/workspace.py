@@ -12,7 +12,6 @@ PEN_PX_DEFAULT = prefs.default("pen_px")  # pen width in pixels when drawing (pi
 PEN_WORLD_DEFAULT = 0.03  # pen width in world units (alternative mode)
 PEN_MAX_WORLD = prefs.default("pen_max_world")  # largest stroke width in world units
 PEN_MAX_WORLD_LIMIT = prefs.range_of("pen_max_world")[1]  # upper limit of this setting: 5 km
-SMOOTH_MAX_FACTOR = prefs.default("smooth_max_factor")  # smooth slider at 100% = this many pen radii
 ERASER_PX_DEFAULT = prefs.default("eraser_px")  # diameter of the eraser in pixels
 SNAP_ANGLE_DEFAULT = prefs.default("snap_angle")  # snapping with Ctrl: degrees (rotate, straight lines)
 SNAP_SCALE_DEFAULT = prefs.default("snap_scale")  # percent
@@ -23,7 +22,7 @@ CLEANUP_DIST_RANGE = prefs.range_of("cleanup_dist")  # slider in the cleanup men
 # Attributes a viewport does not hold itself but looks up here
 SHARED = ("scene", "selection", "edge_selection", "select_mode", "planes_visible", "xray",
           "multi_mode", "surface_opacity", "xray_opacity", "pen_px", "pen_world", "pen_world_mode", "smooth",
-          "smooth_max_factor", "pen_max_world", "eraser_px",
+          "pen_max_world", "eraser_px",
           "component", "point_selection", "seg_selection", "free_draw", "notes_mode", "notes_visible", "timing_mode")
 
 
@@ -63,6 +62,9 @@ class Workspace(QObject):
         self.extrude_surface = prefs.get("extrude_surface")  # extruding also creates surfaces (like a loft); off: lines
         self.multi_mode = False  # default: only the active surface; B / icon = multi (click collects surfaces)
         self.light_on = False  # light mode (sun): display only
+        self.fog_on = False  # atmosphere (haze/fog, atmosphere.py): display only, its values belong to the scene
+        self.live_outline = {}  # live review: {mesh id: (r, g, b, strength)} – the state of a part as its outline (live.py)
+        self.live_tint = {}  # live review: {mesh id: (r, g, b, strength)} – the state of a part as a tint over it
         self.sun_edit = False  # edit sun: sky disc at the bottom right of the viewport
 
         self.cleanup_dist = CLEANUP_DIST_DEFAULT  # cleanup menu: snap distance (world units) for close gaps, weld, fuse
@@ -74,6 +76,8 @@ class Workspace(QObject):
         self.pressure = {"pen": 0.0, "brush": 0.0, "eraser": 0.0}
         self.last_line_tool = "pen"  # A: pen or brush (whichever was used last)
         self.notes_mode = False  # N: third base state - create, connect, edit notes
+        self.notes_from_edit = False  # ... entered from edit mode: N and Esc lead back there
+        self.review_tab = False  # the Review tab (right of Shots): notes underneath, with the note board; marking there
         self.notes_visible = True  # show notes (icon at the top right)
         # Timing (fourth base state, timing.py): paint flipbook planes, set up timing cameras, timeline
         self.timing_mode = False
@@ -97,8 +101,7 @@ class Workspace(QObject):
         self.pen_px = prefs.get("pen_px")
         self.pen_world = PEN_WORLD_DEFAULT
         self.pen_world_mode = prefs.get("pen_world_mode")  # True: fixed world unit (default), False: pixels
-        self.smooth = 0.0  # smooth slider 0..1
-        self.smooth_max_factor = SMOOTH_MAX_FACTOR
+        self.smooth = 0.0  # smooth slider 0..1 -> string radius in world units (core/shapes.smooth_radius)
         self.pen_max_world = PEN_MAX_WORLD
         self.eraser_px = prefs.get("eraser_px")
         # Snapping with Ctrl (right-click -> Snap steps ..., saved in the settings)

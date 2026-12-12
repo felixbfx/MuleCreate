@@ -143,7 +143,7 @@ def show_ai_handbook(parent):
     box = QMessageBox(parent)
     box.setWindowTitle(tr("Ask your own AI"))
     box.setText(tr("AI_HANDBOOK.md describes every function, shortcut and workflow of Mule – written for "
-                   "AIs.\n\nGive the file to your AI (Claude, ChatGPT, Codex …): drag it into the chat or attach it, "
+                   "AIs.\n\nGive the file to your AI assistant: drag it into the chat or attach it, "
                    "then just ask, e.g. “How do I make a tube in Mule?”"))
     show = box.addButton(tr("Show the file") if exists else tr("Open online"), QMessageBox.AcceptRole)
     box.addButton(tr("Close"), QMessageBox.RejectRole)

@@ -11,13 +11,25 @@ VALUE_PX = 200.0  # this many pixels of mouse travel = the whole range 0 … 1 (
 VALUE_WHEEL = 0.05  # per mouse wheel notch
 
 
+def _length_text(r):
+    """A length in world units, readable: mm, cm or m with three digits (0 = off)."""
+    if r <= 0:
+        return "0"
+    if r < 0.01:
+        return f"{r * 1000:.3g} mm"
+    if r < 1:
+        return f"{r * 100:.3g} cm"
+    return f"{r:.3g} m"
+
+
 class ValueToolsMixin:
     VALUE_TOOLS = {"hardness": (tr("Hardness"), ("point", "edge")), "smooth": (tr("Smooth"), ("edge",))}
 
-    def _start_value_tool(self, kind, label, start, apply, done):
+    def _start_value_tool(self, kind, label, start, apply, done, shown=None):
+        """shown: value 0 … 1 -> text for the status line (smoothing: the radius in world units); None: the number."""
         pos = self._last_pos if self._last_pos is not None else QPointF(self.width() / 2, self.height() / 2)
         self._val = {"kind": kind, "label": label, "start": float(start), "x": pos.x(), "value": float(start),
-                     "apply": apply, "done": done, "pressed": False}
+                     "apply": apply, "done": done, "pressed": False, "shown": shown}
         self._mode = "value"
         self._value_set(start)
 
@@ -29,8 +41,12 @@ class ValueToolsMixin:
         v["value"] = value
         self.scene.core.discard()  # from the start of the tool
         v["apply"](value)
-        self.status_changed.emit(tr("{0} {1:.2f} – mouse left/right, wheel, 0–9 · click/Enter confirms, "
-        "right-click/Esc cancels").format(v['label'], value))
+        if v["shown"] is not None:
+            self.status_changed.emit(tr("{0} {1} – mouse left/right, wheel, 0–9 · click/Enter confirms, "
+            "right-click/Esc cancels").format(v['label'], v["shown"](value)))
+        else:
+            self.status_changed.emit(tr("{0} {1:.2f} – mouse left/right, wheel, 0–9 · click/Enter confirms, "
+            "right-click/Esc cancels").format(v['label'], value))
         self._changed()
 
     def _value_move(self, pos):
@@ -238,10 +254,12 @@ class ValueToolsMixin:
         self.notify(tr("{0} spot(s) {1}").format(sum(len(p) for p in plan.values()), 'hart' if value >= 0.5 else 'weich'))
         self._changed()
 
-    # --- Smoothing (J): selected edges; fully smoothed every edge is a straight line between its points ---
+    # --- Smoothing (J): selected edges, radius in world units; from the edge's length on it is a straight line ---
     def start_smooth(self):
-        """J: smooth selected edges (value tool): first small wobbles disappear, fully smoothed every edge is a
-        straight line between its two points. The points (and what hangs on them) stay put."""
+        """J: smooth selected edges (value tool): the slider sets a radius in WORLD units on a fixed logarithmic
+        scale (shapes.smooth_radius, 1 mm … 10 m) – the same value smooths the same on every object, whatever its
+        size, edge length or transform. First small wobbles disappear; from a radius of the edge's length on it is
+        the straight line between its two points. The points (and what hangs on them) stay put."""
         if not self.select_mode or self.ws.component != "edge" or self._mode is not None:
             return self.notify(keymap.fmt(tr('Smooth: in Edit mode select edges ({key:comp.edge}), then '
             '{key:value.smooth}')))
@@ -252,10 +270,14 @@ class ValueToolsMixin:
         if not plan:
             return self.notify(keymap.fmt(tr('Smooth: first select edges ({key:comp.edge}), then {key:value.smooth}')))
         n = sum(len(s) for s in plan.values())
-        self._start_value_tool("smooth", tr("Smooth"), 0.0,
-                               lambda value: self._write_geo({oid: (lambda geo, s=s: shapes.smoothed(geo, s, value))
-                                                              for oid, s in plan.items()}),
-                               lambda value: self.notify(tr("{0} edge(s) smoothed ({1:.0%})").format(n, value)))
+        def apply(value):
+            radius = shapes.smooth_radius(value)
+            self._write_geo({oid: (lambda geo, s=s, t=core.objects[oid].transform: shapes.smoothed(geo, s, radius, t))
+                             for oid, s in plan.items()})
+        self._start_value_tool("smooth", tr("Smooth"), 0.0, apply,
+                               lambda value: self.notify(tr("{0} edge(s) smoothed (radius {1})").format(
+                                   n, _length_text(shapes.smooth_radius(value)))),
+                               shown=lambda value: _length_text(shapes.smooth_radius(value)))
 
     # --- Sliding (S held, point mode): points move along their line, the line keeps its shape (core/shapes) ---
     def _begin_slide(self, pos):

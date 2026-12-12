@@ -2026,8 +2026,11 @@ class NoteBoard(QFrame):
         r = note.review
         quote = (r.get("quote") or "").strip()
         short = quote if len(quote) <= 160 else quote[:157] + "…"
-        self.review_label.setText(tr("Review draft · {0}").format(review.clock(r.get("t", 0)))
-                                  + (f" · „{short}“" if short else ""))
+        if r.get("review"):
+            self.review_label.setText(tr("Review draft · {0}").format(review.clock(r.get("t", 0)))
+                                      + (f" · „{short}“" if short else ""))
+        else:  # a draft an agent hung at a part (part_note), without a recording
+            self.review_label.setText(tr("Draft from the AI assistant"))  # (never a model name: the AI changes)
         self.review_label.setToolTip(quote)
         self.review_play.setEnabled(os.path.isfile(self._review_audio_path(r)))
 
@@ -3446,3 +3449,128 @@ def _board(vp, note, board, step=True):
     notes.set_values(vp.scene.core, note.id, board=board)
     if step:
         vp.scene.core.step()
+
+
+SKETCH_COLOR = BOARD_COLORS[1][0]  # red
+
+
+class SketchBoard(NoteBoard):
+    """Painting on a picture of the view during a review (right click while marking, review.py): the large board with
+    the same pen, colors, widths, eraser and shapes – but it belongs to no note. Enter hands the painted picture back
+    (done(JPEG bytes)), Esc or Discard throws it away (done(None))."""
+
+    def __init__(self, host, vp, picture, done, part=None, color=None):
+        super().__init__(host, overlay=True)
+        self.vp, self._done = vp, done
+        if color is not None:  # the color of the marker pen
+            self._color = tuple(float(c) for c in color)
+        for w in (self.cam_button, self.backdrop_button, self.retake_button, self.review_bar):
+            w.hide()
+        self.title.setText(tr("Picture for your feedback") + (f" – {part}" if part else ""))
+        self.title.setReadOnly(True)
+        self.title.setFocusPolicy(Qt.NoFocus)
+        head = self.layout().itemAt(0).layout()
+        for text, tip, slot, bold in ((tr("Add  ⏎"), tr("Into your feedback (Enter)"), self.accept, True),
+                                      (tr("Discard"), tr("Throw the picture away (Esc)"), self.cancel, False)):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            if bold:
+                b.setStyleSheet(f"font-weight: bold; color: {_rgba(ui.ACCENT)};")
+            head.insertWidget(head.count() - 1, b)
+        head.itemAt(head.count() - 1).widget().hide()  # (the ✕: Discard says it)
+        pix = QPixmap()
+        pix.loadFromData(QByteArray(picture))
+        self.picture = ImageItem(pix, "")
+        self.picture.setFlags(QGraphicsItem.GraphicsItemFlags())
+        self.gscene.addItem(self.picture)
+        self._sketch_hint = keymap.fmt(tr('Paint as on the board ({key:board.pen}: pen, {key:board.eraser}: eraser, '
+                                          'Ctrl+wheel: width, hold still: straight line or shape) · Ctrl+Z: back · '
+                                          'Enter: into your feedback · Esc: discard'))
+        self.view.installEventFilter(self)
+        self.view.viewport().installEventFilter(self)
+        self._show_empty(False)
+        self._style()
+        self._place()
+        self.show()
+        self.raise_()
+        self.fit()
+        self.view.fitInView(self.picture.sceneBoundingRect().adjusted(-20, -20, 20, 20), Qt.KeepAspectRatio)
+        self.set_paint_tool("pen")
+        self.view.setFocus()
+
+    def eventFilter(self, obj, e):
+        if obj in (self.view, self.view.viewport()) and e.type() == QEvent.KeyPress \
+                and e.key() in (Qt.Key_Return, Qt.Key_Enter) and not self.view.editing():
+            self.accept()
+            return True
+        return super().eventFilter(obj, e)
+
+    def set_paint_tool(self, tool):
+        super().set_paint_tool(tool)
+        self.hint.setText(self._sketch_hint)
+
+    def pen_color(self):  # its own: red at first, so that it stands out on the picture (the board keeps its ink)
+        return getattr(self, "_color", SKETCH_COLOR)
+
+    def set_pen_color(self, rgb, custom=False):
+        self._color = None if rgb is None else tuple(float(x) for x in rgb)
+        if custom:
+            self._custom_color = self._color
+        self._refresh_colors()
+        if self.paint_tool != "pen":
+            self.set_paint_tool("pen")
+
+    # belongs to no note: nothing goes into the scene, the history is its own
+    def pending(self):
+        return None
+
+    def commit(self, light=False, step=True):
+        self._settle_timer.stop()
+
+    def commit_soon(self, stroke=None):
+        pass
+
+    def undo(self, redo=False):
+        strokes = [i for i in self.gscene.items() if isinstance(i, StrokeItem)]
+        if strokes and not redo:
+            self.gscene.removeItem(strokes[0])  # (items(): topmost, that is the newest, first)
+
+    def paste(self):
+        pass
+
+    def close_board(self):
+        self.cancel()
+
+    def painted(self):
+        """The picture with everything painted on it, at the size of the picture -> JPEG bytes."""
+        rect = self.picture.sceneBoundingRect()
+        img = QImage(self.picture.pixmap().size(), QImage.Format_RGB32)
+        img.fill(QColor(WINDOW_BG))
+        self.gscene.clearSelection()
+        g = QPainter(img)
+        g.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.gscene.render(g, QRectF(0, 0, img.width(), img.height()), rect)
+        g.end()
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "JPG", 88)
+        return bytes(buf.data())
+
+    def accept(self):
+        self._finish(self.painted())
+
+    def cancel(self):
+        self._finish(None)
+
+    def _finish(self, data):
+        if self._done is None:
+            return
+        done, self._done = self._done, None
+        self.set_paint_tool(None)
+        self.hide()
+        if self.vp is not None:
+            self.vp.setFocus()
+        done(data)
+        self.deleteLater()

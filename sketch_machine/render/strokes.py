@@ -6,7 +6,7 @@ import numpy as np
 
 from .. import theme
 from .. import counters
-from .common import NOISE, OCCL_LIB, OCCL_VIEW, SHADOW_LIB, TRANSFORM_LIB
+from .common import FOG_LIB, NOISE, OCCL_LIB, OCCL_VIEW, SHADOW_LIB, TRANSFORM_LIB
 
 
 PENCIL_GRAIN = 1.0  # strength of the pencil texture (0 = smooth strokes)
@@ -197,7 +197,7 @@ uniform vec3 sky_col;
 uniform float shadow_dark;
 flat in vec4 v_owner;
 out vec4 f_color;
-""" + NOISE + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + """
+""" + NOISE + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + FOG_LIB + """
 // Helper planes tint what lies behind them: planes cover nothing and are drawn before the strokes - without this
 // strokes and painting behind them would show through untinted (harbour test 09.11.). Per plane: does it lie between eye and p
 // (inside its rectangle), the colour is mixed with its fill colour (opacity like the plane itself).
@@ -301,6 +301,7 @@ void main() {
         // Opacity > 1 = colour of the surface (selection, hover): always at full brightness - neither light and
         // shadow nor the tint of a helper plane in front may darken it (otherwise the selected is not recognisable)
         f_color = vec4(v_color.a > 1.5 ? oil : plane_glaze(v_wpos, light_edge(oil)), min(v_color.a, 1.0) * k);
+        f_color.rgb = fogged(f_color.rgb, v_wpos);
         return;
     }
     // Pencil: graphite only sticks to the "teeth" of the paper. Grain in stroke coordinates
@@ -317,6 +318,7 @@ void main() {
     float shade = 0.94 + 0.12 * (1.0 - pressure) + 0.1 * (streak - 0.5);
     vec3 graphite = min(v_color.rgb * shade, vec3(1.0));
     f_color = vec4(v_color.a > 1.5 ? graphite : plane_glaze(v_wpos, light_edge(graphite)), min(v_color.a, 1.0) * k);
+    f_color.rgb = fogged(f_color.rgb, v_wpos);
 }
 """
 
@@ -425,7 +427,7 @@ uniform float light_on;
 uniform vec3 sun_dir;
 uniform vec3 sky_col;
 uniform float shadow_dark;
-""" + NOISE + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + """
+""" + NOISE + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + FOG_LIB + """
 // Helper planes tint what lies behind them: planes cover nothing and are drawn before the strokes - without this
 // strokes and painting behind them would show through untinted (harbour test 09.11.). Per plane: does it lie between eye and p
 // (inside its rectangle), the colour is mixed with its fill colour (opacity like the plane itself).
@@ -515,6 +517,7 @@ void main() {
         vec3 rgb = clamp(v_color.rgb * (0.78 + 0.4 * bristle), 0.0, 1.0);
         f_color = vec4(v_color.a > 1.5 ? rgb : plane_glaze(v_wpos, cap_light(rgb)),
                        min(v_color.a, 1.0) * (vis >= 1.0 ? fade : vis * fade));
+        f_color.rgb = fogged(f_color.rgb, v_wpos);
         return;
     }
     float fine = hash12(floor(vec2(q.x * 2.5, (q.y + 1.0) * 3.0)) + v_seed * 97.0);  // grain as fine as in the stroke
@@ -522,6 +525,7 @@ void main() {
     if (fine < holes) discard;
     f_color = vec4(v_color.a > 1.5 ? v_color.rgb : plane_glaze(v_wpos, cap_light(v_color.rgb)),
                    min(v_color.a, 1.0) * (vis >= 1.0 ? fade : vis * fade));
+    f_color.rgb = fogged(f_color.rgb, v_wpos);
 }
 """
 

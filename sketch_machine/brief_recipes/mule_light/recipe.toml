@@ -2,10 +2,10 @@
 # Format and the facts Mule offers: docs/recipes.md. Changing it: raise `version`, add a section to CHANGES.md.
 id = "mule_light"
 name = "Mule Default"
-version = "v1.0"
+version = "v1.2"
 author = "Mule Create"
 summary = "Says what is built, not how – a short contract, the sketch binds form."
-description = "A light brief: what is built, not how. A short contract of seven commitments (the AI proposes goal and run brief, the artist confirms; the sketch binds form; honest reports with pictures), lessons from earlier runs, measuring tools. No hooks, roles or levels – works with Claude Code, Codex, Gemini and other agents."
+description = "A light brief: what is built, not how. A short contract of seven commitments (the AI proposes goal and run brief, the artist confirms; the sketch binds form; honest reports with pictures), lessons from earlier runs, measuring tools. No hooks, roles or levels – works with any agent."
 made_for = ["objects", "creatures", "vehicles", "buildings", "environments"]
 size = "any"
 harness = "any"
@@ -27,6 +27,7 @@ context_head = "templates/context_head.md"
 [files]
 "START_HERE.md" = "brief/START_HERE.md"
 "CONTRACT.md" = "brief/CONTRACT.md"
+"FIRST_MESSAGE.md" = "brief/FIRST_MESSAGE.md"
 "LESSONS.md" = "brief/LESSONS.md"
 "lessons/" = "brief/lessons/"
 "entry/CLAUDE.md" = "brief/CLAUDE.md"
@@ -35,5 +36,6 @@ context_head = "templates/context_head.md"
 # only so that Claude Code may write in the work folder (Mule adds it); no hooks, no rules
 "entry/claude_settings.json" = "brief/.claude/settings.json"
 "tools/README_FIRST.md" = "work/tools/README_FIRST.md"
+"tools/units_map.py" = "work/tools/units_map.py"
 # the measuring tools are the ones of Mule's earlier recipe (id "default") – one copy, so what runs teach them reaches both
 "@default/tools/" = "work/tools/"

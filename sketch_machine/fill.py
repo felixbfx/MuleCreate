@@ -68,6 +68,64 @@ def shortest_cycles(edges, start_edge, count):
     return cycles
 
 
+def cycles_by_length(edges, start_edge, limit=24):
+    """The simple cycles through start_edge, shortest first (Yen's k shortest paths from one end of the edge to the
+    other, without the edge itself) - at most limit, lazily: whoever has found what they need stops asking.
+    Unlike shortest_cycles a cycle may share any number of edges with the shorter ones: two neighbouring rings
+    that share more than the start edge (lines drawn in several pieces, joined end to end) are both found.
+    edges: {edge_id: (node_a, node_b, length)}. Yields lists of edge_ids, start_edge first, then in running order."""
+    a, b, _ = edges[start_edge]
+    if a == b:  # closed single line
+        yield [start_edge]
+        return
+    adjacency = {}
+    for eid, (u, v, length) in edges.items():
+        if eid != start_edge and u != v:
+            adjacency.setdefault(u, []).append((v, eid, length))
+            adjacency.setdefault(v, []).append((u, eid, length))
+
+    def shortest(source, banned_edges, banned_nodes):  # -> (length, [edge ids], [nodes]) or None
+        queue, seen = [(0.0, 0, source, (), (source,))], set()
+        tie = itertools.count(1)
+        while queue:
+            dist, _, node, path, nodes = heapq.heappop(queue)
+            if node == a:
+                return dist, list(path), list(nodes)
+            if node in seen:
+                continue
+            seen.add(node)
+            for nxt, eid, length in adjacency.get(node, ()):
+                if nxt not in seen and nxt not in banned_nodes and eid not in banned_edges:
+                    heapq.heappush(queue, (dist + length, next(tie), nxt, path + (eid,), nodes + (nxt,)))
+        return None
+
+    first = shortest(b, frozenset(), frozenset())
+    if first is None:
+        return
+    found, candidates, known = [first], [], {tuple(first[1])}
+    tie = itertools.count()
+    yield [start_edge] + first[1]
+    while len(found) < limit:
+        _length, path, nodes = found[-1]
+        for i in range(len(path)):  # spur from the i-th node of the last path, its root kept
+            root = path[:i]
+            banned = {p[1][i] for p in found if p[1][:i] == root and len(p[1]) > i}
+            rest = shortest(nodes[i], banned, set(nodes[:i]))
+            if rest is None:
+                continue
+            total = root + rest[1]
+            if tuple(total) in known:
+                continue
+            known.add(tuple(total))
+            length = sum(edges[e][2] for e in total)
+            heapq.heappush(candidates, (length, next(tie), total, nodes[:i] + rest[2]))
+        if not candidates:
+            return
+        length, _, path, nodes = heapq.heappop(candidates)
+        found.append((length, path, nodes))
+        yield [start_edge] + path
+
+
 def _dijkstra(edges, source, target, banned):
     adjacency = {}
     for eid, (u, v, length) in edges.items():

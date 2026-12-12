@@ -84,6 +84,7 @@ class Recipe:
         self.config_file = None
         self.config_values = {}
         self.keep = []
+        self.leave = []  # stays in the brief when another recipe takes over (tools the results in it were made with)
         try:
             with open(os.path.join(self.path, RECIPE_FILE), "rb") as fh:
                 self.meta = tomllib.load(fh)
@@ -175,6 +176,13 @@ class Recipe:
                 self.keep.append(target)
             else:
                 self.problems.append(f"keep: „{k}“ must be under brief/ or work/")
+        leave = m.get("leave") or []
+        for k in leave if isinstance(leave, list) else [leave]:
+            target = clean_target(k) if isinstance(k, str) else None
+            if target and target.startswith("brief/") and target != "brief/":
+                self.leave.append(target)
+            else:
+                self.problems.append(f"leave: „{k}“ must be under brief/")
         if self.running_marker:
             target = clean_target(self.running_marker)
             if not target:
@@ -565,15 +573,21 @@ def _protected(dst, brief, keep_real):
             or os.path.islink(dst) or not os.path.isfile(dst))
 
 
-def _remove_previous(brief, work, recipe, keep_targets):
+def _left(target, leave):
+    return any(target == k or (k.endswith("/") and target.startswith(k)) for k in leave)
+
+
+def _remove_previous(brief, work, recipe, keep_targets, switch=False, aside=None):
     """What the recipe that was in this brief before installed and `recipe` does not write – removed so that a brief
     never holds two ways of working (another recipe exported into the same folder, or a newer version that drops a
     file). Deliberately narrow: only in the brief folder (the work folder holds the run's results and may be shared by
-    two briefs), never while a run is in progress, never Mule's content, keep files, the run marker or links. Taken
+    two briefs), never while a run is in progress (unless the artist switched the brief's type on purpose: switch),
+    never Mule's content, keep files, the run marker or links, and not what the previous recipe leaves to the next one
+    (`leave`). aside(target, path) is called before each removal and saves what the run changed. Taken
     from the lock's file list; locks without one: from that recipe's plan. -> removed targets."""
     lock = read_lock(brief) or {}
     prev = find(lock.get("id")) if lock.get("id") else None
-    for r in (prev, recipe):
+    for r in () if switch else (prev, recipe):
         try:
             if r is not None and is_running(r, brief, work):
                 return []
@@ -591,10 +605,11 @@ def _remove_previous(brief, work, recipe, keep_targets):
         except RecipeError:
             pass
     new = {t.casefold() for t in keep_targets}
+    leave = prev.leave if prev and prev.id != recipe.id else []
     removed = []
     for t in old:
         t = clean_target(t) if isinstance(t, str) else None
-        if not t or not t.startswith("brief/") or t.endswith("/") or t.casefold() in new:
+        if not t or not t.startswith("brief/") or t.endswith("/") or t.casefold() in new or _left(t, leave):
             continue
         try:
             dst = _resolve(t, brief, work)
@@ -602,6 +617,8 @@ def _remove_previous(brief, work, recipe, keep_targets):
             continue
         if _protected(dst, brief, keep_real):
             continue
+        if aside is not None:
+            aside(t, dst)
         os.remove(dst)
         removed.append(t)
         base = os.path.realpath(brief)
@@ -624,7 +641,7 @@ def file_hash(path):
 KEPT_DIR = "_kept"  # work/_kept/<date>/<target>: a run's own version of a file a newer package replaced
 
 
-def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
+def install(recipe, brief, work, tokens, fresh_conf=True, merge=None, switch=False):
     """Copy the recipe into brief folder and work folder, write the config file and the lock file. In a running run
     (fresh_conf False) the config keeps its values and only gets new keys; files under keep are never overwritten.
     What an earlier recipe of this brief installed and this one does not is removed first. Every target is checked
@@ -634,14 +651,37 @@ def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
     file the run changed itself (a tool it fixed) stays as it is when the package did not change it either; when both
     changed, the package wins and the run's version is kept in work/_kept/<date>/. Brief files (rules, roles, hooks)
     are the law: the package's always go in, a version the run changed is kept aside first. Locks from before hashes:
-    every file that differs is kept aside before it is replaced. merge (a list) gets one dict per such file:
-    {"target", "action": "kept_run" | "replaced", "backup"}."""
+    every file that differs is kept aside before it is replaced. The same holds for a new export into a brief that is
+    already there, also with another recipe, and for files that are removed (2026-12-04): nothing a run wrote is lost.
+    merge (a list) gets one dict per such file: {"target", "action": "kept_run" | "replaced" | "removed", "backup"}.
+    switch: the artist changed the brief's type on purpose – also when a run has begun."""
     targets = _targets(recipe)
-    old_lock = read_lock(brief) if not fresh_conf else None
-    base = (old_lock or {}).get("hashes") if (old_lock or {}).get("id") == recipe.id else None
+    old_lock = read_lock(brief)
+    base = (old_lock or {}).get("hashes")
+    base = base if isinstance(base, dict) else {}
     hashes, stamp = {}, None
+
+    def keep_aside(target, path, action):
+        nonlocal stamp
+        if stamp is None:
+            import datetime
+            first = stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            n = 1
+            while os.path.exists(os.path.join(work, KEPT_DIR, stamp)):  # two exports within a second
+                n += 1
+                stamp = f"{first}_{n}"
+        backup = os.path.join(work, KEPT_DIR, stamp, *target.split("/"))
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        shutil.copy2(path, backup)
+        if merge is not None:
+            merge.append({"target": target, "action": action, "backup": backup})
+
+    def before_removal(target, path):
+        if file_hash(path) != base.get(target):
+            keep_aside(target, path, "removed")
+
     resolved = {t: _resolve(t, brief, work) for t in targets}  # every target checked before anything is removed or written
-    _remove_previous(brief, work, recipe, set(targets) | set(recipe.keep))
+    _remove_previous(brief, work, recipe, set(targets) | set(recipe.keep), switch, before_removal)
     written = []
     skip = {recipe.config_file} if recipe.config_file else set()
     for src, target in plan(recipe):
@@ -656,9 +696,9 @@ def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
         if os.path.splitext(src)[1].lower() in _TEXT:
             raw = _fill_bytes(raw, tokens)
         new = hashlib.sha256(raw).hexdigest()
-        have = file_hash(dst) if old_lock else None
+        have = file_hash(dst)
         if have and have != new:
-            what = base.get(target) if base is not None else None
+            what = base.get(target)
             if what == have:  # the run did not touch it: the package's newer version goes in
                 pass
             elif what == new and target.startswith("work/"):  # a tool the run fixed, the package did not: it stays
@@ -667,13 +707,7 @@ def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
                     merge.append({"target": target, "action": "kept_run", "backup": ""})
                 continue
             else:  # both changed (or no hash to tell): keep the run's version aside, then the package's
-                import datetime
-                stamp = stamp or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                backup = os.path.join(work, KEPT_DIR, stamp, *target.split("/"))
-                os.makedirs(os.path.dirname(backup), exist_ok=True)
-                shutil.copy2(dst, backup)
-                if merge is not None:
-                    merge.append({"target": target, "action": "replaced", "backup": backup})
+                keep_aside(target, dst, "replaced")
         hashes[target] = new
         with open(dst, "wb") as fh:
             fh.write(raw)
@@ -684,8 +718,11 @@ def install(recipe, brief, work, tokens, fresh_conf=True, merge=None):
         values = {k: _fill_bytes(v.encode("utf-8"), tokens).decode("utf-8") for k, v in recipe.config_values.items()}
         if fresh_conf or not os.path.isfile(conf_path):
             os.makedirs(os.path.dirname(conf_path), exist_ok=True)
+            text = "".join(f"{k}={v}\n" for k, v in values.items())
+            if os.path.isfile(conf_path) and file_hash(conf_path) != hashlib.sha256(text.encode("utf-8")).hexdigest():
+                keep_aside(recipe.config_file, conf_path, "replaced")
             with open(conf_path, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write("".join(f"{k}={v}\n" for k, v in values.items()))
+                fh.write(text)
             if recipe.config_file.startswith("brief/"):
                 written.append(recipe.config_file[6:])
         else:

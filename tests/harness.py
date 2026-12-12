@@ -306,6 +306,8 @@ class H:
         self.app.processEvents()
         for p in dense[1:]:
             self.move(QPointF(*p), Qt.LeftButton, mods)
+            if not hold:  # a move that took long to draw (busy machine) is no "holding still": no straightening
+                self.v._hold_timer.stop()
         if hold:
             self.pump(0.7)
             self.move(QPointF(*(dense[-1] + 0.3)), Qt.LeftButton, mods)

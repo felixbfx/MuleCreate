@@ -18,6 +18,12 @@ def test_entries_point_to_this_mule(h: H):
     assert "sketch_machine.launch" in cmd and os.path.dirname(os.path.dirname(assoc.__file__)) in cmd
 
 
+def test_a_side_working_copy_does_not_take_the_double_click(h: H):
+    assert assoc.side_copy("C:\\x\\Sketch_Machine\\.claude\\worktrees\\etappe-2")
+    assert assoc.side_copy("C:/x/Sketch_Machine/.claude/worktrees/agent-1")
+    assert not assoc.side_copy("C:\\x\\Sketch_Machine") and not assoc.side_copy("C:/x/.claude/skills")
+
+
 def test_extension_on_save_and_old_files(h: H):
     assert assoc.with_ext("C:/x/szene") == "C:/x/szene.mule" and assoc.with_ext("C:/x/a.sketch.json") == "C:/x/a.sketch.json"
     assert assoc.strip_ext("a.mule") == assoc.strip_ext("a.sketch.json") == assoc.strip_ext("a.json") == "a"

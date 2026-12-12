@@ -127,3 +127,26 @@ def test_drop_picks_for_an_own_step(h=None):
     sc.pick("A", "B")
     sc.undo(picks=False)
     assert sc.restored is None and sc.objects[sc.oid].name == "a"
+
+
+def test_ray_preparation_of_a_big_mesh_is_exact_and_uses_its_known_box(h=None):
+    """Harbour 05.12.: the first pick took 3.5 s – every mesh's points looked at again for a box the mesh already knew,
+    and the triangles prepared through an (M, 3, 3) table. Same result, from the known box and three flat tables."""
+    import numpy as np
+    from sketch_machine.core import selection
+    from sketch_machine.geometry import Geometry
+    rng = np.random.default_rng(3)
+    v = rng.normal(size=(500, 3)) * 10
+    f = rng.integers(0, 500, size=(1000, 3))
+    t = selection.Triangles(v, f)
+    corners = v[f]
+    start = np.arange(0, len(f), selection.BLOCK)
+    assert np.array_equal(t.v0, corners[:, 0]) and np.array_equal(t.e2, corners[:, 2] - corners[:, 0])
+    assert np.array_equal(t.lo, np.minimum.reduceat(corners.min(axis=1), start, axis=0))
+    assert np.array_equal(t.hi, np.maximum.reduceat(corners.max(axis=1), start, axis=0))
+    g = Geometry(v, f)
+
+    class _Mesh:
+        geo = type("G", (), {"net": g})()
+    assert selection._known_box(_Mesh(), g.vertices) is g.bbox, "a mesh's own points: its box"
+    assert selection._known_box(_Mesh(), g.vertices.copy()) is None, "other points: looked at"

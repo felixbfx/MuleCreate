@@ -988,6 +988,7 @@ class DisplayListMixin:
         faint = getattr(self, "_faint", ())  # clean_image(faint=…): weakly highlighted (note octopus)
         glow = self._note_glow()[0]
         magenta = _rgba(theme.OCTOPUS)
+        live_tint = {} if getattr(self, "_clean_frame", False) else self.ws.live_tint
         for o in self._visible_meshes():
             mesh = self._mesh_entry(o)
             state = (o.id in drawing, o.id in selected)
@@ -996,8 +997,12 @@ class DisplayListMixin:
                 state = (False, True)
             r, g, b, _ = _rgba(PLANE_COLORS[state][1])
             glowing = o.id in glow and not state[1]  # selected note: connected meshes (including copies) magenta
-            out.append((mesh, (*magenta[:3], NOTE_GLOW[glow[o.id]][2]) if glowing
-                        else (r, g, b, MESH_TINT_ALPHA[state] * weak)))
+            if glowing:
+                out.append((mesh, (*magenta[:3], NOTE_GLOW[glow[o.id]][2])))
+            elif not any(state) and o.id in live_tint:  # live review: the state of the part (selection goes first)
+                out.append((mesh, tuple(float(x) for x in live_tint[o.id])))
+            else:
+                out.append((mesh, (r, g, b, MESH_TINT_ALPHA[state] * weak)))
             for key, ops in copies.get(o.id, ()):  # copies under generators (meshes are not cut)
                 if generators.is_original(ops):
                     continue

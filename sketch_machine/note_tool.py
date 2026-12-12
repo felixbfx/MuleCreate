@@ -945,7 +945,7 @@ class NotesTool:
             elif vp.ws.timing_mode:
                 return False  # shots: Esc continues (gizmo, camera)
             else:
-                vp.set_notes_mode(False)
+                vp.back_from_notes()
             return True
         return False
 

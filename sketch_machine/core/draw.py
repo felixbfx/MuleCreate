@@ -273,6 +273,69 @@ def stroke(geo, lid, points, width=0.02, *, ends=(None, None), magnet=None, hint
     return geo, report
 
 
+THROUGH_SPAN = 24  # points per piece of a line through points: enough to bend it softly (as tool.SOFT_MIN)
+
+
+def _pieces_over(ln, rows):
+    """The shortest pieces of a line (rows of the point table) that reach over all these points - of a closed line also
+    across its seam."""
+    want = {int(r) for r in rows}
+    idx = [int(r) for r in ln.idx]
+    if not want <= set(idx):
+        return
+    if ln.closed:
+        idx = idx[:-1] + idx
+    for a, first in enumerate(idx):
+        if first in want:
+            open_ = set(want)
+            for b in range(a, len(idx)):
+                open_.discard(idx[b])
+                if not open_:
+                    yield idx[a:b + 1]
+                    break
+
+
+def _same_course(a, b):
+    """Do two polylines run the same way (as long and nowhere apart, up to a thousandth of the length)?"""
+    la, lb = (float(np.linalg.norm(np.diff(p, axis=0), axis=1).sum()) for p in (a, b))
+    return abs(la - lb) < 1e-3 * lb and all(wz.next_position(a, p)[0] < 1e-3 * lb for p in b)
+
+
+def through_points(geo, lid, rows, width, straight=False):
+    """A new line through existing points of the object, in this order: straight pieces or one smooth curve (the loft's
+    curve: points on a circle give that circle, on a straight line that line). It shares every point with the lines that
+    hang there. rows: rows of the point table, width: one per point. -> Geo, or None if a line already runs exactly
+    like this."""
+    from .. import loft
+    P = geo.P[[int(r) for r in rows]]
+    at = [k * THROUGH_SPAN for k in range(len(P))]
+    if straight:
+        pts = np.stack([np.interp(np.arange(at[-1] + 1), at, P[:, i]) for i in range(3)], axis=1)
+    else:
+        pts = loft.interp_rows(P[:, None, :], at)[:, 0]
+    pts[at] = P
+    if any(_same_course(geo.P[part], pts) for ln in geo.lines for part in _pieces_over(ln, rows)):
+        return None
+    return model.with_line(geo, lid, pts, width=np.interp(np.arange(len(pts)), at, width), node=at,
+                           users={k: int(r) for k, r in zip(at, rows)})
+
+
+def in_order(points):
+    """Order of points picked all at once (rectangle): the short way through them, from one end to the other."""
+    P = np.asarray(points, float)
+    D = np.linalg.norm(P[:, None] - P[None], axis=2)
+    length = lambda o: float(D[o[:-1], o[1:]].sum())
+    best = None
+    for start in range(len(P)) if len(P) <= 60 else [int(np.argmax(D.sum(axis=1)))]:
+        order, left = [start], set(range(len(P))) - {start}
+        while left:
+            order.append(min(left, key=lambda j: D[order[-1], j]))
+            left.discard(order[-1])
+        if best is None or length(order) < length(best):
+            best = order
+    return best
+
+
 def topology(geo):
     """Key figures of the net as network._stats: points (rows that are nodes), shared points (where more
     than one line hangs), free ends (ends of open lines with nothing else hanging on them)."""

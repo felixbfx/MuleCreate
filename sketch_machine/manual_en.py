@@ -9,13 +9,17 @@ tracing paper you draw on. Lines become surfaces, and notes are prompts for late
         ("<b>Notes</b>: headings and boards in space", "{k:mode.notes}"),
     ]) + \
     _section("Camera", "", [
-        ("Orbit · pan · zoom (the mouse wheel zooms too)", "[Alt]/[Space] + [LMB] · [MMB] · [RMB]"),
+        ("Orbit · pan · zoom to the cursor (the mouse wheel zooms too)", "[Alt]/[Space] + [LMB] · [MMB] · [RMB]"),
         ("Perspective · Top · Front · Right", "{k:view.perspective} … {k:view.right}"),
-        ("Focus selection · Home", "{k:view.focus} · {k:view.home}"),
+        ("Look straight at the selection (then {k:view.new_plane}: a plane exactly there)", "{k:view.selection}"),
+        ("Focus selection (points and edges too) · Home", "{k:view.focus} · {k:view.home}"),
         ("Maximize viewport · split", "{k:view.maximize} · right-click → Split"),
+        ("Lens: 24 to 135 mm or a custom focal length – the framing stays, only the perspective changes",
+         "View → Camera → Lens"),
     ]) + \
     _section("File", "", [
         ("Save · open · new", "{k:file.save} · {k:file.open} · {k:file.new}"),
+        ("New Mule Project: lays out a project folder (references, recordings, assets, 04_mule, 05_built, output) and saves the scene into it – brief and live folder are then found without asking", "File → New Mule Project…"),
         ("Import geometry (USD: hierarchy as in Solaris) · export Sketch Brief", "{k:file.import} · {k:brief.export}"),
         ("Insert reference object (to compare sizes): person 1.80 m, car, detached house", "Object → Add"),
         ("Brief assignment on export: assignment in one sentence, notes, Builds on, brief recipe – look pictures "
@@ -26,9 +30,9 @@ tracing paper you draw on. Lines become surfaces, and notes are prompts for late
         ("Discuss the brief with the AI: autoprompt on the clipboard after export, your AI assistant sees the "
          "scene (MCP)", "check box in the brief dialog"),
         ("Build brief (Mule Default): START_HERE.md, a short contract CONTRACT.md, lessons, project.md, work folder "
-         "work_<name> next to it – no hooks; every agent (Claude Code, Codex, Gemini) finds the contract on its own",
+         "work_<name> next to it – no hooks; every AI assistant finds the contract on its own",
          "START_HERE.md"),
-        ("Mule Legacy: way of working with rules, roles and hooks – start the Claude Code session in the brief folder; "
+        ("Mule Legacy: way of working with rules, roles and hooks – start the AI assistant\'s session in the brief folder; "
          "change the level live", "SET: level=scout|study|final"),
         ("Review round: feedback for the running chat – goes to <brief>/review_rounds/ without picking a folder, only "
          "what changed in the notes, no new rules; paste the sentence into the same chat", "“Builds on” in the brief dialog"),
@@ -41,10 +45,21 @@ tracing paper you draw on. Lines become surfaces, and notes are prompts for late
         ("Reset workspace: outliner, note and toolbars back in their place · open a closed panel on its own",
          "Window menu"),
         ("Recording: log every input with time and processing time, optionally starts OBS too", "Help → Record Session"),
-        ("Review: walk through the scene and talk your feedback – voice, camera and cursor are recorded, your AI assistant turns "
-         "it into draft notes", "Brief menu"),
+        ("Review Round – the daily with your supervisor: walk through, talk it all through, send it once; your AI assistant "
+         "turns it into draft notes. For the first brief and big changes", "Review tab · Brief menu"),
+        ("Review tab (far right): on the left Review Round ● and Live Review ⚡, Mark and the colors of the marker pen, on the right the Live panel on top, the note board below it and the Outliner as a tab beside the note board. A red dot shows in every mode while it records", "Review tab"),
+        ("Marker pen: color by dot in the left rail, width as with the brush; color and width go to the agents", "Ctrl+wheel · Ctrl + right drag"),
         ("Mark during the review: a click in the view sets a marker, a click on a picture on a board remembers the "
          "picture for the note of that part", "Mark tool · [Ctrl]+[Z] undo marker"),
+        ("Mark with a stroke or a painted picture: drag to draw a line over the parts (gone when the review ends), "
+         "right click to paint on a picture of the view like on a board", "Mark tool · drag · right click · [Enter] add"),
+        ("Live Review – the live session: agents deliver parts as USD while they build, every part appears at once. Click a part, talk, "
+         "Enter: the message goes straight back to them (orange: your message, red: sent, purple flash: new, green: approved – as an outline around the part). With a brief, Mule uses the live/ folder in the work folder by itself",
+         "Review tab · Brief → Live Review …"),
+        ("After \"Stop Live Review\" Mule keeps loading what the agents still deliver until every message is answered; every delivery shows in green in the view and on the right of the status bar", "Review menu → Stop Waiting for the Agents"),
+        ("Load New Deliveries: brings in what was delivered meanwhile without starting a Live Review – no recording, stops by itself; a new scene asks for the folder once, right click / Load From … picks another", "Brief → Load New Deliveries · Review tab"),
+        ("Watch Live Folder: everything new comes in by itself while the scene is open – no review, until you switch it off", "Brief → Watch Live Folder · eye in the Review tab"),
+        ("Align Scale: the sketch evenly to the size of the delivery (one factor for all directions, around the origin) – offered once when the first deliveries are in", "Brief → Align Sketch Scale to Delivery … · Live panel"),
         ("Accept a review draft or listen to its spot (dashed note)", "Board: ✓ Accept · ▶ Listen"),
         ("Your AI assistant's arrows follow their text and picture when you move or scale them on the board", "Board"),
         ("Export curves only: USD for 3D programs, JSON for scripts and AI chats, width per point", "File → Export → Curves"),
@@ -79,7 +94,9 @@ EDIT = _section("Select", "", [
     ("Points · edges · surfaces", "{k:comp.point} {k:comp.edge} {k:comp.face}"),
     ("Show the active object's points: select the object", "click a line"),
     ("Replace · add · remove", "click · [Shift] · [Ctrl]"),
-    ("Rectangle (hidden parts only with X-Ray)", "drag"),
+    ("Rectangle (hidden parts only with X-Ray)", "drag · from a point [Shift]+drag"),
+    ("Move a point, parallel to the screen (selected ones go along)", "drag the point"),
+    ("Cancel · clear the selection (stays in Edit)", "[Esc]"),
     ("Jump to another object (edit it)", "double-click it"),
     ("Loop · surface with its lines (on the edited object)", "double-click"),
     ("Connected: in the object · everywhere · loop along the network", "{k:select.linked} · {k:select.linked_all} · {k:select.loop}"),
@@ -98,11 +115,14 @@ EDIT = _section("Select", "", [
     ]) + \
     _section("Points and edges", "Lines are connected when they share a point (filled point); an "
              "open ring is a free end.", [
-                 ("Insert point", "[Ctrl]+click"),
+                 ("Insert point · move it right away", "[Ctrl]+click · [Ctrl]+drag"),
+                 ("Connect two points straight (several: the surface between their edges)", "{k:surface.fill}"),
+                 ("Line through the selected points: smooth · straight", "{k:surface.loft} · {k:surface.loft_straight}"),
                  ("Slide points along their line", "hold {k:hold.slide} + drag"),
+                 ("See-through to select hidden parts", "hold {k:hold.seethrough}"),
                  ("<b>Hardness</b> (on/off): shape a corner – point: all lines kink, edge: the cross lines kink (crease)", "{k:value.hardness}"),
                  ("Fully hard · fully soft", "{k:value.hard} · {k:value.soft}"),
-                 ("<b>Smooth</b> (on/off): click, drag – fully smoothed, the edge is straight", "{k:value.smooth}"),
+                 ("<b>Smooth</b> (on/off): click, drag – radius in world units (1 mm–10 m), the same on every object", "{k:value.smooth}"),
                  ("Dissolve (shape stays) · remove (smooth again) · delete (straight bridge)",
                   "{k:edit.delete} · {k:edit.remove} · {k:edit.delete_points}"),
                  ("Round corners ([F]: round ↔ chamfer)", "{k:surface.bevel}"),
@@ -114,7 +134,7 @@ EDIT = _section("Select", "", [
          "{k:edit.copy} · {k:edit.paste}"),
         ("Selection to new object – surfaces whose lines all move go along", "{k:object.to_new_object}"),
         ("Merge several line objects (their surfaces then sit under the one)", "select objects, {k:object.to_new_object}"),
-        ("Clean up: weld, connect, duplicates", "Cleanup at the top"),
+        ("Clean up: weld + merge · arrow: duplicates, More", "Cleanup at the top"),
     ]) + \
     _section("Groups", "As in Cinema 4D: a null collects objects in the Outliner and moves them along.", [
         ("Null from the selection", "{k:object.null}"),
@@ -140,7 +160,7 @@ EDIT = _section("Select", "", [
 SURFACES = _section("Build surfaces", "Surfaces come from lines and follow them; the lines on a surface "
                     "shape it.", [
                         ("Surface from selected lines", "{k:surface.fill}"),
-                        ("Loft · ring · force curve surface", "{k:surface.loft} · {k:surface.loft_ring} · {k:surface.patch}"),
+                        ("Loft: smooth · straight · ring · force curve surface", "{k:surface.loft} · {k:surface.loft_straight} · {k:surface.loft_ring} · {k:surface.patch}"),
                         ("Split loft", "{k:surface.split_loft}"),
                         ("Line from border to border: network line, the surface passes exactly and smoothly through it", "automatic"),
                         ("Extrude (axis: [X] [Y] [Z] [N]) – a line at every point kinked 5°+, separate walls from 15°", "{k:surface.extrude}"),
@@ -150,7 +170,9 @@ SURFACES = _section("Build surfaces", "Surfaces come from lines and follow them;
     _section("Appearance", "Surfaces occlude like real surfaces; their material is display only.", [
         ("Material", "dropdown in the Outliner"),
         ("Helper surface (frozen, only the gizmo moves it) · transparency · resolution", "arrow in front of the surface"),
-        ("Material scale", "right-click X-Ray"),
+        ("Material scale", "right-click on See-through"),
+        ("Light: drawn or realistic (meshes), exposure", "right-click the light"),
+        ("HDRI as light, optionally as background, rotate", "right-click the light → HDRI"),
         ("Color · reset", "Draw: {k:draw.colorize} · {k:draw.colorize_reset}"),
     ])
 
@@ -212,13 +234,17 @@ TIMING = _section("Shots (prototype)", "Show what happens when, without animatin
 ])
 
 VIEW = _section("Top right", "", [
+    ("Show/hide notes", "notes button top right"),
     ("Drawing aids (off: raw result, without planes and helper surfaces)", "drawing aids icon"),
-    ("X-Ray – meshes with all layers (opacity: right-click)", "X-Ray icon"),
-    ("Add wireframe in X-Ray – all edges (opacity: right-click)", "sphere icon"),
+    ("See-through (X-Ray) – meshes with all layers; right-click: opacity", "button top right"),
+    ("Add wireframe in see-through – all edges, opacity below it", "button top right"),
     ("Hide lines, color lines, paint, surfaces separately", "show/hide icon"),
-    ("Color view ↔ black and white · Color Compress", "icon · Preferences → Viewport"),
-    ("Resolution of all surfaces (viewport quality)", "slider at the top (mesh icon)"),
-    ("Chalkboard ↔ paper · pencil and chalk color", "moon icon · Preferences → Viewport"),
+    ("Imports with proxies: show the render or the proxy form (per import: right-click in the outliner)", "switch “Imports: Render | Proxy” at the top right"),
+    ("Color view ↔ black and white · Color Compress", "button top right · Preferences → Viewport"),
+    ("Look of the view: bright, dark or sky", "Look at the top right"),
+    ("Resolution of all surfaces (viewport quality, as a number)", "View → Resolution of all surfaces"),
+    ("Load Latest: changed imports and new live deliveries", "download button in Review · reload symbol in the outliner"),
+    ("Pencil color (bright) and chalk color (dark)", "Preferences → Viewport"),
     ("Bottom of the viewport: active tool and switches", "–"),
     ("Interface language (Deutsch/English, applies after a restart)", "Preferences → Interface"),
     ("Preferences: interface, viewport, input, keymap, drawing, files, brief & AI, system – with search",
@@ -229,6 +255,9 @@ VIEW = _section("Top right", "", [
         ("Light on/off", "button below the axis gizmo"),
         ("Place the sun: sky disc at the bottom right", "button below it"),
         ("Light steps (3 … smooth; the fewer steps, the more small ripples are smoothed)", "right-click the light icon"),
+        ("Atmosphere: haze by distance and height over everything in the view", "button below the sun button"),
+        ("Atmosphere presets and sliders: visibility, haze height, start, strength, sun glow",
+         "right-click the atmosphere icon"),
     ])
 
 KEYS = KEYS_MARK  # made from the keymap (manual.keys_html), with the keys as bound now

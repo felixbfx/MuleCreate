@@ -33,13 +33,19 @@ from .tool import TOL, node, connected_at
 
 
 class CoreTarget:
-    def __init__(self, session, ids, parts=None, free=None, mode="auto", override=None, store=None):
+    def __init__(self, session, ids, parts=None, free=None, mode="auto", override=None, store=None, carried=None):
         self.session = session
-        self.ids = list(dict.fromkeys(ids))  # identifiers of the core objects that move WHOLE (nulls including everything below)
+        # identifiers of the core objects that move WHOLE (nulls including everything below); a mesh with a render/proxy
+        # twin takes it along - one part in two forms (imports and live parts alike, read.purpose_twin)
+        core = session.core
+        self.ids = list(dict.fromkeys(i for k in ids for i in (k, read.purpose_twin(core, k)) if i is not None))
         # parts of line objects: {object id: (lines [id], points [(line id, position)], partial pieces [(line id, a, b)],
         # frozen surfaces [id])} - a frozen surface moves its shape, not its lines
         self.parts = {oid: tuple(list(x) for x in (*t, [])[:4]) for oid, t in (parts or {}).items() if oid not in self.ids}
         self.free = free or (lambda: False)  # Alt: is asked on every mouse movement
+        # chosen (not frozen) surfaces per object {object id: [surface id]}: with Alt what lies on them (lines bound
+        # to them, paint) stays behind and comes loose instead of travelling along
+        self.carried = {oid: list(f) for oid, f in (carried or {}).items()}
         self.mode = mode  # dragged points: "auto" (as the line kinks there), "soft", "hard"
         self.override, self.store = override, store
         # the whole movement since the start of the drag: (a, t, kind) - x -> a @ x + t in the world; kind names it for the
@@ -50,6 +56,11 @@ class CoreTarget:
     def only_transform(self):
         """A drag of this target changes nothing but the transform of its objects (Viewport.update_transform)."""
         return not self.parts
+
+    @property
+    def has_parts(self):
+        """Are lines, points, pieces or surfaces of an object selected (and not only whole objects)?"""
+        return any(any(p) for p in self.parts.values())
 
     def end_rigid(self):
         """Handle action finished: one undo step."""
@@ -120,6 +131,25 @@ class CoreTarget:
         if not go:
             return np.zeros(3), np.zeros(3)
         return np.min(go, axis=0), np.max(his, axis=0)
+
+    def points(self):
+        """World points of the target (N,3): of wholly moved objects the points of their lines (others: the corners of
+        their frame), of parts the selected ones. Every point counts once."""
+        core, out = self.session.core, []
+        for o in self._objects():
+            if o.kind == "lines":
+                out.append(o.world())
+            elif o.kind == "plane":
+                out.append(read.drawing_plane(o).corners())
+            elif o.kind != "null":
+                lo, hi = frame(o)
+                out.append(np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]))
+        for oid, part in self.parts.items():
+            o = core.objects.get(oid)
+            if o is not None:
+                out.append(o.world()[sorted(set(self._positions(o, part)))])
+                out += [o.transform.world(_shape_points(fl.data["frozen"]["shape"])) for fl in _frozen(o, part)]
+        return np.vstack([np.asarray(p, float).reshape(-1, 3) for p in out]) if out else np.zeros((0, 3))
 
     def _override(self):
         return self.override() if self.override is not None else None
@@ -197,8 +227,17 @@ class CoreTarget:
             if o is None or o.kind != "lines":
                 continue
             new = {}
+            stay = _riders(o, self.carried.get(oid, ())) if free else set()
+            if stay:  # Alt: the lines on a chosen surface stay where they are
+                part = ([lid for lid in part[0] if lid not in stay], *part[1:])
             if any(part[:3]):
                 new["geo"] = _deformed(o, part, kind, free, self.mode)
+            if free:  # Alt: what is dragged leaves its surface, what stays behind leaves the moved one
+                new["geo"] = _unbound(new.get("geo", o.geo), {lid for lid in part[0]} | {p[0] for p in part[1]} |
+                                      {p[0] for p in part[2]} | stay)
+                paint = _paint_left(o, self.carried.get(oid, ()))
+                if paint is not o.paint:
+                    new["paint"] = paint
             fixed = {fl.id for fl in _frozen(o, part)}
             if fixed:
                 # the movement relative to the object: x -> transform^-1(a . transform(x) + t)
@@ -250,6 +289,13 @@ class CoreAxis:
 
     def bounds(self):
         return self.target.bounds()
+
+    def points(self):
+        return self.target.points()
+
+    @property
+    def has_parts(self):
+        return self.target.has_parts
 
     def pivot(self):
         return self.target.pivot()
@@ -384,6 +430,35 @@ def _together(prior, added):
     if added[0] == "rotate":
         return ("rotate", added[1] @ prior[1], added[2])
     return ("scale", prior[1] * added[1], added[2], added[3])
+
+
+def _riders(o, fids):
+    """Lines bound to one of the surfaces fids: they lie on it (its border is never bound to it, rebuild)."""
+    return {ln.id for ln in o.geo.lines if ln.on_surface is not None and ln.on_surface[0] in fids} if fids else set()
+
+
+def _unbound(geo, lids):
+    """Alt drag: the lines lids no longer hang on a surface (their points stay where they are)."""
+    if not any(ln.on_surface is not None for ln in geo.lines if ln.id in lids):
+        return geo
+    return replace(geo, lines=tuple(replace(ln, on_surface=None) if ln.id in lids and ln.on_surface is not None else ln
+                                    for ln in geo.lines))
+
+
+def _paint_left(o, fids):
+    """Alt drag of surfaces fids: their paint stays where it is - free strokes with their points (like a frozen surface
+    leaves it, rebuild.frozen)."""
+    if not fids or not any(s.on_surface is not None and s.on_surface[0] in fids for s in o.paint):
+        return o.paint
+    by_id = {fl.id: fl for fl in o.surfaces}
+    out = []
+    for s in o.paint:
+        if s.on_surface is not None and s.on_surface[0] in fids and s.on_surface[0] in by_id:
+            fl = by_id[s.on_surface[0]]
+            s = replace(s, on_surface=None, points=model.KINDS[fl.kind].evaluate(fl, o.geo, s.on_surface[1]),
+                        data=dict(s.data, surface=fl.id))
+        out.append(s)
+    return tuple(out)
 
 
 def _deformed(o, part, kind, free, mode):

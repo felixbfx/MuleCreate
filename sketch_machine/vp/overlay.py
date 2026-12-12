@@ -1,6 +1,10 @@
 """Overlay drawing with QPainter: gizmos, light buttons, markers, cursor."""
+import os
+
+from PySide6.QtWidgets import QCheckBox, QFileDialog
+
 from .common import *  # noqa: F401,F403
-from .. import ui
+from .. import atmosphere, ui
 from ..i18n import tr
 from ..core import hierarchy, read, draw
 
@@ -168,7 +172,8 @@ class OverlayMixin:
         """{name: center} of the buttons below the axis gizmo."""
         x = self.width() - GIZMO_MARGIN
         y0 = GIZMO_MARGIN * 2 + 6
-        return {"light": QPointF(x, y0), "sun": QPointF(x, y0 + LIGHT_BUTTON * 2 + 6)}
+        step = LIGHT_BUTTON * 2 + 6
+        return {"light": QPointF(x, y0), "sun": QPointF(x, y0 + step), "fog": QPointF(x, y0 + 2 * step)}
 
     def _sun_disc(self):
         """(center, radius) of the sky disc at bottom right (only while editing the sun)."""
@@ -191,6 +196,103 @@ class OverlayMixin:
         self.notify(tr("Light on: one sun – edit the sun with the button below") if on else tr("Light off"))
         self.toggles_changed.emit()
         self.update()
+
+    def set_fog(self, on):
+        """Atmosphere on/off (display only, like the light; the values belong to the scene)."""
+        self.ws.fog_on = bool(on)
+        self.notify(tr("Atmosphere on: haze by distance – right-click for density and presets") if on
+                    else tr("Atmosphere off"))
+        self.toggles_changed.emit()
+        for vp in self.ws.viewports:
+            vp.update()
+
+    def set_atmosphere(self, drag=False, **values):
+        """Change values of the scene's atmosphere (object 0) - one undo step; drag: from a slider (open until
+        drag_end). Turns the atmosphere on."""
+        core = self.scene.core
+        s = {k: v for k, v in atmosphere.settings(core).items() if v is not None}
+        s.update(values)
+        hierarchy.settings_set(core, 0, **{atmosphere.KEY: s})
+        if not drag:
+            core.step()
+        if not self.ws.fog_on:
+            self.set_fog(True)
+        for vp in self.ws.viewports:
+            vp.update()
+
+    def show_atmosphere(self, global_pos):
+        """Atmosphere menu (right-click on the haze button, View → Atmosphere …): presets and sliders in words people use -
+        visibility (how far one sees), haze height, start distance, strength, sun glow. One undo step per visit."""
+        menu = QMenu(self)
+        s = atmosphere.settings(self.scene.core)
+        rows = []
+
+        def fmt_m(v):
+            return f"{v / 1000:.1f} km" if v >= 1000 else f"{v:.0f} m" if v >= 10 else f"{v:.1f} m"
+
+        specs = (  # (key, label, tooltip, to slider, from slider, text)
+            ("visibility", tr("Visibility"), tr("How far one sees: there the haze has swallowed 95 %"),
+             lambda v: atmosphere.to_slider(v, *atmosphere.VISIBILITY),
+             lambda p: atmosphere.from_slider(p, *atmosphere.VISIBILITY), fmt_m),
+            ("height", tr("Haze height"), tr("Above this height above the ground the haze thins out quickly"),
+             lambda v: atmosphere.to_slider(v, *atmosphere.HEIGHT),
+             lambda p: atmosphere.from_slider(p, *atmosphere.HEIGHT), fmt_m),
+            ("start", tr("Start"), tr("No haze nearer than this to the camera"),
+             lambda v: int(round(1000 * v / atmosphere.START[1])), lambda p: p / 1000 * atmosphere.START[1], fmt_m),
+            ("max", tr("Strength"), tr("At most this much haze, even in the far distance"),
+             lambda v: int(round(1000 * v)), lambda p: p / 1000, lambda v: f"{v * 100:.0f} %"),
+            ("glow", tr("Sun glow"), tr("The haze brightens toward the sun"),
+             lambda v: int(round(1000 * v)), lambda p: p / 1000, lambda v: f"{v * 100:.0f} %"),
+        )
+        box = QWidget()
+        grid = QGridLayout(box)
+        grid.setContentsMargins(10, 6, 10, 6)
+        presets = QHBoxLayout()
+        for name, values in atmosphere.PRESETS:
+            b = QPushButton(tr(name))
+            b.setFlat(True)
+            b.clicked.connect(lambda _=False, v=values: (self.set_atmosphere(drag=True, **v), refresh()))
+            presets.addWidget(b)
+        grid.addLayout(presets, 0, 0, 1, 3)
+        for r, (key, label, tip, to_s, from_s, text) in enumerate(specs, start=1):
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 1000)
+            slider.setFixedWidth(180)
+            slider.setToolTip(tip)
+            value = QLabel()
+            value.setMinimumWidth(56)
+            name = QLabel(label)
+            name.setToolTip(tip)
+            grid.addWidget(name, r, 0)
+            grid.addWidget(slider, r, 1)
+            grid.addWidget(value, r, 2)
+            rows.append((key, slider, value, to_s, text))
+
+            def changed(p, key=key, value=value, from_s=from_s, text=text):
+                v = from_s(p)
+                value.setText(text(v))
+                self.set_atmosphere(drag=True, **{key: float(v)})
+            slider.valueChanged.connect(changed)
+
+        def refresh():
+            cur = atmosphere.settings(self.scene.core)
+            for key, slider, value, to_s, text in rows:
+                slider.blockSignals(True)
+                slider.setValue(to_s(float(cur[key])))
+                slider.blockSignals(False)
+                value.setText(text(float(cur[key])))
+        refresh()
+        holder = QWidgetAction(menu)
+        holder.setDefaultWidget(box)
+        menu.addAction(holder)
+        on = menu.addAction(tr("Atmosphere"))
+        on.setCheckable(True)
+        on.setChecked(bool(self.ws.fog_on))
+        on.triggered.connect(self.set_fog)
+        self._atmo_menu = menu  # (tests reach the sliders)
+        menu.exec(global_pos)
+        self._atmo_menu = None
+        self.drag_end()
 
     def show_light_bands(self, global_pos):
         """Slider of the light steps (right-click on the light icon, View → Light steps …): left 3 steps,
@@ -220,11 +322,116 @@ class OverlayMixin:
         lay.addWidget(QLabel(tr("Light steps")))
         lay.addWidget(slider)
         lay.addWidget(value)
+        # light: drawn (as always) or realistic (look.py) - with its exposure ("Look" is bright / dark / sky at the top)
+        s = look_mod.settings(self.scene.core)
+        look_box = QWidget()
+        grid = QGridLayout(look_box)
+        grid.setContentsMargins(10, 2, 10, 6)
+        grid.addWidget(QLabel(tr("Light")), 0, 0)
+        buttons = {}
+        for col, (mode, text, tip) in enumerate((
+                ("drawn", tr("Drawn"), tr("Drawn light: in steps, readable shapes")),
+                ("real", tr("Realistic"), tr("Realistic light for imported meshes: sun, sky and ground bounce, "
+                                             "exposure and tone mapping (strokes and surfaces stay drawn)")))):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setChecked(s["mode"] == mode)
+            b.setToolTip(tip)
+            grid.addWidget(b, 0, 1 + col)
+            buttons[mode] = b
+        exposure = QSlider(Qt.Horizontal)
+        exposure.setRange(-40, 40)
+        exposure.setValue(round(float(s["exposure"]) * 10))
+        exposure.setToolTip(tr("Exposure of the realistic light (EV): left darker, right brighter"))
+        ev = QLabel()
+        ev.setMinimumWidth(48)
+
+        def show_ev(v):
+            ev.setText(f"{v / 10:+.1f} EV")
+        show_ev(exposure.value())
+
+        # HDRI: sun and sky light from an image (hdri.py), optionally also the background
+        hdri_button = QPushButton()
+        hdri_button.setToolTip(tr("Light from an HDRI image (Radiance .hdr): its brightest spot is the sun, the rest "
+                                  "the sky light"))
+        clear = QPushButton("×")
+        clear.setFixedWidth(26)
+        clear.setToolTip(tr("No HDRI: light from the scene's sun"))
+        backdrop = QCheckBox(tr("Show as background"))
+        backdrop.setChecked(bool(s["backdrop"]))
+        rotation = QSlider(Qt.Horizontal)
+        rotation.setRange(0, 360)
+        rotation.setValue(round(float(s["rotation"])) % 361)
+        rotation.setToolTip(tr("Turn the HDRI about the vertical (degrees)"))
+
+        def show_hdri():
+            cur = look_mod.settings(self.scene.core)
+            path = cur["hdri"]
+            hdri_button.setText(os.path.basename(path) if path else tr("HDRI …"))
+            on = cur["mode"] == "real"
+            for w in (hdri_button, clear, backdrop, rotation):
+                w.setEnabled(on and (w is hdri_button or bool(path)))
+
+        def choose():
+            path, _ = QFileDialog.getOpenFileName(self, tr("HDRI image"), os.path.dirname(look_mod.settings(
+                self.scene.core)["hdri"]) or "", tr("HDRI (*.hdr)"))
+            if path:
+                if look_mod.from_hdri({"hdri": path}) is None:
+                    self.notify(tr("This HDRI could not be read (only Radiance .hdr)"))
+                    return
+                self.set_look(drag=True, hdri=path)
+                show_hdri()
+
+        hdri_button.clicked.connect(choose)
+        clear.clicked.connect(lambda: (self.set_look(drag=True, hdri=""), show_hdri()))
+        backdrop.toggled.connect(lambda on: self.set_look(drag=True, backdrop=bool(on)))
+        # (while dragging, like the exposure: the menu is one undo step, drag_end below)
+        rotation.valueChanged.connect(lambda v: self.set_look(drag=True, rotation=float(v)))
+        grid.addWidget(QLabel("HDRI"), 2, 0)
+        grid.addWidget(hdri_button, 2, 1, 1, 2)
+        grid.addWidget(clear, 2, 3)
+        grid.addWidget(backdrop, 3, 1, 1, 3)
+        grid.addWidget(QLabel(tr("Rotation")), 4, 0)
+        grid.addWidget(rotation, 4, 1, 1, 3)
+
+        def pick(mode):
+            for m, b in buttons.items():
+                b.setChecked(m == mode)
+            exposure.setEnabled(mode == "real")
+            self.set_look(drag=True, mode=mode)
+            show_hdri()
+
+        for m, b in buttons.items():
+            b.clicked.connect(lambda _=False, m=m: pick(m))
+        exposure.setEnabled(s["mode"] == "real")
+        show_hdri()
+        exposure.valueChanged.connect(lambda v: (show_ev(v), self.set_look(drag=True, exposure=v / 10)))
+        grid.addWidget(QLabel(tr("Exposure")), 1, 0)
+        grid.addWidget(exposure, 1, 1, 1, 2)
+        grid.addWidget(ev, 1, 3)
         holder = QWidgetAction(menu)
         holder.setDefaultWidget(box)
         menu.addAction(holder)
+        menu.addSeparator()
+        look_holder = QWidgetAction(menu)
+        look_holder.setDefaultWidget(look_box)
+        menu.addAction(look_holder)
         menu.exec(global_pos)
         self.drag_end()
+
+    def set_look(self, drag=False, **values):
+        """Change the light look of the scene (object 0: mode drawn | real, exposure in EV) - one undo step; drag: from
+        the menu (open until drag_end). Turns the light on."""
+        core = self.scene.core
+        s = look_mod.settings(core)
+        s.update(values)
+        hierarchy.settings_set(core, 0, **{look_mod.KEY: s})
+        if not drag:
+            core.step()
+        if not self.ws.light_on:
+            self.set_light(True)
+        for vp in self.ws.viewports:
+            vp.update()
 
     def set_light_bands(self, bands, drag=False):
         """Light steps of the scene (cel shading; 0: smooth) - a setting of the scene (object 0), one undo step; drag:
@@ -259,8 +466,8 @@ class OverlayMixin:
         """part: \"buttons\" (light, edit sun) or \"disc\" (sky disc)."""
         on = self.ws.light_on
         for name, c in (self._light_buttons().items() if part == "buttons" else []):
-            active = on if name == "light" else self.ws.sun_edit
-            usable = name == "light" or on
+            active = on if name == "light" else self.ws.fog_on if name == "fog" else self.ws.sun_edit
+            usable = name != "sun" or on
             ring = QColor(theme.TERRACOTTA) if active else QColor(theme.LABEL_COLOR)
             if not usable:
                 ring.setAlpha(70)
@@ -269,7 +476,13 @@ class OverlayMixin:
             fill.setAlpha(200)
             p.setBrush(fill)
             p.drawEllipse(c, LIGHT_BUTTON, LIGHT_BUTTON)
-            if name == "light":  # sun: circle with rays
+            if name == "fog":  # haze: three soft lines, shorter toward the top
+                for k, w in ((-4.0, 4.0), (0.0, 6.5), (4.0, 8.0)):
+                    path = QPainterPath(c + QPointF(-w, k))
+                    path.cubicTo(c + QPointF(-w / 3, k - 2.2), c + QPointF(w / 3, k + 2.2), c + QPointF(w, k))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPath(path)
+            elif name == "light":  # sun: circle with rays
                 p.drawEllipse(c, 3.5, 3.5)
                 for k in range(8):
                     a = k * math.pi / 4
@@ -358,7 +571,7 @@ class OverlayMixin:
         p.drawEllipse(self._last_pos, r, r)
 
     def _draw_smooth_string(self, p):
-        """When drawing with smoothing: circle around the cursor and a string to the pen tip."""
+        """When drawing with smoothing: circle around the cursor (its world radius as text) and a string to the pen tip."""
         if self._mode != "draw" or self._straight or self._tip is None or self.smooth <= 0:
             return
         cursor = self._last_pos
@@ -368,6 +581,7 @@ class OverlayMixin:
         p.setPen(QPen(theme.GRAPHITE_SOFT, 1))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(cursor, radius, radius)
+        p.drawText(cursor + QPointF(radius * 0.71 + 4, -radius * 0.71 - 4), self.smooth_text())  # radius in world units
         p.setPen(QPen(theme.GRAPHITE_SOFT, 1, Qt.DashLine))
         p.drawLine(self._tip, cursor)
 
@@ -415,13 +629,52 @@ class OverlayMixin:
             self.draw_polyline(p, np.array([np.zeros(3), axis * 1.5]))
 
     # --- at the bottom of the main viewport: which tools and switches are currently active ---
+    def _draw_review_strokes(self, p, pins):
+        """Strokes drawn while marking: magenta with a light edge, numbered at their end – on the parts in the world (they
+        go along when the camera moves), the one being drawn in the view."""
+        from .. import review
+        for q in pins:
+            if q.get("stroke") is not None:
+                xy, ok = self.project(np.asarray(q["stroke"], float))
+                pts = [QPointF(float(s[0]), float(s[1])) for s, good in zip(xy, ok) if good and np.all(np.isfinite(s))]
+            elif q.get("vp") is self and q.get("n") is None and q.get("screen"):
+                pts = list(q["screen"])
+            else:
+                continue
+            if len(pts) < 2:
+                continue
+            line = QPolygonF(pts)
+            box = line.boundingRect().adjusted(-8, -24, 30, 8).intersected(QRectF(self.rect()))
+            if box.isEmpty():
+                continue
+
+            mark = q.get("color") or review.MARK_COLOR
+            width = float(q.get("width") or review.MARK_WIDTH)
+            box = box.adjusted(-width, -width, width, width).intersected(QRectF(self.rect()))
+
+            def paint(g, line=line, n=q.get("n"), end=pts[-1], mark=mark, width=width):
+                g.setRenderHint(QPainter.Antialiasing)
+                g.setBrush(Qt.NoBrush)
+                for color, w in ((QColor(255, 255, 255, 200), width + max(3.0, width * 0.7)), (QColor(*mark), width)):
+                    g.setPen(QPen(color, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    g.drawPolyline(line)
+                if n:
+                    f = g.font()
+                    f.setBold(True)
+                    g.setFont(f)
+                    g.setPen(QPen(QColor(255, 255, 255, 230), 3.5))
+                    self._text(g, QPointF(end.x() + 6, end.y() - 6), 0, str(n))
+                    g.setPen(QColor(*mark))
+                    self._text(g, QPointF(end.x() + 6, end.y() - 6), 0, str(n))
+            self._raster_at(p, box, paint)
+
     def _draw_review_pins(self, p):
         """Review running (review.py): each "Here!" mark as a magenta ring with a number at the hit spot – stays until
         the end of the review, the new one briefly flashes large; without a hit, briefly a gray ring with "?" at the cursor."""
         aim = getattr(self.ws, "review_aim", None)
         if aim is not None and aim.get("vp") is self:  # marking: preview ring at the cursor
             pos = aim["screen"]
-            color = QColor(225, 0, 160) if aim["hit"] else QColor(150, 150, 150)
+            color = QColor(*aim.get("color", (225, 0, 160))) if aim["hit"] else QColor(150, 150, 150)
             box = QRectF(pos.x() - 24, pos.y() - 24, 48, 48)
 
             def ring(g, pos=pos, color=color):
@@ -434,12 +687,18 @@ class OverlayMixin:
                 g.setPen(QPen(color, 1.6))
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                     g.drawLine(QPointF(pos.x() + dx * 17, pos.y() + dy * 17), QPointF(pos.x() + dx * 22, pos.y() + dy * 22))
+                width = float(aim.get("width") or 3.0)  # the tip of the marker pen: its color and width
+                g.setPen(QPen(QColor(255, 255, 255, 220), 1.5))
+                g.setBrush(QColor(*aim.get("color", (225, 0, 160))))
+                g.drawEllipse(pos, width / 2 + 0.5, width / 2 + 0.5)
             self._raster_at(p, box, ring)
         pins = getattr(self.ws, "review_pins", None)
         if not pins:
             return
         import time
         from .. import review
+        self._draw_review_strokes(p, pins)
+        pins = [q for q in pins if q.get("stroke") is None and q.get("n") is not None]
         now = time.monotonic()
         hits = [q for q in pins if q.get("point") is not None]
         where = {}
@@ -539,7 +798,7 @@ class OverlayMixin:
     def _draw_light_strip(self, p):
         b = self._light_buttons()
         x0, y0 = b["light"].x() - LIGHT_BUTTON - 4, b["light"].y() - LIGHT_BUTTON - 4
-        self._raster_at(p, QRectF(x0, y0, 2 * LIGHT_BUTTON + 8, b["sun"].y() - y0 + LIGHT_BUTTON + 4),
+        self._raster_at(p, QRectF(x0, y0, 2 * LIGHT_BUTTON + 8, b["fog"].y() - y0 + LIGHT_BUTTON + 4),
                         self._paint_light_buttons)
         if self.ws.sun_edit:
             c, r = self._sun_disc()

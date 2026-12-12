@@ -147,8 +147,8 @@ def test_esc_cancels_a_gizmo_drag_and_del_waits(h: H):
     p = h.scr([0, 0, 0])
     h.move(QPointF(p))
     QTest.mousePress(h.v, Qt.LeftButton, Qt.NoModifier, p)
-    assert h.v._mode == "transform"
     h.move(QPointF(p) + QPointF(40, 60), Qt.LeftButton)
+    assert h.v._mode == "transform"
     assert h.sc.core.objects[oid].geo is not before
     h.key(Qt.Key_Delete)
     assert h.v.point_selection and h.v._mode == "transform", "Del does nothing in the middle of a drag"
@@ -370,3 +370,109 @@ def test_keys_work_after_a_lost_release(h: H):
     h.move(QPointF(h.scr([0, 0, 0])))
     h.move(QPointF(h.scr([0.5, 0, 0])))
     assert h.v._mode is None
+
+
+def _square_with_stroke(h):
+    """A filled square (y = 0) with a stroke and paint on it -> (object, surface, stroke)."""
+    oid = ka.object(h)
+    sq = [ka.line(h, oid, line(a, b, 9)) for a, b in (([0, 0, 0], [2, 0, 0]), ([2, 0, 0], [2, 0, 2]),
+                                                       ([2, 0, 2], [0, 0, 2]), ([0, 0, 2], [0, 0, 0]))]
+    fid = ka.fill_surface(h, oid, sq)
+    ka.done(h)
+    s = ka.line(h, oid, line([0.5, 0, 1], [1.5, 0, 1], 9), on_surface=fid)
+    ka.done(h)
+    assert h.sc.core.objects[oid].geo.line(s).on_surface[0] == fid
+    return oid, fid, s
+
+
+def _alt_drag(h, delta, alt=True):
+    h.v._free_move = alt
+    target = h.v.transform_target
+    target.translate(np.asarray(delta, float))
+    target.end_rigid()
+    h.v._free_move = False
+    h.v._changed()
+
+
+def test_alt_drag_takes_strokes_off_their_surface(h: H):
+    """Felix 09.12.: Alt while dragging a stroke that lies on a surface takes it off the surface - it no longer follows
+    the surface. Without Alt it stays bound."""
+    h.new_scene()
+    oid, fid, s = _square_with_stroke(h)
+    core = h.sc.core
+    h.edit_mode("edge")
+    h.v.edge_selection = [("line", oid, s)]
+    h.v._changed()
+    _alt_drag(h, [0, 0.5, 0], alt=False)
+    assert core.objects[oid].geo.line(s).on_surface is not None, "without Alt it stays on its surface"
+    _alt_drag(h, [0, 0.5, 0])
+    o = core.objects[oid]
+    assert o.geo.line(s).on_surface is None, "Alt: off the surface"
+    assert np.allclose(o.geo.points(o.geo.line(s))[:, 1], 1.0)
+    # the surface moves now without it
+    h.v.edge_selection = []
+    h.edit_mode("face")
+    h.v.selection = [fid]
+    h.v._changed()
+    _alt_drag(h, [0, -0.3, 0], alt=False)
+    o = core.objects[oid]
+    assert np.allclose(o.geo.points(o.geo.line(s))[:, 1], 1.0), "the loose stroke stayed"
+
+
+def test_alt_drag_of_a_surface_leaves_what_lies_on_it(h: H):
+    """Alt while dragging a surface: the lines and the paint on it stay where they are and come loose; without Alt
+    they travel along and stay bound."""
+    h.new_scene()
+    oid, fid, s = _square_with_stroke(h)
+    from sketch_machine.core import painting
+    o = h.sc.core.objects[oid]
+    h.sc.core.write(oid, paint=o.paint + (painting.paint_stroke(o, h.sc.core.new_id(), line([0.4, 0, 0.4], [1.6, 0, 0.4], 9),
+                                                                0.03, fid=fid, data={"style": "brush", "seq": 1}),))
+    ka.done(h)
+    core = h.sc.core
+    bound = lambda: [st for st in core.objects[oid].paint if st.on_surface is not None]
+    h.edit_mode("face")
+    h.v.selection = [fid]
+    h.v._changed()
+    _alt_drag(h, [0, 0.5, 0], alt=False)
+    o = core.objects[oid]
+    assert o.geo.line(s).on_surface is not None and np.allclose(o.geo.points(o.geo.line(s))[:, 1], 0.5)
+    n_bound = len(bound())
+    assert n_bound == 1 and np.allclose(core.objects[oid].stroke_points(core.objects[oid].paint[0])[:, 1], 0.5),         "without Alt the paint travels along"
+    _alt_drag(h, [0, 0.5, 0])
+    o = core.objects[oid]
+    assert o.geo.line(s).on_surface is None and np.allclose(o.geo.points(o.geo.line(s))[:, 1], 0.5), "line stayed, loose"
+    border = [ln for ln in o.geo.lines if ln.id != s]
+    assert all(np.allclose(o.geo.points(ln)[:, 1], 1.0) for ln in border), "the surface moved"
+    assert not bound() and len(o.paint) >= n_bound
+    ys = [o.stroke_points(st)[:, 1].round(3).tolist() for st in o.paint]
+    assert all(np.allclose(y, 0.5) for y in ys), f"paint stayed (bound before: {n_bound}): {ys}"
+
+
+def test_a_new_surface_is_not_drawn_on_until_clicked(h: H):
+    """Felix 09.12.: a lawn made from lines on the ground plane, then a house layout drawn on the ground plane: the
+    house lines stay on the plane and do not belong to the lawn - only a click on the surface makes it the canvas."""
+    from sketch_machine.core import read
+    h.new_scene()
+    core = h.sc.core
+    ground = next(e for e in read.planes(core) if e.preset and abs(e.normal[1]) > 0.9)
+    h.sc.active_plane, h.sc.active_surface = ground.id, None
+    h.camera([0, 0, 0], 14, [0.2, 1.0, 0.3])
+    lawn = [[-4, 0, -4], [4, 0, -4], [4, 0, 4], [-4, 0, 4], [-4, 0, -4]]
+    for a, b in zip(lawn[:-1], lawn[1:]):
+        h.stroke_world(np.array([a, b], float))
+    oid = h.sc.active_object
+    h.edit_mode("edge")
+    h.v.edge_selection = [("line", oid, ln.id) for ln in core.objects[oid].geo.lines]
+    h.v._changed()
+    h.key(Qt.Key_F)
+    fl = core.objects[oid].surfaces[0]
+    assert h.sc.active_surface is None and h.v._draw_target() == ground.id, "the new surface is no canvas by itself"
+    h.draw_mode()
+    house = [[-1, 0, -1], [1, 0, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1]]
+    for a, b in zip(house[:-1], house[1:]):
+        h.stroke_world(np.array([a, b], float))
+    o = core.objects[oid]
+    assert len(o.geo.lines) == 8
+    assert all(ln.on_surface is None for ln in o.geo.lines), "no house line hangs on the lawn"
+    assert len(o.geo.lines.inputs(fl)[2]) == 4, "the lawn depends only on its border"

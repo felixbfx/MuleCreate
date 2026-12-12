@@ -3,6 +3,8 @@ from .common import *  # noqa: F401,F403
 from .. import keymap
 from ..i18n import tr
 from ..core import read, model
+from ..core.shapes import smooth_radius
+from .value_tools import _length_text
 
 
 class DrawingMixin:
@@ -129,18 +131,29 @@ class DrawingMixin:
         self.emit_status()
 
     def set_smooth(self, value):
-        self.smooth = max(0.0, min(1.0, value))
+        """Smooth slider 0 … 1 (0: off): the string has the radius shapes.smooth_radius(value) in WORLD units – the
+        same scale as J in edit mode (1 mm … 10 m, logarithmic), independent of pen size, pen mode and distance."""
+        value = max(0.0, min(1.0, value))
+        changed = value != self.smooth
+        self.smooth = value
+        if changed:
+            self.notify(tr("Smooth: {0}").format(self.smooth_text()))
+
+    def smooth_world(self):
+        """Radius of the smoothing string in world units (0: off)."""
+        return smooth_radius(self.smooth) if self.smooth > 0 else 0.0
+
+    def smooth_text(self):
+        """The smoothing radius as a length (mm, cm, m; "0": off) – for the slider and the status line."""
+        return _length_text(self.smooth_world())
 
     def _smooth_radius(self):
-        """String length in pixels: relative to the pen radius (with world units at the depth of the tip)."""
-        if self.smooth <= 0:
+        """String radius in pixels: the world radius (smooth_world) at the depth of the running stroke."""
+        world = self.smooth_world()
+        if world <= 0:
             return 0.0
-        if self.pen_world_mode:
-            depth = (self.current[-1] - self.cam.eye) @ -self.cam.back if self.current else self.cam.dist
-            radius = self.pen_world / self._world_per_px(depth) / 2
-        else:
-            radius = self.pen_px / 2
-        return self.smooth * self.smooth_max_factor * radius
+        depth = (self.current[-1] - self.cam.eye) @ -self.cam.back if self.current else self.cam.dist
+        return float(world / self._world_per_px(depth))
 
     def _pull_tip(self, pos):
         """Trail the tip: only moves once the cursor is farther away than the radius."""

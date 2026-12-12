@@ -237,7 +237,7 @@ def _width_near(geo, lids, p, fallback):
     return best[1] if best is not None else fallback
 
 
-def loft(geo, fid, name, cuts, new_id, wrap=False, projection=None, width=0.02, lengthwise=None):
+def loft(geo, fid, name, cuts, new_id, wrap=False, projection=None, width=0.02, lengthwise=None, goes_on=False):
     """Loft through the cross-sections cuts ([[line id]] in order) -> (geometry, record, text) or
     (None, None, text of the error). As in the old program (create_loft + add_loft_rails + loft_to_patch):
       - Longitudinal lines as real lines: for open ones the two side edges, for closed ones by the rule of extruding
@@ -245,6 +245,8 @@ def loft(geo, fid, name, cuts, new_id, wrap=False, projection=None, width=0.02, 
         kink from KINK_LENGTHWISE or another line; where a cut crosses them, they share a point with it. If a line
         already lies there, it is the longitudinal line. lengthwise: if the longitudinal lines exist already
         (extruding: the connecting lines that meet both cuts in a common point), exactly they are it – no further one.
+        goes_on: the loft continues one that ends at the first cut (straight loft): a closed one takes over only the
+        longitudinal lines arriving there.
       - An open loft (no tube, no ring) becomes a curve surface: border = first cut, side line, last
         cut, other side line; the middle cuts (and further longitudinal lines) lie on it, at their location in the
         loft – they shape it (otherwise the border would stretch like a tent).
@@ -279,10 +281,10 @@ def loft(geo, fid, name, cuts, new_id, wrap=False, projection=None, width=0.02, 
             rails.append((rid, int(np.argmin(d0 if d0.min() <= d1.min() else d1))))
         return _loft_done(geo, fid, name, cuts, rails, g, m, size, closed, wrap, border, data, k_)
     direction = aligned[1 if wrap else -1].mean(axis=0) - aligned[0].mean(axis=0)
-    cols = set(loft_geo.rail_columns(aligned, closed, direction, np.asarray(projection, float) if projection is not None
-                                     else np.array([0.0, 0.0, 1.0])))
+    cols = set() if goes_on and closed else set(loft_geo.rail_columns(
+        aligned, closed, direction, np.asarray(projection, float) if projection is not None else np.array([0.0, 0.0, 1.0])))
     for p, kink, other in node_marks(geo, cuts[0]):
-        if kink >= KINK_LENGTHWISE or other:
+        if other or kink >= KINK_LENGTHWISE and not (goes_on and closed):
             d = np.linalg.norm(ring0 - p, axis=1)
             if d.min() <= 0.02 * max(float(np.linalg.norm(np.ptp(ring0, axis=0))), 1e-9):
                 cols.add(int(np.argmin(d)))

@@ -2,7 +2,7 @@
 
 Short reading: from long multi-agent runs on earlier Mule briefs, with different models and tools. Each line is a failure that happened and what helped against it. Take what fits your way of working.
 
-**The general lesson:** agents rarely fail at *making* a good plan. They fail at *keeping* it over many hours. The artist's words blur, "looks fine" gets reported as done, a named goal disappears, and the builder grades its own work. What held were checks that could not be talked past and that tested the artist's goal, not the paperwork.
+**The general lesson:** agents rarely fail at *making* a good plan. They fail at *keeping* it over many hours. The artist's words blur, "looks fine" gets reported as done, a named goal disappears, and the builder grades its own work. What held were checks that could not be talked past and that tested the artist's goal, not the paperwork. These lessons are for the build: the first message has one check, the artist's answer, and should reach the artist within minutes.
 
 | What went wrong | What helped |
 |---|---|

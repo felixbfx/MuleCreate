@@ -39,6 +39,7 @@ NAMES = {
     "suche_objekt": "object found by searching all lists (object_by_id)",
     "suche_besitzer": "owner of a line found by searching all objects (owner_of)",
     "linien_index": "lines over which the id → line directory was rebuilt",
+    "verdeckung_neu": "coverage (occlusion) maps that were drawn anew",
 }
 
 

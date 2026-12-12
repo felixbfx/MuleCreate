@@ -257,27 +257,68 @@ def test_board_accept(h: H):
 
 
 def test_send_review_toolbar_button(h: H):
-    """Menu "Review" next to Shots: only in Notes mode – and while a review runs in every mode (red, with time)."""
+    """The Review tab right of Shots (05.12.): its own bar on the left, the note board beside the view, the Review menu.
+    A review started anywhere goes into the tab and marks there; outside the tab it records on without marking, the
+    red button shows it in every mode."""
     base, old = _setup(h)
     try:
         h.new_scene()
         h.v.set_notes_mode(True)
         h.pump(0.05)
-        assert h.w.review_item.isVisible(), "visible in Notes mode"
+        assert not h.w.review_item.isVisible() and h.w.notes_mode_action.isChecked(), "Notes is only notes now"
+        h.w.review_tab_action.trigger()
+        h.pump(0.1)
+        assert h.v.ws.review_tab and h.w.review_tab_action.isChecked() and not h.w.notes_mode_action.isChecked()
+        assert h.w.note_dock.isVisible(), "the note board in the tab"
+        assert not h.w.review_item.isVisible() and not h.w.review_send_item.isVisible(),             "nothing runs: no dropdown, no Send Review at the top – the tools are in the rail (05.12.)"
+        assert h.w.round_button.isVisible() and h.w.mark_color_buttons[0][0].isVisible(), "its own bar on the left"
+        assert not h.w.draw_action.isVisible()
+        # the bar looks like the other rails (Felix 05.12.: tiny glyphs, the color dots invisible): drawn icons at the
+        # rail's size, color dots that really show
+        from PySide6.QtCore import Qt
+        for b in [h.w.round_button, h.w.live_button, h.w.mark_rail_button] + [b for b, _ in h.w.mark_color_buttons]:
+            assert b.toolButtonStyle() == Qt.ToolButtonIconOnly and not b.icon().isNull(), b.toolTip()
+            assert b.iconSize().width() >= 24 and b.width() >= 30, (b.toolTip(), b.size())
+        shot = os.environ.get("MULE_RAIL_SHOT")
+        if shot:
+            h.w.rail.grab().save(shot)
+        from PySide6.QtTest import QTest
+        QTest.keyClick(h.v, Qt.Key_Escape)
+        assert h.v.ws.review_tab, "Esc does not leave the Review tab"
         h.v.set_notes_mode(False)
         h.pump(0.05)
-        assert not h.w.review_item.isVisible(), "not while drawing"
+        assert not h.w.review_item.isVisible() and not h.w.round_button.isVisible(), "not while drawing"
         from PySide6.QtCore import QSettings
         QSettings("SketchMachine", "SketchMachine").setValue("whisper_ask_off", True)  # no prompt in the test
         h.w.toggle_review()
         h.pump(0.05)
+        assert h.v.ws.review_tab and h.w.review.marking, "a review started while drawing: into the Review tab, marking"
+        assert h.w.review_item.isVisible() and h.w.review_send_item.isVisible() and not h.w.review_mark_item.isVisible(),             "a Review Round runs: its red button and Send Review at the top, Mark only in the rail"
+        h.v.set_select_mode(True)
+        h.pump(0.05)
+        assert h.w.review.active and not h.w.review.marking, "Edit: records on, no marking"
         assert h.w.review_item.isVisible() and "●" in h.w.review_button.text(), "running: always visible"
+        h.w.review_tab_action.trigger()
+        h.pump(0.05)
+        assert h.w.review.marking and h.w.round_button.isChecked(), "back in the tab: marking"
+        assert "Review-Runde" in h.w.review_button.text(), "the button says which kind runs"
+        h.w._fill_review_menu()
+        from PySide6.QtWidgets import QWidgetAction
+        rows = [a for a in h.w.review_menu.actions() if isinstance(a, QWidgetAction)]
+        assert [a.text() for a in rows][:1] == ["Review-Runde beenden"] and not rows[1].isEnabled(),             "while a round runs, the Live Review cannot start (its recording would be lost)"
+        h.w.live_panel.toggle()
+        assert not h.w.live.active
         h.w.toggle_review()
         h.pump(0.05)
-        assert not h.w.review_item.isVisible() and h.w.review_button.text() == "Review"
+        assert h.w.review_button.text() == "Review" and not h.w.round_button.isChecked()
+        assert h.w.review_send_item.isVisible() and not h.w.review_item.isVisible(),             "a stopped round waits for Send Review; the dropdown is gone"
+        h.w._round_unsent = False  # (as Send Review does, without transcribing in the test)
+        h.w._style_review()
+        assert not h.w.review_send_item.isVisible()
         h.w._fill_review_menu()
         texts = [a.text() for a in h.w.review_menu.actions()]
-        assert h.w.review_action in h.w.review_menu.actions() and any("Review-Ordner" in t for t in texts), texts
+        assert texts[:2] == ["●  Review-Runde starten", "⚡  Live-Review …"] and any("Review-Ordner" in t for t in texts), texts
+        assert all(a.isEnabled() for a in h.w.review_menu.actions()[:2])
     finally:
         _restore(old)
         shutil.rmtree(base, ignore_errors=True)
@@ -516,7 +557,7 @@ def test_mark_tool(h: H):
         session.cursor = lambda: h.v.mapToGlobal(on_line)
         folder = session.start()
         assert session.marking, "Mark is on at the start"
-        h.pump(0.15)
+        h.pump(0.4)  # (the ring follows at once; what lies beneath is looked up once the cursor rests AIM_REST_S)
         aim = h.v.ws.review_aim
         assert aim is not None and aim["hit"], "preview ring hits the line"
         n_curves = len(h.curves())
@@ -546,6 +587,83 @@ def test_mark_tool(h: H):
         assert not session.marking
         marks = [e for e in review.read_log(folder) if e["typ"] == "marke"]
         assert [e["n"] for e in marks] == [1] and marks[0]["curve"] == line.id, marks
+    finally:
+        _restore(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_stroke_and_painted_picture_in_the_review(h: H):
+    """Normal review (05.12.): dragging while marking draws a stroke instead of a mark – it stays on the part until
+    the end, goes into the log with its points and its picture, draws nothing into the scene; a right click opens the
+    picture of the view in a board-like window, Enter adds it, Esc twice throws it away; Ctrl+Z takes both back."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    base, old = _setup(h)
+    try:
+        sc = _scene(h)
+        o, line = _first_line(sc)
+        pts = read.points(o, line)
+        h.frame(np.vstack([pts, [[0, 1, 0]]]))
+        session = review.ReviewSession(h.w)
+        path = [h.scr(q).toPoint() if hasattr(h.scr(q), "toPoint") else h.scr(q) for q in pts]
+        session.cursor = lambda: h.v.mapToGlobal(path[0])
+        folder = session.start()
+        n_curves = len(h.curves())
+        session.set_mark_color(review.MARK_COLORS[2][0])  # the marker pen: blue …
+        session.set_mark_width(4.0)
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QWheelEvent
+        wheel = QWheelEvent(QPointF(path[0]), QPointF(h.v.mapToGlobal(path[0])), QPoint(0, 0), QPoint(0, 240),
+                            Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)
+        QApplication.sendEvent(h.v, wheel)  # … Ctrl+wheel: wider, as with the brush (two notches)
+        assert abs(session.mark_width - 4.0 * 1.15 ** 2) < 0.01, session.mark_width
+        QTest.mousePress(h.v, Qt.LeftButton, Qt.NoModifier, path[0])
+        for q in path[1:]:
+            QTest.mouseMove(h.v, q)
+        QTest.mouseRelease(h.v, Qt.LeftButton, Qt.NoModifier, path[-1])
+        h.pump(0.1)
+        pins = h.v.ws.review_pins
+        assert len(pins) == 1 and pins[0]["n"] == 1 and len(pins[0]["stroke"]) >= 2, "drag: one stroke"
+        assert len(h.curves()) == n_curves, "the stroke draws nothing into the scene"
+        assert pins[0]["color"] == review.MARK_COLORS[2][0] and abs(pins[0]["width"] - session.mark_width) < 1e-6
+        session.set_mark_color(review.MARK_COLOR)
+        board = session.open_sketch(h.v, 0, QPointF(path[1]))
+        h.pump(0.2)
+        assert board is session.sketch_board and board.isVisible()
+        from sketch_machine import note_board
+        assert np.allclose(board.pen_color(), np.array(review.MARK_COLOR) / 255), "the pen of the marker pen"
+        port = board.view.viewport()
+        c = port.rect().center()
+        QTest.mousePress(port, Qt.LeftButton, Qt.NoModifier, c)
+        for k in range(1, 10):
+            QTest.mouseMove(port, c + type(c)(8 * k, 3 * k))
+        QTest.mouseRelease(port, Qt.LeftButton, Qt.NoModifier, c + type(c)(80, 30))
+        QTest.keyClick(board.view, Qt.Key_Return)
+        h.pump(0.2)
+        assert session.sketch_board is None and [p["n"] for p in pins] == [1, 2] and pins[1].get("sketch")
+        board = session.open_sketch(h.v, 0, QPointF(path[1]))
+        h.pump(0.1)
+        QTest.keyClick(board.view, Qt.Key_Escape)
+        QTest.keyClick(board.view, Qt.Key_Escape)
+        h.pump(0.2)
+        assert session.sketch_board is None and len(pins) == 2, "Esc twice: thrown away"
+        marks = [e for e in review.read_log(folder) if e["typ"] == "marke"]
+        assert marks[0].get("strich") and marks[1].get("skizze"), marks
+        assert marks[0]["farbe"] == review.hex_color(review.MARK_COLORS[2][0]) and marks[0]["breite"] > 5, marks[0]
+        for e in marks:
+            assert os.path.isfile(os.path.join(folder, e["bild"])), e
+        from PySide6.QtGui import QImage
+        img = QImage(os.path.join(folder, marks[0]["bild"]))
+        blue = sum(1 for x in range(0, img.width(), 2) for y in range(0, img.height(), 2)
+                   if (c := img.pixelColor(x, y)).blue() > 160 and c.red() < 110 and c.green() < 150)
+        assert blue > 30, "the stroke in the picture in the color of the marker pen"
+        for kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease):
+            QApplication.sendEvent(h.v, QKeyEvent(kind, Qt.Key_Z, Qt.ControlModifier))
+        assert [p["n"] for p in h.v.ws.review_pins] == [1], "Ctrl+Z takes the picture back"
+        session.stop(transcribe=False)
+        assert not h.v.ws.review_pins, "the stroke goes with the review"
     finally:
         _restore(old)
         shutil.rmtree(base, ignore_errors=True)
@@ -931,3 +1049,152 @@ def test_redo_of_a_draft_from_everywhere(h: H):
         server.stop()
         _restore(old)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def _count(img, test):
+    return sum(1 for x in range(0, img.width(), 2) for y in range(0, img.height(), 2) if test(img.pixelColor(x, y)))
+
+
+_BLUE = lambda c: c.blue() > 160 and c.red() < 110 and c.green() < 150
+_RED = lambda c: c.red() > 170 and c.green() < 90 and c.blue() < 90
+
+
+def test_strokes_in_every_picture_and_the_drafts(h: H):
+    """Felix 05.12. (reviews 144927/145916): strokes tell an improvement together – every picture shows all strokes still
+    drawn at its moment (marks, a collected picture after a series and at the end, review_moment, the drafts' board
+    pictures, the arrow on the stroke); review_read lists the collected pictures and what was taken back."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QImage
+    base, old = _setup(h)
+    server = mcp_server.Server(h.w, port=0).start()
+    try:
+        sc = _scene(h)
+        o, line = _first_line(sc)
+        pts = read.points(o, line)
+        h.frame(np.vstack([pts, [[0, 1, 0]]]))
+        session = review.ReviewSession(h.w)
+        session.cursor = lambda: h.v.mapToGlobal(h.scr(pts[0]).toPoint() if hasattr(h.scr(pts[0]), "toPoint") else h.scr(pts[0]))
+        folder = session.start()
+        scr = [QPointF(h.scr(q)) for q in pts]
+        below = [q + QPointF(0, 40) for q in scr]
+        session.set_mark_color(review.MARK_COLORS[2][0])  # blue
+        session.set_mark_width(6.0)
+        h.pump(0.2)
+        assert session.mark_stroke(h.v, 0, scr) == 1
+        t1 = session.elapsed()
+        h.pump(0.3)
+        session.set_mark_color(review.MARK_COLORS[1][0])  # red
+        assert session.mark_stroke(h.v, 0, below) == 2
+        t2 = session.elapsed()
+        pic = lambda n: QImage(os.path.join(folder, f"marke_{n}.jpg"))
+        assert _count(pic(1), _BLUE) > 20 and _count(pic(1), _RED) < 5
+        assert _count(pic(2), _BLUE) > 20 and _count(pic(2), _RED) > 20, "the second picture has the first stroke, too"
+        assert session.mark(h.v, 0, scr[1].toPoint()) == 3
+        assert _count(pic(3), _BLUE) > 20 and _count(pic(3), _RED) > 20, "a mark's picture shows the strokes"
+        session._series_timer.timeout.emit()  # (a pause after the series)
+        raw = review.read_log(folder, raw=True)
+        sets = [e for e in raw if e["typ"] == "sammelbild"]
+        assert len(sets) == 1 and sets[0]["striche"] == [1, 2] and sets[0]["grund"] == "serie", sets
+        assert _count(QImage(os.path.join(folder, sets[0]["bild"])), _RED) > 20
+        assert session.undo_mark() == 3 and session.undo_mark() == 2  # the red stroke taken back
+        h.pump(0.3)
+        t_back = session.elapsed()
+        session.stop(transcribe=False)
+        raw = review.read_log(folder, raw=True)
+        assert [e["n"] for e in review.strokes_at(raw, t2)] == [1, 2] and [e["n"] for e in review.strokes_at(raw, t_back)] == [1]
+        assert len([e for e in raw if e["typ"] == "sammelbild"]) == 1, "nothing new since: no second collected picture"
+        with open(os.path.join(folder, review.TRANSCRIPT), "w", encoding="utf-8") as f:
+            json.dump({"language": "de", "model": "test", "segments": [
+                {"start": 0.0, "end": round(t_back, 2), "text": "Diese Kante soll weiter nach außen."}]}, f)
+        text = _call(h, server, "review_read")["content"][0]["text"]
+        assert "sammel_1.jpg" in text and "1 blue, 2 red" in text, text
+        assert "Taken back" in text and "mark 2" in text and "(stroke, blue)" in text, text
+        import base64
+        moment = lambda t: QImage.fromData(base64.b64decode(
+            _call(h, server, "review_moment", times=[t], detail=True)["content"][1]["data"]))
+        both, after = moment(t2 + 0.05), moment(t_back + 0.05)
+        assert _count(both, _BLUE) > 20 and _count(both, _RED) > 20, "review_moment: the strokes of that moment"
+        assert _count(after, _BLUE) > 20 and _count(after, _RED) < 5, "taken back: gone afterwards"
+        r = _call(h, server, "review_note", mark=1, text="Kante weiter nach außen", title="Kante")
+        assert not r["isError"], r
+        note = _notes(sc)[-1]
+        imgs = [i for i in note.board["items"] if i["kind"] == "image"]
+        assert len(imgs) == 1, "one picture, no clean duplicate"
+        board_pic = QImage.fromData(read.board_image(sc, imgs[0]["file"]))
+        assert _count(board_pic, _BLUE) > 10 and _count(board_pic, _RED) < 5, "the board picture: the stroke of then"
+    finally:
+        server.stop()
+        _restore(old)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_sound_stays_in_step_with_the_log(h: H):
+    """The harbor reviews lost 20–33 s of sound while Mule was busy (each stroke): the sound ran behind the log and
+    sentences landed at the wrong marks. Sound that never arrived comes back as silence – in step with the clock."""
+    import time as _t
+    import wave
+    path = os.path.join(tempfile.mkdtemp(), "ton.wav")
+
+    class _IO:
+        def __init__(self):
+            self.chunks = []
+
+        def readAll(self):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    a = review.AudioWriter.__new__(review.AudioWriter)
+    from PySide6.QtCore import QObject
+    QObject.__init__(a)
+    a.rate, a.channels, a.frames, a.padded = 16000, 1, 0, 0.0
+    a._float = a._int32 = a._uint8 = False
+    a._fh = open(path, "wb")
+    a.wav = wave.open(a._fh, "wb")
+    a.wav.setnchannels(1)
+    a.wav.setsampwidth(2)
+    a.wav.setframerate(16000)
+    a.io = _IO()
+    a._t0 = _t.perf_counter() - 3.0  # three seconds have passed …
+    a.io.chunks.append(b"\x01\x00" * 16000)  # … one second of sound arrives (two were lost)
+    a._read()
+    assert abs(a.frames / 16000 - 3.0) < 0.1 and abs(a.padded - 2.0) < 0.1, (a.frames, a.padded)
+    a._t0 = _t.perf_counter() - a.frames / 16000 - 0.1  # normal: just a little behind – nothing added
+    a.io.chunks.append(b"\x01\x00" * 1600)
+    before = a.padded
+    a._read()
+    assert a.padded == before
+    a.wav.close()
+    a._fh.close()
+    with wave.open(path) as w:
+        assert abs(w.getnframes() / 16000 - a.frames / 16000) < 1e-6
+
+
+def test_review_tab_panels(h: H):
+    """Felix 07.12.: in the Review tab the Live panel is on top (its switches at hand), the note board below it and the
+    outliner a tab beside the note board; back in drawing the outliner is on top again, the note board below it."""
+    from PySide6.QtWidgets import QDockWidget
+    h.new_scene()
+    w = h.w
+    outliner = w.findChild(QDockWidget, "outliner_dock")
+    w.review_tab_action.trigger()
+
+    def settled(ok, seconds=3.0):  # (under load Qt lays the docks out a little later)
+        end = time.monotonic() + seconds
+        while not ok() and time.monotonic() < end:
+            h.pump(0.05)
+        return ok()
+    assert settled(lambda: w.live_dock.isVisible() and w.note_dock.isVisible()
+                   and w.live_dock.geometry().bottom() <= w.note_dock.geometry().top() + 2), "Live on top"
+    assert w.live_dock.isVisible() and w.note_dock.isVisible(), "Live and note board are open"
+    assert outliner in w.tabifiedDockWidgets(w.note_dock), "the outliner is a tab beside the note board"
+    assert w.live_dock.geometry().bottom() <= w.note_dock.geometry().top() + 2, "Live on top, note board below"
+    assert not w.note_dock.visibleRegion().isEmpty(), "the note board's tab is the one in front"
+    w.draw_mode_action.trigger()
+    settled(lambda: not w.tabifiedDockWidgets(outliner) and not w.live_dock.isVisible())
+    assert not w.tabifiedDockWidgets(outliner) and outliner.isVisible(), "the outliner on its own again"
+    assert not w.live_dock.isVisible(), "no live session: the Live panel goes"
+    w.notes_mode_action.trigger()
+    settled(lambda: w.note_dock.isVisible() and outliner.geometry().bottom() <= w.note_dock.geometry().top() + 2)
+    assert w.note_dock.isVisible() and outliner.geometry().bottom() <= w.note_dock.geometry().top() + 2, \
+        "Notes mode: the note board below the outliner as before"
+    w.draw_mode_action.trigger()
+    h.pump(0.1)

@@ -265,7 +265,7 @@ def test_review_round_in_the_dialog(h: H):
     dlg.based_on.setText(base)
     dlg._sync()
     assert "review_02_" in dlg.based_on_info.text()
-    assert not dlg.recipe_row.isEnabled() and "Review" in dlg.recipe_info.text(), "the round keeps its brief's recipe"
+    assert dlg.recipe_row.isEnabled() and "Review" in dlg.recipe_info.text(), "the round keeps its brief's recipe"
     dlg.based_on.setText(os.path.join(root, "empty"))
     assert dlg.round_folder() is None and "brief.json" in dlg.based_on_info.text()
     assert "START_HERE.md" in dlg.prompt.toPlainText() and "GATE STATUS" not in dlg.prompt.toPlainText(), \

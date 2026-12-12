@@ -256,11 +256,67 @@ def _draw(name, p, c):
         path.closeSubpath()
         p.setBrush(c)
         p.drawPath(path)
+    elif name == "review_round":  # Review Round: record dot in a ring
+        p.drawEllipse(QPointF(24, 24), 16, 16)
+        _dot(p, 24, 24, 8.5, c)
+    elif name == "review_live":  # Live Review: lightning bolt
+        p.setBrush(c)
+        _poly(p, [(28, 5), (11, 27), (22, 27), (18, 43), (37, 19), (26, 19)])
+        p.setBrush(Qt.NoBrush)
+    elif name == "load_new":  # Load New Deliveries: arrow down into a tray
+        p.drawLine(QPointF(24, 7), QPointF(24, 30))
+        _poly(p, [(15, 22), (24, 31), (33, 22)], closed=False)
+        _poly(p, [(9, 30), (9, 40), (39, 40), (39, 30)], closed=False)
+    elif name == "watch":  # Watch Live Folder: an open eye
+        eye = QPainterPath(QPointF(6, 24))
+        eye.quadTo(QPointF(24, 6), QPointF(42, 24))
+        eye.quadTo(QPointF(24, 42), QPointF(6, 24))
+        p.drawPath(eye)
+        p.drawEllipse(QPointF(24, 24), 6.5, 6.5)
+        _dot(p, 24, 24, 3, c)
+    elif name == "mark":  # Mark: a pin with a stroke beneath it
+        path = QPainterPath(QPointF(24, 34))
+        path.cubicTo(QPointF(14, 24), QPointF(13, 19), QPointF(13, 17))
+        path.arcTo(QRectF(13, 6, 22, 22), 180, -180)
+        path.cubicTo(QPointF(35, 19), QPointF(34, 24), QPointF(24, 34))
+        p.drawPath(path)
+        _dot(p, 24, 17, 3.6, c)
+        w = QPainterPath(QPointF(8, 42))
+        w.cubicTo(QPointF(16, 37), QPointF(30, 46), QPointF(40, 40))
+        p.drawPath(w)
     elif name == "sun":
         p.drawEllipse(QPointF(24, 24), 8, 8)
         for k in range(8):
             a = k * math.pi / 4
             p.drawLine(QPointF(24 + 13 * math.cos(a), 24 + 13 * math.sin(a)), QPointF(24 + 18 * math.cos(a), 24 + 18 * math.sin(a)))
+    elif name == "paper":  # drawing paper: a sheet with a folded corner
+        sheet = QPainterPath(QPointF(12, 8))
+        sheet.lineTo(QPointF(29, 8))
+        sheet.lineTo(QPointF(36, 15))
+        sheet.lineTo(QPointF(36, 40))
+        sheet.lineTo(QPointF(12, 40))
+        sheet.closeSubpath()
+        p.drawPath(sheet)
+        p.drawPolyline([QPointF(29, 8), QPointF(29, 15), QPointF(36, 15)])
+    elif name == "sky":  # sky: the sun half over the horizon, a soft cloud line above
+        p.drawLine(QPointF(6, 34), QPointF(42, 34))
+        p.drawArc(QRectF(16, 24, 16, 20), 0, 180 * 16)
+        cloud = QPainterPath(QPointF(10, 16))
+        cloud.cubicTo(QPointF(16, 10), QPointF(22, 18), QPointF(28, 13))
+        cloud.cubicTo(QPointF(32, 10), QPointF(36, 14), QPointF(39, 13))
+        p.drawPath(cloud)
+    elif name == "form_render":  # render form of the imports: a solid, shaded cube (three faces, three shades)
+        top, left, right = [(24, 7), (40, 15), (24, 23), (8, 15)], [(8, 15), (24, 23), (24, 41), (8, 33)], \
+            [(24, 23), (40, 15), (40, 33), (24, 41)]
+        for face, alpha in ((top, 230), (left, 150), (right, 80)):
+            p.setBrush(QColor(c.red(), c.green(), c.blue(), alpha))
+            _poly(p, face)
+        p.setBrush(Qt.NoBrush)
+    elif name == "form_proxy":  # proxy form: the same cube as a light stand-in - only its dashed edges
+        p.setPen(QPen(c, 2.4, Qt.DashLine, Qt.RoundCap, Qt.RoundJoin))
+        _poly(p, [(24, 7), (40, 15), (40, 33), (24, 41), (8, 33), (8, 15)])
+        _poly(p, [(8, 15), (24, 23), (40, 15)], closed=False)
+        p.drawLine(QPointF(24, 23), QPointF(24, 41))
     elif name == "moon":
         path = QPainterPath()
         path.addEllipse(QPointF(24, 24), 15, 15)

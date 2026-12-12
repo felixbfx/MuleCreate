@@ -9,15 +9,17 @@ The topic modules live in sketch_machine/render/ (common, strokes, surfaces, mes
 shadow); Renderer is assembled here from their mixins, and every module-level name is re-exported.
 """
 import math
+import os
 
 import moderngl
 import numpy as np
 
-from . import theme
+from . import light as light_mod, sky as sky_mod, theme
 from . import counters, lru
 from .render.common import (  # noqa: F401
     _CALM_OPS, _mat_bytes, _SHARED_MESH_DATA, BLEND_OVER, CALM_FULL, CALM_NONE, CULL_PX, FLAT_FS, FLAT_VS, GL_DEPTH_BUFFER_BIT, GL_MULTISAMPLE, GL_POINT_SPRITE, INFINITE_FS, NOISE,
-    OCCL_LIB, OCCL_VIEW, ortho_matrix, OUTLINE_VS, PAPER_FS, PAPER_LIB, PAPER_VS, PICTURE_FS, PICTURE_UNIT,
+    OCCL_LIB, OCCL_VIEW, ortho_matrix, OUTLINE_VS, PAPER_FS, PAPER_LIB, SKY_FS, PAPER_VS, PICTURE_FS, PICTURE_UNIT,
+    HDRI_FS, HDRI_UNIT,
     PLANE_DEPTH_BIAS, projection_matrix, SHADOW_LIB, SHAPE_COLOR, SHAPE_FLOATS, SHAPE_FMT, SHAPE_POS_LAGE, SURF_COLS,
     SURF_DATA, SURF_ROWS, SURF_UNIT, TRANSFORM_COLS, TRANSFORM_LIB, TRANSFORM_UNIT, view_matrix, WIDTH_FLOATS, WIDTH_FMT)
 from .render.surfaces import (  # noqa: F401
@@ -38,6 +40,7 @@ from .render.meshes import (  # noqa: F401
     MESH_VS, WIRE_DEPTH_BIAS, WIRE_FS, WIRE_VS)
 from .render.meshes import MeshesMixin
 from .render.occlusion import OcclusionMixin
+from .render.part_outline import PartOutlineMixin
 from .render.shadow import ShadowMixin
 from .render.strokes import StrokesMixin
 from .render.surfaces import SurfacesMixin
@@ -48,7 +51,7 @@ def _same_frame(a, b):
     return b is not None and len(a[0]) == len(b[0]) and all(x is y for x, y in zip(a[0], b[0])) and a[1] == b[1]
 
 
-class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowMixin):
+class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowMixin, PartOutlineMixin):
     MSAA_SAMPLES = 8
 
     def __init__(self, ctx, gl):
@@ -88,11 +91,13 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._block_memo = None  # (input list, list with block entry) - same list when rotating
         self._occl = None  # (fbo, coverage texture, size, depth buffer)
         self._occl_on = False
+        self._occl_key = None  # what the coverage map was made of (_occl_frame_key): only on change anew
         self._xray_front = 1.0  # opacity of the frontmost layer (X-Ray < 1)
         self._xray_behind = 0.0  # opacity of hidden things (0 = invisible)
         self._xray_on = False
         self._aid_pass = 1.0  # drawing aids: 0 below the surfaces, 1 above them
         self.pictures = []  # projected images of this frame (pictures.draw_list)
+        self.outlines = {}  # {mesh id: rgba} outlined parts of this frame (live review: their state)
         self._picture_textures = {}
         self.picture_prog = ctx.program(vertex_shader=FLAT_VS, fragment_shader=PICTURE_FS.replace("%OCCL%", OCCL_LIB))
         self._occl_dense_on = True  # check the opacity of the frontmost layer (off while it is being created)
@@ -116,6 +121,11 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._stroke_geo_rev = 0
         self.paper_prog = ctx.program(vertex_shader=PAPER_VS, fragment_shader=PAPER_FS)
         self._paper_vao = ctx.vertex_array(self.paper_prog, [])
+        self.sky_prog = ctx.program(vertex_shader=PAPER_VS, fragment_shader=SKY_FS)
+        self._sky_vao = ctx.vertex_array(self.sky_prog, [])
+        self.hdri_prog = ctx.program(vertex_shader=PAPER_VS, fragment_shader=HDRI_FS)
+        self._hdri_vao = ctx.vertex_array(self.hdri_prog, [])
+        self._hdri_tex = None  # ((path, mtime), texture) of the HDRI background - released when no HDRI is shown
         self.cap_prog = ctx.program(vertex_shader=CAP_VS, fragment_shader=CAP_FS)
         self._surface_buf = None  # (vbo, vao, capacity)
         self._slot_buf = None  # (vbo, capacity, regions per surface): number of the surface per corner
@@ -276,6 +286,8 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         self._draw_pictures(vp)
         self._draw_lines(vp, [(o, s["line"], s["emphasis"], s["id"], s.get("transform"))
                               for s in self._surfaces for o in s["outlines"]])
+        # 4b. Outlines around whole parts (live review: their state) - around what is visible of them
+        self._draw_part_outlines(min_px)
         # 5. Painting: in painting order (depth = order, the newest lies on top), then the strokes on top
         # (depth only among themselves: round ends not blended twice)
         ctx.enable_only(moderngl.DEPTH_TEST | moderngl.BLEND)
@@ -361,7 +373,8 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
                         float(p.size_u), float(p.size_v), tuple(map(float, fill)), tuple(map(float, line)), int(em))
                        for p, fill, line, em in planes)
             vals = (size, vp.astype("f8").tobytes(), float(focal), float(min_px), float(opacity), xray, wire, flip_key,
-                    light, np.asarray(light_eye, float).tobytes(), float(self.material_scale), pics, pl, repr(infinite))
+                    light, np.asarray(light_eye, float).tobytes(), float(self.material_scale), pics, pl, repr(infinite),
+                    repr(self.fog), repr(self.hdri_back), self._hdri_stamp(), theme.sky, repr(self.sky_sun) if theme.sky else None, theme.COLOR_VIEW)
         except Exception:  # noqa: BLE001 - something that cannot be compared: always a whole image
             return None
         refs = (strokes, surfaces, meshes, self.transforms, *(d for _a, d, _m, _c, _o in (self.pictures or ())))
@@ -398,6 +411,11 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         (rotates with the view like a sky), plus slightly darker corners."""
         ctx = self.ctx
         ctx.enable_only(moderngl.NOTHING)
+        if self.hdri_back and self._draw_hdri(size, cam, view_tan):
+            return
+        self._release_hdri()
+        if theme.sky:
+            return self._draw_sky(size, cam, view_tan)
         prog = self.paper_prog
         prog["paper"].value = theme.rgb(theme.PAPER)
         prog["size"].value = (float(size[0]), float(size[1]))
@@ -408,7 +426,73 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         prog["cam_up"].value = tuple(float(x) for x in cam.up)
         prog["cam_back"].value = tuple(float(x) for x in cam.back)
         prog["view_tan"].value = float(view_tan)
+        self._fog_uniforms(prog)
         self._paper_vao.render(moderngl.TRIANGLES, vertices=3)
+
+    sky_sun = None  # (azimuth, elevation) of the scene's sun for the sky mode - set by the viewport
+
+    hdri_back = None  # (path, rotation, scale, exposure) - the HDRI as background (realistic look) - set by the viewport
+
+    def _hdri_stamp(self):
+        """(path, mtime) of the HDRI background - a changed file is another background; None: none or missing."""
+        if not self.hdri_back:
+            return None
+        try:
+            return self.hdri_back[0], os.path.getmtime(self.hdri_back[0])
+        except OSError:
+            return None
+
+    def _release_hdri(self):
+        if self._hdri_tex is not None:
+            self._hdri_tex[1].release()
+            self._hdri_tex = None
+
+    def _draw_hdri(self, size, cam, view_tan):
+        """The scene's HDRI as background (look.py, hdri.py): equirect around the camera, exposure and ACES like the
+        lit meshes. False if it cannot be read (then the background without it)."""
+        from . import hdri as hdri_mod
+        path, rotation, scale, exposure = self.hdri_back
+        stamp = self._hdri_stamp()
+        if stamp is None:
+            return False
+        if self._hdri_tex is None or self._hdri_tex[0] != stamp:
+            got = hdri_mod.load(path, rotation)
+            if got is None:
+                return False
+            img = got[1]
+            self._release_hdri()
+            tex = self.ctx.texture((img.shape[1], img.shape[0]), 3, img.tobytes(), dtype="f2")
+            tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            tex.repeat_x, tex.repeat_y = True, False
+            self._hdri_tex = (stamp, tex)
+        prog = self.hdri_prog
+        self._hdri_tex[1].use(location=HDRI_UNIT)
+        prog["hdri"].value = HDRI_UNIT
+        prog["hdri_rot"].value = math.radians(rotation)
+        prog["hdri_gain"].value = float(scale * exposure)
+        prog["size"].value = (float(size[0]), float(size[1]))
+        prog["cam_right"].value = tuple(float(x) for x in cam.right)
+        prog["cam_up"].value = tuple(float(x) for x in cam.up)
+        prog["cam_back"].value = tuple(float(x) for x in cam.back)
+        prog["view_tan"].value = float(view_tan)
+        self._fog_uniforms(prog)
+        self._hdri_vao.render(moderngl.TRIANGLES, vertices=3)
+        return True
+
+    def _draw_sky(self, size, cam, view_tan):
+        """Sky mode: the sky of the scene's sun as background (sky.py, SKY_FS)."""
+        prog = self.sky_prog
+        c = sky_mod.colors(self.sky_sun or light_mod.SUN_DEFAULT)
+        for name in ("zenith", "horizon", "toward", "ground", "sun", "glow", "disc"):
+            prog["sky_" + name].value = tuple(float(x) for x in c[name])
+        prog["size"].value = (float(size[0]), float(size[1]))
+        prog["grain"].value = theme.PAPER_GRAIN
+        prog["cam_right"].value = tuple(float(x) for x in cam.right)
+        prog["cam_up"].value = tuple(float(x) for x in cam.up)
+        prog["cam_back"].value = tuple(float(x) for x in cam.back)
+        prog["view_tan"].value = float(view_tan)
+        self._fog_uniforms(prog)
+        self._sky_vao.render(moderngl.TRIANGLES, vertices=3)
 
     # --- transform table -------------------------------------------------------------------------------------------
     transforms = None  # {key of an object: 3x4 matrix local -> world (float32)} for this frame - set by the viewport
@@ -514,9 +598,28 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
             if name in prog:
                 prog[name].write(pad([p[idx] for p in planes], k).tobytes())
 
+    fog = None  # atmosphere.uniforms(...) for this frame or None (no haze) - set by the viewport
+
+    def _fog_uniforms(self, prog):
+        """The haze to a program that draws visible colour (FOG_LIB) - only what it uses; fog_a.x = 0: none."""
+        if "fog_a" not in prog:
+            return
+        f = self.fog
+        prog["fog_a"].value = tuple(f["a"]) if f else (0.0, 0.0, 0.0, 0.0)
+        if not f:
+            return
+        eye, back, ortho = self._view
+        for name, value in (("fog_b", tuple(f["b"])), ("fog_glow", tuple(f["glow"])), ("fog_sun", tuple(f["sun"])),
+                            ("fog_eye", tuple(float(x) for x in eye)), ("fog_back", tuple(float(x) for x in back)),
+                            ("fog_ortho", 1.0 if ortho else 0.0)):
+            if name in prog:
+                prog[name].value = value
+
     def _light_uniforms(self, prog, surface=False):
         """Pass light mode and view direction to a program (lines, stroke ends or surfaces) - only what
         the program also uses."""
+        self._fog_uniforms(prog)
+
         def put(name, value):
             if name in prog:
                 prog[name].value = value
@@ -541,6 +644,16 @@ class Renderer(StrokesMixin, SurfacesMixin, MeshesMixin, OcclusionMixin, ShadowM
         put("bands", float(light.get("bands", 0)) if light else 0.0)
         put("edge_gain", LIGHT_EDGE_GAIN)
         put("shadow_lift", getattr(self, "_shadow_lift", 0.02))
+        if "shadow_haze" in prog:  # (the haze column above each point towards the sun - atmosphere.shadow_haze)
+            from . import atmosphere
+            sun_y = float(light["dir"][1]) if light else 1.0
+            put("shadow_haze", atmosphere.shadow_haze(self.fog["a"], sun_y) if self.fog else (0.0, 0.0, 0.0))
+        real = light.get("real") if light else None  # realistic look (look.py)
+        put("look_real", 1.0 if real else 0.0)
+        if real:
+            put("look_exposure", float(real["exposure"]))
+            for k in ("sun", "zen", "hor", "ground"):
+                put("look_" + k, tuple(float(x) for x in real[k]))
         if shadow and "shadow_map" in prog:
             self._shadow[1].use(location=SHADOW_UNIT)
             prog["shadow_map"].value = SHADOW_UNIT

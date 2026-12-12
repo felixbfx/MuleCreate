@@ -6,7 +6,7 @@ import numpy as np
 from .. import theme
 from .. import counters, lru
 from ..components import SHARP_FROM_DEG as CREASE_FROM_DEG, SHARP_FULL_DEG as CREASE_FULL_DEG
-from .common import NOISE, OCCL_LIB, OCCL_VIEW, PAPER_LIB, SHADOW_LIB, SURF_DATA, TRANSFORM_LIB
+from .common import FOG_LIB, NOISE, OCCL_LIB, OCCL_VIEW, PAPER_LIB, SHADOW_LIB, SURF_DATA, TRANSFORM_LIB
 
 
 SURFACE_VS = """
@@ -211,7 +211,7 @@ in vec3 v_world;
 in vec3 v_normal;
 in vec3 v_calm;
 out vec4 f_color;
-""" + SURF_DATA + NOISE + PAPER_LIB + MATERIAL_LIB + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + """
+""" + SURF_DATA + NOISE + PAPER_LIB + MATERIAL_LIB + SHADOW_LIB + OCCL_VIEW + OCCL_LIB + FOG_LIB + """
 void load_surface() {
     vec4 a = surf(v_slot, 0), b = surf(v_slot, 1), c = surf(v_slot, 2), d = surf(v_slot, 4), e = surf(v_slot, 5);
     tint = a.rgb; material = int(a.a + 0.5);
@@ -267,7 +267,7 @@ void main() {
     c = mix(c, state.rgb, state.a);
     vec3 lw = vec3(0.2126, 0.7152, 0.0722);
     c = mix(c, vec3(dot(c, lw)), mono);
-    f_color = vec4(c, (front ? front_alpha : vis) * opacity);
+    f_color = vec4(fogged(c, v_world), (front ? front_alpha : vis) * opacity);
 }
 """
 

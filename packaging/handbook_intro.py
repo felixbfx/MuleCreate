@@ -21,7 +21,7 @@ EXAMPLE_URL = "https://github.com/felixbfx/MuleCreate/releases/download/v0.99.25
 EXAMPLE = (f"Example scene to open: [Example_Alpaca_Monowheel.zip]({EXAMPLE_URL}) – sketch and finished model "
            "(USD, with and without cargo) in one scene; unzip, keep the folder together, open Alpaca_Monowheel.mule. "
            "CC BY 4.0.")
-ASK_AI = ("Any question about Mule: give the file AI_HANDBOOK.md to your AI (Claude, ChatGPT, Codex …) and ask it – "
+ASK_AI = ("Any question about Mule: give the file AI_HANDBOOK.md to your AI assistant and ask it – "
           "it describes every function, shortcut and workflow.")
 
 

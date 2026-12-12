@@ -53,6 +53,22 @@ def _open_scene(h: H, name, program=False):
     return h.sc
 
 
+def _without_new_buttons(h, ref, img):
+    """img with the buttons that came after the old program (atmosphere, v0.99.343) taken from ref: the comparison is about
+    the scene, not the controls."""
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QPainter
+    from sketch_machine.vp.common import LIGHT_BUTTON
+    c = h.v._light_buttons()["fog"]
+    r = int(LIGHT_BUTTON + 3)
+    box = QRect(int(c.x()) - r, int(c.y()) - r, 2 * r, 2 * r)
+    out = img.copy()
+    p = QPainter(out)
+    p.drawImage(box, ref, box)
+    p.end()
+    return out
+
+
 def test_a_image_how_so_far(h: H):
     """Every test scene: the same image as with the old program."""
     notes, bad = [], []
@@ -62,7 +78,8 @@ def test_a_image_how_so_far(h: H):
         assert isinstance(sc, Session) and isinstance(sc.core, model.Scene)
         assert not read.without_shape(sc.core) and not sc.report.get("missing"), f"{name}: {read.without_shape(sc.core)} {sc.report}"
         img = h.save_image(f"betrachter_{name}.png")
-        n = h.diff(QImage(os.path.join(BASELINE, f"betrachter_{name}.png")), img)
+        ref = QImage(os.path.join(BASELINE, f"betrachter_{name}.png"))
+        n = h.diff(ref, _without_new_buttons(h, ref, img))
         notes.append(f"{name} {n}")
         if n < 0 or n > PAINTING.get(name, TOLERANCE):
             bad.append(f"{name} ({n})")

@@ -115,7 +115,6 @@ def test_gizmo_jumps_to_the_inserted_point(h: H):
     ks = ka.Ref(h, oid, lid).node()
     h.v._apply_selection((), (), "replace", pts=[("pt", oid, lid, ks[-1])])
     first = h.v.transform_target.pivot().copy()
-    h.v._insert_point(h.scr([1.0, 0.0, 0.0]))
-    h.v._changed()
+    h.click(h.scr([1.0, 0.0, 0.0]), Qt.ControlModifier)
     new = h.v.transform_target.pivot()
     assert np.linalg.norm(new - np.array([1.0, 0, 0])) < 0.2, f"gizmo at {new}, not at the new point (before {first})"

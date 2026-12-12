@@ -47,7 +47,7 @@ The manual inside the program (**F1**) explains everything in more detail; every
 `AI_HANDBOOK.md` – written for AI assistants: give it to your AI and ask your question.
 
 **Drawing.** Draw on the active plane with the left mouse button. Camera: Alt (or Space) + left / middle / right
-mouse button; the **mouse wheel zooms** (moving the active plane with the wheel is an option under Preferences →
+mouse button; the **mouse wheel zooms** to the cursor (moving the active plane with the wheel is an option under Preferences →
 Input & Navigation; otherwise `[` `]` or Shift + wheel move it). Holding still at the end of a stroke makes a
 straight line or a recognised shape (circle, rectangle …). **X / Y / Z** picks the side, ground or front plane, **Space + N**
 creates a new plane from the camera view, **Q** draws freely without a plane. In **Edit** mode move, rotate and
@@ -81,20 +81,49 @@ first round the AI asks about whatever the notes leave open; the dialog shows ho
 (fold-out list). The earlier package with rules, roles and hooks is still there as "Mule Legacy" under Brief
 recipe.
 
-**Review mode.** Walk through the scene and talk your feedback, like in a review session.
-- **Brief → Start Review** (or the Review button) starts the recording (Stop review or Send Review ends it). Mule
+**Look pictures first, then 3D.** Export with the brief recipe **Mule Image** and work on the pictures; your picks go
+into `image/approved/`. Then export again: under **Builds on** choose that brief, under **Brief recipe** choose Mule
+Default. The brief changes its type in the same folder, your pictures stay and the new brief names the approved ones.
+Start a new chat there. Without another recipe, **Builds on** is feedback for the running chat.
+
+**Two ways to review.** Both start from the **Review** tab (far right, after Shots: ● and ⚡ in the left rail, the note
+board under the Outliner) or the Brief menu. While one runs, a red button at the top shows it in every mode; **Send
+Review** appears only for a Review Round.
+The **marker pen** has colour dots in the rail and its width like the brush (Ctrl+wheel or Ctrl + right drag).
+- **Review Round – the daily with your supervisor.** Walk through everything, talk it through, send it once. Your AI
+  assistant turns it into notes, then the build goes on its own. For the first brief and for big changes that belong
+  together.
+- **Live Review – the live session.** Agents build, you watch. Every click and sentence goes to them at once, like a
+  screenshot in the chat. For small corrections while it is built.
+
+**Review Round.** Walk through the scene and talk your feedback, like in a review session.
+- **Brief → Start Review Round** (or the Review button) starts the recording (Stop review or Send Review ends it). Mule
   records the microphone and remembers camera, cursor and selection (no video).
 - During the review the **Mark** tool is on (button next to “Review”): every click in the view sets a marker at
   exactly that spot, a click on a picture on a board remembers that picture (“the tank should look like this”) –
-  the AI then puts it on the note of that part. Navigate with Alt or Space as always; **Ctrl + Z** removes the last
-  marker. Button off: keep working normally, the recording goes on. Saying “here” or “there” while the cursor rests
-  also counts as pointing.
+  the AI then puts it on the note of that part. **Drag** to draw a stroke over a part instead, **right click** to paint
+  on a picture of the view (like on a board; Enter adds it, Esc throws it away). Navigate with Alt or Space as
+  always; **Ctrl + Z** removes the last marker. Button off: keep working normally, the recording goes on. Saying
+  “here” or “there” while the cursor rests also counts as pointing.
 - **Send Review** (button next to “Review”) stops the recording, writes the transcript and puts a sentence on the
   clipboard. Tell your AI assistant in the chat “the review is ready”: it creates draft notes in the open scene
   (dashed).
   Every draft shows your original sentence, **▶ Listen** plays the moment, **✓ Accept** turns it into a normal
   note. Nothing is saved until you save.
 - The transcript needs Whisper (see below). Without Whisper the review is recorded but not transcribed.
+
+**Live Review** (prototype). **Review → Live Review …**, choose a folder (suggestion: `<scene>_live` beside the scene,
+keep using the same one for the project). A sentence for your agent is on the clipboard: paste it into its chat. The
+agent delivers each part as a USD file into that folder; it appears in Mule within seconds. Click, drag or right click
+on a part and talk, **Enter** sends it straight to the agent, one message per part. The Live panel lists the parts with
+version and state, outlined in the colour of their state. If the scene has a brief, Mule uses the `live/` folder in its
+work folder by itself (every brief export makes it). **Stop Live Review** stops listening; while messages are still
+open Mule keeps loading what the agents deliver and ends by itself when all are answered. Every delivery pops up in
+green in the view and stays on the right of the status bar. Starting it again on the same folder brings everything back.
+**Load New Deliveries** (Brief menu or the Review tab) brings in what arrived meanwhile without starting a Live Review.
+A scene without a live folder yet asks for it once and then remembers it; **Load From …** (or right click on the button)
+picks another one. **Watch Live Folder** (the eye in the Review tab) keeps doing this while the scene is open, until
+you switch it off – to watch the agents build without a review.
 
 **AI connection (MCP).** While Mule is running it offers an MCP server on this computer:
 `http://127.0.0.1:8770/mcp` (local only, no login). Through it the AI sees the open scene, can render pictures
@@ -139,6 +168,13 @@ new package into a new folder and start it there – your scenes and preferences
 
 The request says nothing about you or your scenes (GitHub sees your internet address, as with any web page). Switch it
 off under Edit → Preferences… → System → **Look for updates at startup**; Help → **Check for Updates …** asks by hand.
+
+## A Mule project
+
+**File → New Mule Project…** lays out a project folder: `01_references`, `02_recordings`, `03_assets`, `04_mule` (your
+scenes), `05_built` (brief and work folder of each scene), `06_output`. Then it saves the open scene into `04_mule`.
+From then on the Sketch Brief goes to `05_built/<project>_brief` and the Live Review uses
+`05_built/work_<project>/live` without asking – one brief and work folder for all scenes of the project. It also works on a folder that already has content: only the missing folders are added.
 
 ## Where Mule keeps its files
 

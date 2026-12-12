@@ -54,7 +54,7 @@ def test_paint_strokes_not_selectable_and_without_points(h: H):
 
 def test_double_click_on_plane_selects_paint(h: H):
     paint = _paint_cross(h)
-    h.edit_mode("edge")
+    h.edit_mode("face")  # (points and edges: the inside of a plane is empty space)
     h.v.set_planes_visible(True)
     h.v.select_loop(h.scrf([2.5, 0, 2.0]), "replace")
     from sketch_machine.core import read

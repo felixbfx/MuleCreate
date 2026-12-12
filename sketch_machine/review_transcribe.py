@@ -64,6 +64,40 @@ def transcribe(audio, name, language):
     return list(segs), info
 
 
+def serve(name="large-v3-turbo"):
+    """Live review (live.py): keeps the model loaded. One JSON object per line on stdin ({"wav", "language"}), one per line
+    on stdout: first {"ready": device}, then {"segments", "language"} or {"error"} per job."""
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    os.dup2(2, 1)  # (whatever a library prints does not land between the answers)
+
+    def say(x):
+        out.write(json.dumps(x, ensure_ascii=False) + "\n")
+        out.flush()
+    from faster_whisper import WhisperModel
+    _cuda_paths()
+    device = "cuda"
+    try:
+        model = WhisperModel(name, device=device, compute_type="float16")
+        list(model.transcribe(np.zeros(RATE, np.float32), beam_size=1)[0])  # (a missing library shows only here)
+    except Exception as exc:
+        print(f"GPU not usable ({exc}) - computing on the CPU", file=sys.stderr)
+        device = "cpu"
+        model = WhisperModel(name, device=device, compute_type="int8")
+    say({"ready": device})
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        try:
+            job = json.loads(line)
+            audio = load_wav(job["wav"])
+            segs, info = model.transcribe(audio, language=job.get("language") or None, word_timestamps=True,
+                                          vad_filter=True, beam_size=5, condition_on_previous_text=False)
+            say({"language": info.language, "segments": [{"start": round(s.start, 2), "end": round(s.end, 2),
+                                                          "text": s.text.strip()} for s in segs]})
+        except Exception as exc:
+            say({"error": str(exc)[-300:]})
+
+
 def main(folder, name="large-v3-turbo", language=None):
     busy = os.path.join(folder, "transkript.laeuft")  # Mule and the MCP server do not start twice
     open(busy, "w").close()
@@ -95,6 +129,9 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(2)
+    if sys.argv[1] == "--serve":
+        serve(*sys.argv[2:3])
+        sys.exit(0)
     try:
         main(sys.argv[1], *(sys.argv[2:4]))
     except Exception:

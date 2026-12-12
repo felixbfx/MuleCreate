@@ -18,7 +18,7 @@ PARTS = (("recipes", "brief recipes – your own and imported ones"),
          ("bible", "your copy of the workflow bible"),
          ("mule.log", "log of the last start"),
          (".mcp.json", "your own MCP entries for brief folders"),
-         (".codex", "your own MCP entries for Codex"))
+         (".codex", "your own MCP entries for the AI assistant"))
 
 
 def size(path):

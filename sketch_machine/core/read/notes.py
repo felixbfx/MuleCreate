@@ -209,8 +209,13 @@ def part_points(core, id):
         mesh = surfaces.net_world(o, fl) if surfaces.has_shape(o, fl) else None
         return None if mesh is None else np.asarray(mesh[0], float)
     if o.kind == "mesh":
-        corners_ = meshes.mesh_net(o).vertices
-        return o.transform.world(corners_.astype(float)) if len(corners_) else None
+        net = meshes.mesh_net(o)
+        corners_ = net.vertices.astype(float)
+        if net.scatter is not None and net.scatter.instance_count:  # its copies: the middle of each (at most 5000)
+            sc = net.scatter
+            k = slice(None, None, max(1, sc.instance_count // 5000))
+            corners_ = np.vstack([corners_.reshape(-1, 3), (sc.lo[k] + sc.hi[k]) / 2])
+        return o.transform.world(corners_) if len(corners_) else None
     if o.kind == "lines":
         pts = [p for t in lines.parts(o) for p in [lines.points(o, t)] if p is not None and len(p)]
         return np.vstack(pts) if pts else None

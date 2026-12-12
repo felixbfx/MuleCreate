@@ -95,13 +95,17 @@ spätere Weiterverarbeitung in Houdini.</p>""" + \
         ("<b>Notizen</b>: Überschriften und Bretter im Raum", "{k:mode.notes}"),
     ]) + \
     _section("Kamera", "", [
-        ("Drehen · Schieben · Zoomen (das Mausrad zoomt auch)", "[Alt]/[Space] + [LMB] · [MMB] · [RMB]"),
+        ("Drehen · Schieben · Zoomen zum Mauszeiger (das Mausrad zoomt auch)", "[Alt]/[Space] + [LMB] · [MMB] · [RMB]"),
         ("Perspektive · Top · Front · Right", "{k:view.perspective} … {k:view.right}"),
-        ("Auswahl fokussieren · Home", "{k:view.focus} · {k:view.home}"),
+        ("Gerade auf die Auswahl schauen (danach {k:view.new_plane}: Ebene genau dort)", "{k:view.selection}"),
+        ("Auswahl (auch Punkte und Kanten) fokussieren · Home", "{k:view.focus} · {k:view.home}"),
         ("Viewport maximieren · teilen", "{k:view.maximize} · Rechtsklick → Split"),
+        ("Objektiv: 24 bis 135 mm oder eigene Brennweite – der Ausschnitt bleibt, nur die Perspektive ändert sich",
+         "Ansicht → Kamera → Objektiv"),
     ]) + \
     _section("Datei", "", [
         ("Speichern · Öffnen · Neu", "{k:file.save} · {k:file.open} · {k:file.new}"),
+        ("Neues Mule-Projekt: legt einen Projektordner an (Referenzen, Aufnahmen, Assets, 04_mule, 05_built, Ausgabe) und speichert die Szene hinein – Brief- und Live-Ordner findet Mule dann ohne Nachfragen", "Datei → Neues Mule-Projekt …"),
         ("Geometrie importieren (USD: Hierarchie wie in Solaris) · Sketch Brief exportieren", "{k:file.import} · {k:brief.export}"),
         ("Referenzobjekt einfügen (Größenvergleich): Mensch 1,80 m, Auto, Einfamilienhaus", "Objekt → Hinzufügen"),
         ("Brief-Auftrag beim Export: Auftrag in einem Satz, Hinweise, nur besprechen, Look-Vorstufe (den Rest klärt "
@@ -112,9 +116,9 @@ spätere Weiterverarbeitung in Houdini.</p>""" + \
         ("Brief mit der KI besprechen: Autoprompt nach dem Export in der Zwischenablage, dein KI-Assistent sieht die "
          "Szene (MCP)", "Haken im Brief-Dialog"),
         ("Bau-Brief (Mule Default): START_HERE.md, kurzer Vertrag CONTRACT.md, Lehren, project.md, Arbeitsordner "
-         "work_<Name> daneben – keine Hooks; jeder Agent (Claude Code, Codex, Gemini) findet den Vertrag selbst",
+         "work_<Name> daneben – keine Hooks; jeder KI-Assistent findet den Vertrag selbst",
          "START_HERE.md"),
-        ("Mule Legacy: Arbeitsweise mit Regeln, Rollen und Hooks – Claude-Code-Sitzung im Brief-Ordner starten; Stufe "
+        ("Mule Legacy: Arbeitsweise mit Regeln, Rollen und Hooks – Sitzung des KI-Assistenten im Brief-Ordner starten; Stufe "
          "live ändern", "SET: level=scout|study|final"),
         ("Review-Runde: Feedback für den laufenden Chat – ohne Ordnerwahl nach <Brief>/review_rounds/, nur was sich an "
          "den Notizen geändert hat, keine neuen Regeln; den Satz im selben Chat einfügen", "„Baut auf“ im Brief-Dialog"),
@@ -127,10 +131,21 @@ spätere Weiterverarbeitung in Houdini.</p>""" + \
         ("Arbeitsbereich zurücksetzen: Outliner, Notiz und Leisten wieder an ihrem Platz · geschlossenes Panel "
          "einzeln öffnen", "Menü Fenster"),
         ("Aufnahme: jede Eingabe mit Zeit und Rechendauer mitschreiben, OBS startet auf Wunsch mit", "Hilfe → Sitzung aufnehmen"),
-        ("Review: durch die Szene gehen und Feedback einsprechen – Stimme, Kamera und Cursor werden aufgezeichnet, "
-         "dein KI-Assistent macht daraus Entwurfs-Notizen", "Menü Brief"),
+        ("Review-Runde – das Daily mit dem Supervisor: durchgehen, alles im Zusammenhang einsprechen, einmal abschicken; "
+         "dein KI-Assistent macht daraus Entwurfs-Notizen. Für den ersten Brief und große Änderungen", "Tab Review · Menü Brief"),
+        ("Tab Review (ganz rechts): links Review-Runde ● und Live-Review ⚡, Markieren und die Farben des Markierstifts, rechts oben das Live-Panel, darunter das Note-Board und der Outliner als Reiter daneben. Ein roter Punkt zeigt in jedem Modus, dass aufgenommen wird", "Tab Review"),
+        ("Markierstift: Farbe per Punkt in der linken Leiste, Breite wie beim Pinsel; Farbe und Breite gehen mit an die Agenten", "Strg+Mausrad · Strg + rechts ziehen"),
         ("Während des Reviews markieren: Klick in die Ansicht setzt eine Marke, Klick auf ein Bild im Brett merkt sich "
          "das Bild für die Notiz zum Teil", "Werkzeug Markieren · [Strg]+[Z] Marke zurück"),
+        ("Mit Strich oder bemaltem Bild markieren: ziehen zeichnet eine Linie über die Teile (verschwindet mit dem Review), "
+         "Rechtsklick malt wie im Brett in ein Bild der Ansicht", "Werkzeug Markieren · ziehen · Rechtsklick · [Enter] hinzufügen"),
+        ("Live-Review – die Live-Session: Agenten liefern ihre Bauteile als USD, während sie bauen, jedes erscheint sofort. Teil anklicken, "
+         "sprechen, Enter: die Nachricht geht direkt an sie zurück (orange: deine Nachricht, rot: abgeschickt, kurz lila: "
+         "neu, grün: abgenommen – als Umriss um das Teil). Mit Brief nimmt Mule den Ordner live/ im Arbeitsordner von selbst", "Tab Review · Brief → Live-Review …"),
+        ("Nach „Live-Review stoppen“ lädt Mule weiter, was die Agenten noch liefern, bis jede Nachricht beantwortet ist; jede Lieferung meldet sich grün in der Ansicht und rechts in der Statusleiste", "Menü Review → Nicht mehr auf die Agenten warten"),
+        ("Neue Lieferungen laden: holt, was inzwischen geliefert wurde, ohne Live-Review zu starten – keine Aufnahme, hört von selbst auf; eine neue Szene fragt einmal nach dem Ordner, Rechtsklick/„Laden aus …“ wählt einen anderen", "Brief → Neue Lieferungen laden · Tab Review"),
+        ("Live-Ordner beobachten: alles Neue kommt von selbst rein, solange die Szene offen ist – ohne Review, bis du es ausschaltest", "Brief → Live-Ordner beobachten · Auge im Tab Review"),
+        ("Größe angleichen: der Sketch gleichmäßig auf die Größe der Lieferung (ein Faktor für alle Richtungen, um den Ursprung) – Mule bietet es einmal an, wenn die ersten Lieferungen da sind", "Brief → Sketch-Größe an Lieferung angleichen … · Live-Panel"),
         ("Review-Entwurf übernehmen bzw. die Stelle anhören (gestrichelte Notiz)", "Brett: ✓ Übernehmen · ▶ Anhören"),
         ("Die Pfeile deines KI-Assistenten folgen Text und Bild, wenn du sie im Brett verschiebst oder skalierst", "Brett"),
         ("Nur Kurven exportieren: USD für 3D-Programme, JSON für Skripte und KI-Chats, Dicke je Punkt", "Datei → Exportieren → Kurven"),
@@ -165,7 +180,9 @@ EDIT = _section("Wählen", "", [
     ("Punkte · Kanten · Flächen", "{k:comp.point} {k:comp.edge} {k:comp.face}"),
     ("Punkte des aktiven Objekts zeigen: Objekt wählen", "Klick auf Linie"),
     ("Ersetzen · dazu · weg", "Klick · [Shift] · [Strg]"),
-    ("Rechteck (Verdecktes nur mit X-Ray)", "Ziehen"),
+    ("Rechteck (Verdecktes nur mit X-Ray)", "Ziehen · auf einem Punkt [Shift]+Ziehen"),
+    ("Punkt verschieben, parallel zum Bildschirm (gewählte gehen mit)", "Punkt ziehen"),
+    ("Abbrechen · Auswahl aufheben (bleibt in Edit)", "[Esc]"),
     ("Zu einem anderen Objekt springen (bearbeiten)", "Doppelklick darauf"),
     ("Loop · Fläche samt Linien (am bearbeiteten Objekt)", "Doppelklick"),
     ("Verbunden: im Objekt · überall · Loop nach Netzfluss", "{k:select.linked} · {k:select.linked_all} · {k:select.loop}"),
@@ -184,11 +201,14 @@ EDIT = _section("Wählen", "", [
     ]) + \
     _section("Punkte und Kanten", "Linien sind verbunden, wenn sie sich einen Punkt teilen (gefüllter Punkt); ein "
              "offener Ring ist ein freies Ende.", [
-                 ("Punkt einfügen", "[Strg]+Klick"),
+                 ("Punkt einfügen · gleich verschieben", "[Strg]+Klick · [Strg]+Ziehen"),
+                 ("Zwei Punkte gerade verbinden (mehrere: die Fläche zwischen ihren Kanten)", "{k:surface.fill}"),
+                 ("Linie durch die gewählten Punkte: weich · gerade", "{k:surface.loft} · {k:surface.loft_straight}"),
                  ("Punkte auf ihrer Linie gleiten lassen", "{k:hold.slide} halten + ziehen"),
+                 ("Durchsicht, um Verdecktes zu wählen", "{k:hold.seethrough} halten"),
                  ("<b>Härte</b> (an/aus): Ecke formen – Punkt: alle Linien knicken, Kante: die Querlinien knicken (Falte)", "{k:value.hardness}"),
                  ("Ganz hart · ganz weich", "{k:value.hard} · {k:value.soft}"),
-                 ("<b>Glätten</b> (an/aus): anklicken, ziehen – voll geglättet ist die Kante gerade", "{k:value.smooth}"),
+                 ("<b>Glätten</b> (an/aus): anklicken, ziehen – Radius in Welt-Einheiten (1 mm–10 m), auf jedem Objekt gleich", "{k:value.smooth}"),
                  ("Auflösen (Form bleibt) · entfernen (glatt neu) · löschen (gerade Brücke)",
                   "{k:edit.delete} · {k:edit.remove} · {k:edit.delete_points}"),
                  ("Ecken abrunden ([F]: rund ↔ Fase)", "{k:surface.bevel}"),
@@ -200,7 +220,7 @@ EDIT = _section("Wählen", "", [
          "{k:edit.copy} · {k:edit.paste}"),
         ("Auswahl in neues Objekt – Flächen, deren Linien alle umziehen, ziehen mit um", "{k:object.to_new_object}"),
         ("Mehrere Linienobjekte zusammenlegen (ihre Flächen stehen danach unter dem einen)", "Objekte wählen, {k:object.to_new_object}"),
-        ("Aufräumen: verschweißen, verbinden, Doppeltes", "Cleanup oben"),
+        ("Aufräumen: verschweißen + zusammenführen · Pfeil: Doppeltes, Mehr", "Aufräumen oben"),
     ]) + \
     _section("Gruppen", "Wie in Cinema 4D: ein Null sammelt Objekte im Outliner und bewegt sie mit.", [
         ("Null aus der Auswahl", "{k:object.null}"),
@@ -226,7 +246,7 @@ EDIT = _section("Wählen", "", [
 SURFACES = _section("Flächen bauen", "Flächen entstehen aus Linien und folgen ihnen; die Linien auf einer Fläche "
                     "formen sie.", [
                         ("Fläche aus gewählten Linien", "{k:surface.fill}"),
-                        ("Loft · ringförmig · Kurvenfläche erzwingen", "{k:surface.loft} · {k:surface.loft_ring} · {k:surface.patch}"),
+                        ("Loft: weich · gerade · ringförmig · Kurvenfläche erzwingen", "{k:surface.loft} · {k:surface.loft_straight} · {k:surface.loft_ring} · {k:surface.patch}"),
                         ("Loft teilen", "{k:surface.split_loft}"),
                         ("Linie von Rand zu Rand: Netzlinie, die Fläche geht genau und rund durch sie", "automatisch"),
                         ("Extrudieren (Achse: [X] [Y] [Z] [N]) – Linie an jedem Punkt ab 5° Knick, ab 15° eigene Wände", "{k:surface.extrude}"),
@@ -236,7 +256,9 @@ SURFACES = _section("Flächen bauen", "Flächen entstehen aus Linien und folgen 
     _section("Aussehen", "Flächen decken wie echte Flächen; ihr Material ist nur Darstellung.", [
         ("Material", "Klick in die Material-Spalte im Outliner"),
         ("Hilfsfläche (eingefroren, nur Gizmo bewegt sie) · Transparenz · Auflösung", "Pfeil vor der Fläche"),
-        ("Material-Maßstab", "Rechtsklick auf X-Ray"),
+        ("Material-Maßstab", "Rechtsklick auf Durchsicht"),
+        ("Licht: gezeichnet oder realistisch (Meshes), Belichtung", "Rechtsklick auf Licht"),
+        ("HDRI als Licht, wahlweise als Hintergrund, drehen", "Rechtsklick auf Licht → HDRI"),
         ("Einfärben · zurück", "Zeichnen: {k:draw.colorize} · {k:draw.colorize_reset}"),
     ])
 
@@ -298,13 +320,17 @@ TIMING = _section("Shots (Prototyp)", "Zeitliche Abläufe zeigen, ohne zu animie
 ])
 
 VIEW = _section("Oben rechts", "", [
+    ("Notizen ein-/ausblenden", "Notizen-Knopf oben rechts"),
     ("Zeichenhilfen (aus: Ergebnis roh, ohne Ebenen und Hilfsflächen)", "Zeichenhilfen-Icon"),
-    ("X-Ray – Meshes mit allen Schichten (Deckkraft: Rechtsklick)", "X-Ray-Icon"),
-    ("Drahtgitter im X-Ray dazuschalten – alle Kanten (Deckkraft: Rechtsklick)", "Kugel-Icon"),
+    ("Durchsicht (X-Ray) – Meshes mit allen Schichten; Rechtsklick: Deckkraft", "Knopf oben rechts"),
+    ("Drahtgitter in der Durchsicht dazuschalten – alle Kanten; Rechtsklick: Deckkraft", "Knopf oben rechts"),
     ("Linien, Farblinien, Malerei, Flächen einzeln ausblenden", "Ein-/Ausblenden-Icon"),
-    ("Farbansicht ↔ Schwarz-Weiß · Color Compress", "Icon · Einstellungen → Viewport"),
-    ("Auflösung aller Flächen (Viewport-Qualität)", "Regler oben (Netz-Icon)"),
-    ("Kreidetafel ↔ Papier · Bleistift- und Kreidefarbe", "Mond-Icon · Einstellungen → Viewport"),
+    ("Importe mit Proxys: Render- oder Proxy-Form zeigen (je Import: Rechtsklick im Outliner)", "Schalter „Importe: Render | Proxy“ oben rechts"),
+    ("Farbansicht ↔ Schwarz-Weiß · Color Compress", "Knopf oben rechts · Einstellungen → Viewport"),
+    ("Look der Ansicht: hell, dunkel oder Himmel", "Look oben rechts"),
+    ("Auflösung aller Flächen (Viewport-Qualität, als Zahl)", "Ansicht → Auflösung aller Flächen"),
+    ("Neueste laden: geänderte Importe und neue Live-Lieferungen", "Download-Knopf im Review · Neu-laden-Symbol im Outliner"),
+    ("Bleistiftfarbe (hell) und Kreidefarbe (dunkel)", "Einstellungen → Viewport"),
     ("Unten im Viewport: aktives Werkzeug und Schalter", "–"),
     ("Sprache der Oberfläche (Deutsch/English, gilt nach dem Neustart)", "Einstellungen → Oberfläche"),
     ("Einstellungen: Oberfläche, Viewport, Eingabe, Tastenkürzel, Zeichnen, Dateien, Brief & KI, System – mit Suche",
@@ -315,6 +341,9 @@ VIEW = _section("Oben rechts", "", [
         ("Licht an/aus", "Knopf unter dem Achsen-Gizmo"),
         ("Sonne setzen: Himmelsscheibe unten rechts", "Knopf darunter"),
         ("Licht-Stufen (3 … fließend; je weniger Stufen, desto stärker werden kleine Wellen geglättet)", "Rechtsklick aufs Licht-Icon"),
+        ("Atmosphäre: Dunst nach Entfernung und Höhe über allem in der Ansicht", "Knopf unter dem Sonnen-Knopf"),
+        ("Atmosphäre-Voreinstellungen und Regler: Sichtweite, Dunsthöhe, Beginn, Stärke, Sonnenschein",
+         "Rechtsklick aufs Atmosphäre-Icon"),
     ])
 
 KEYS = KEYS_MARK  # made from the keymap (keys_html), with the keys as bound now

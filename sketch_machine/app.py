@@ -3,10 +3,10 @@ import os
 import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QIcon
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QMenu, QMessageBox, QSizePolicy, QSlider, QToolBar, QToolButton, QVBoxLayout,
-                               QWidget, QWidgetAction)
+                               QButtonGroup, QDoubleSpinBox, QWidget, QWidgetAction)
 
 from . import theme, ui
 from .note_board import NoteBoard
@@ -15,12 +15,40 @@ from .core import file, hierarchy, read
 from .core import precompute  # noqa: F401 – fixes the code identity of its workers at start (IDENTITY)
 from .views import ViewArea
 from .workspace import CLEANUP_DIST_RANGE, Workspace
-from . import assoc, backup, keymap, menus, paths, prefs, recorder, review, startup
+from . import assoc, backup, keymap, live, menus, paths, prefs, project, recorder, review, startup
 from .i18n import tr
 
 FILE_FILTER = tr("Mule scene (*.mule *.sketch.json);;Mule scene as text (*.mulea);;JSON (*.json)")
 GEOMETRY_FILTER = tr("Geometry (*.obj *.usd *.usda *.usdc *.usdz);;All files (*)")
 
+
+class _Choice(QWidgetAction):
+    """A row of the Review menu: bold title and a dim line that says what it is for. run None: shown, not usable."""
+
+    def __init__(self, menu, title, text, run):
+        super().__init__(menu)
+        self.setText(title)
+        box = QFrame()
+        box.setObjectName("choice")
+        box.setStyleSheet(f"QFrame#choice {{ border-radius: 4px; }} QFrame#choice:hover {{ background: {ui.ACCENT_SOFT}; }}"
+                          if run else "")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(1)
+        head = QLabel(title)
+        head.setStyleSheet(f"font-weight: bold; color: {ui.TEXT if run else ui.TEXT_DIM};")
+        line = QLabel(text)
+        line.setWordWrap(True)
+        line.setFixedWidth(340)
+        line.setStyleSheet(f"color: {ui.TEXT_DIM}; font-size: 11px;")
+        lay.addWidget(head)
+        lay.addWidget(line)
+        box.setAttribute(Qt.WA_Hover, bool(run))
+        self.setDefaultWidget(box)
+        self.setEnabled(run is not None)
+        if run is not None:
+            self.triggered.connect(lambda: run())
+            box.mouseReleaseEvent = lambda _e: (menu.close(), self.trigger())
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -76,6 +104,22 @@ class MainWindow(QMainWindow):
         self.timing_dock.setWidget(self.shots_panel)
         self.addDockWidget(Qt.RightDockWidgetArea, self.timing_dock)
         self.splitDockWidget(dock, self.timing_dock, Qt.Vertical)
+        # Live review (prototype, live.py): agents deliver parts, feedback goes straight back
+        from . import live, live_panel
+        self.review = review.ReviewSession(self)
+        self.live = live.LiveSession(self)
+        self.live.said.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.live.changed.connect(self._live_changed)
+        self.live.align_offer.connect(lambda k: self.align_sketch(k))
+        self.live_panel = live_panel.LivePanel(self.live)
+        self.live_dock = QDockWidget(tr("Live"), self)
+        self.live_dock.setObjectName("live_dock")
+        self.live_dock.setWidget(self.live_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.live_dock)
+        self.splitDockWidget(dock, self.live_dock, Qt.Vertical)
+        self.live_dock.hide()
+        self.live_bar = live_panel.LiveBar(self.live, self.views)
+        self.delivery_toast = live_panel.DeliveryToast(self.live, self.views)
         self.ws.toggles_changed.connect(self._sync_timing_docks)
         self.ws.scene_changed.connect(self._sync_shots_panel)
         self.ws.timing_changed.connect(self._sync_shots_panel)
@@ -87,6 +131,7 @@ class MainWindow(QMainWindow):
         self._apply_display_prefs()
         self._build_toolbar()
         menus.build(self)  # File · Edit · Object · View · Brief · Window · Help (menus.py)
+        self._no_auto_repeat()
         prefs.signals.changed.connect(self._pref_changed)  # Preferences window, bars: every change applies at once
         keymap.signals.changed.connect(self._keymap_changed)  # a key rebound: menus, tooltips, status follow
         self.resize(1400, 850)
@@ -97,16 +142,21 @@ class MainWindow(QMainWindow):
         self.note_dock.hide()
         self.timeline_dock.hide()
         self.timing_dock.hide()
+        self.live_dock.hide()
         self.recorder = recorder.Recorder(self)
         self._rec_label = QLabel()
         self._rec_label.setStyleSheet("color: #d23c3c; font-weight: bold; padding: 0 8px;")
         self._rec_label.hide()
         self.statusBar().addPermanentWidget(self._rec_label)
+        self._delivery_label = QLabel()  # live review: the last delivery, on the right
+        self._delivery_label.setStyleSheet("color: #33ad52; padding: 0 8px;")
+        self._delivery_label.hide()
+        self.statusBar().addPermanentWidget(self._delivery_label)
+        self.live.delivered.connect(self._live_delivered)
         self._rec_timer = QTimer(self)
         self._rec_timer.setInterval(500)
         self._rec_timer.timeout.connect(self._update_rec_label)
         self.recorder.changed.connect(self._recorder_changed)
-        self.review = review.ReviewSession(self)
         self.review.changed.connect(self._review_changed)
         self.review.transcribed.connect(self._review_transcribed)
         self.review.marked.connect(self._review_marked)
@@ -235,6 +285,7 @@ class MainWindow(QMainWindow):
     def _keymap_changed(self):
         """The keymap changed (preset, a key rebound): menu shortcuts and hints, tooltips and the status line anew."""
         menus.refresh(self)
+        self._no_auto_repeat()  # (an action with a key now: a held key triggers it once)
         self.outliner.rebuild()  # (tooltips with keys)
         self.viewport.emit_status()
 
@@ -257,8 +308,8 @@ class MainWindow(QMainWindow):
             if redraw:
                 for vp in vps:
                     vp._changed()
-        elif key == "viewport_dark" and self.dark_action.isChecked() != value:
-            self._set_dark(value, persist=False)
+        elif key == "viewport_backdrop" and theme.backdrop() != value:
+            self._set_backdrop(value, persist=False)
         elif key == "color_view" and self.color_view_action.isChecked() != value:
             self._set_color_view(value, persist=False)
         elif key in ("color_compress", "point_scale"):
@@ -269,8 +320,7 @@ class MainWindow(QMainWindow):
             for vp in vps:
                 vp.update()
         elif key == "surface_res":
-            _set_quiet(self.res_slider, round((math.log(value) / math.log(16) + 0.5) * 100))
-            self.res_value.setText(f"× {value:.2g}")
+            _set_quiet(self.res_spin, float(value))
             self.viewport.set_display_resolution(value)
         elif key == "material_scale":
             _set_quiet(self.material_slider, round(math.log10(max(value, 0.1)) * 100))
@@ -280,8 +330,6 @@ class MainWindow(QMainWindow):
             self._sync_toggles()
         elif key in ("snap_angle", "snap_scale", "snap_move"):
             setattr(self.ws, key, value)
-        elif key == "smooth_max_factor":
-            self.viewport.smooth_max_factor = value
         elif key == "pen_max_world":
             self.viewport.set_pen_max_world(value)
         elif key == "cleanup_dist":
@@ -406,9 +454,17 @@ class MainWindow(QMainWindow):
         self.timing_mode_action = QAction("Shots", self, checkable=True)
         self.timing_mode_action.setToolTip(tr("Shots (prototype): paint flipbook layers over time, shot notes with "
         "cameras – no keyframe animation"))
+        self.review_tab_action = QAction(tr("Review"), self, checkable=True)
+        self.review_tab_action.setToolTip(tr("Review: look at what was built and say what you want – a Review Round "
+                                             "(the daily: everything in context, sent once) or a Live Review (agents build, "
+                                             "every click goes straight to them). The note board stays beside the view"))
         for a in (self.draw_mode_action, self.select_action, self.notes_mode_action, self.timing_mode_action):
             modes.addAction(a)
             top.addAction(a)
+        top.addSeparator()  # making on the left, looking and answering on the right
+        modes.addAction(self.review_tab_action)
+        top.addAction(self.review_tab_action)
+        self.review_tab_action.triggered.connect(lambda: (self.viewport.set_review_tab(True), vp_focus()))
         self.timing_mode_action.triggered.connect(lambda: (self.viewport.set_timing_mode(True), vp_focus()))
         self.draw_mode_action.triggered.connect(lambda: (self.viewport.set_select_mode(False), vp_focus()))
         self.select_action.triggered.connect(lambda: (self.viewport.set_select_mode(True), vp_focus()))
@@ -423,10 +479,12 @@ class MainWindow(QMainWindow):
         self.planes_action = act("planes", tr("Show/hide drawing aids: own planes and drawing surfaces"))
         self.planes_action.setChecked(True)
         self.planes_action.toggled.connect(lambda on: self.viewport.set_planes_visible(on))
-        self.xray_action = act("xray", tr("X-Ray: everything semi-transparent, hidden parts softly visible"))
+        self.xray_action = act("xray", tr("See-through (X-Ray): everything semi-transparent, hidden parts softly "
+        "visible – in Edit clicks and rectangles also select what is hidden. Right-click: opacity, material"),
+                               text=tr("See-through (X-Ray)"))
         self.xray_action.toggled.connect(lambda on: self.viewport.set_xray(on))
-        self.wire_action = act("wire", tr("Wireframe: adds the edges of imported meshes in X-Ray – right-click: "
-        "opacity"))
+        self.wire_action = act("wire", tr("Wireframe: in see-through adds the edges of imported meshes – right-click: "
+                                          "opacity"), text=tr("Wireframe"))
         self.wire_action.toggled.connect(lambda on: (self.viewport.set_wireframe(on), vp_focus()))
         self.wire_slider = QSlider(Qt.Horizontal)
         self.wire_slider.setRange(0, 100)
@@ -482,61 +540,58 @@ class MainWindow(QMainWindow):
         self.mesh_menu.addAction(mat_holder)
         # viewport quality: resolution of all surfaces (x 0.25 ... 4, logarithmic, middle = 1), saved per machine -
         # at the top of the bar
-        res_label = QLabel()
-        res_label.setPixmap(ui.icon("mesh").pixmap(18, 18))
-        res_label.setToolTip(tr("Resolution of all surfaces"))
-        self.res_slider = QSlider(Qt.Horizontal)
-        self.res_slider.setRange(0, 100)
-        self.res_slider.setFixedWidth(90)
-        self.res_slider.setTracking(False)  # recompute only on release (all surfaces)
-        self.res_slider.setToolTip(tr("Resolution of all surfaces (viewport quality): multiplies each surface's "
+        # a number field (Felix 10.12.: typed, not slid), in the View menu - applied when the number is confirmed
+        self.res_spin = QDoubleSpinBox()
+        self.res_spin.setRange(0.25, 4.0)
+        self.res_spin.setSingleStep(0.25)
+        self.res_spin.setDecimals(2)
+        self.res_spin.setPrefix("× ")
+        self.res_spin.setKeyboardTracking(False)  # (recompute all surfaces only for the finished number)
+        self.res_spin.setToolTip(tr("Resolution of all surfaces (viewport quality): multiplies each surface's "
         "slider in the Outliner. Displayed mesh only – the shape stays, curves are "
         "recalculated each time. The export has its own slider."))
-        res_value = self.res_value = QLabel()
-        res_value.setMinimumWidth(40)
         start = prefs.get("surface_res")
-        self.res_slider.setValue(round((math.log(start) / math.log(16) + 0.5) * 100))
-        res_value.setText(f"× {start:.2g}")
+        self.res_spin.setValue(start)
         self.viewport.set_display_resolution(start)
-        self.res_slider.valueChanged.connect(lambda v: prefs.put("surface_res", 0.25 * 16 ** (v / 100)))
-        self.res_slider.sliderMoved.connect(lambda v: res_value.setText(f"× {0.25 * 16 ** (v / 100):.2g}"))
-        self.res_slider.sliderReleased.connect(vp_focus)
-        self.dark_action = act("moon", tr("Chalkboard: dark viewport with chalk strokes (surfaces stay the same)"))
-        self.dark_action.toggled.connect(lambda on: self._set_dark(on))
+        self.res_spin.valueChanged.connect(lambda v: prefs.put("surface_res", float(v)))
+        # viewport background: drawing paper, chalkboard or sky - the look button at the top right (_build_look_switch)
+        # and View -> Look
+        backdrops = QActionGroup(self)
+        self.backdrop_actions = {}
+        for name, icon_name, tip in (
+                ("paper", "sun", tr("Drawing paper: light viewport with pencil strokes")),
+                ("chalk", "moon", tr("Chalkboard: dark viewport with chalk strokes (surfaces stay the same)")),
+                ("sky", "sky", tr("Sky: the sky of the scene's sun behind everything – low sun, evening sky"))):
+            a = act(icon_name, tip, group=backdrops)
+            a.triggered.connect(lambda _=False, n=name: (self._set_backdrop(n), vp_focus()))
+            self.backdrop_actions[name] = a
         self.color_view_action = act("palette", tr("Color view: surfaces and brush in color – off: everything black "
-        "and white"))
+        "and white"), text=tr("Color view"))
         self.color_view_action.setChecked(prefs.get("color_view"))
         theme.COLOR_VIEW = self.color_view_action.isChecked()
         self.color_view_action.toggled.connect(lambda on: (self._set_color_view(on), vp_focus()))
-        self.notes_visible_action = act("note", tr("Show/hide notes"))
+        self.notes_visible_action = act("note", tr("Show/hide notes"), text=tr("Notes"))
         self.notes_visible_action.setChecked(True)
         self.notes_visible_action.toggled.connect(lambda on: (self.viewport.set_notes_visible(on), vp_focus()))
+        # right side as before v0.99.346 (Felix 10.12.: the Display menu hid too much) - what is shown, how it is
+        # shown, resolution, then the look
         for a in (self.notes_visible_action, self.planes_action, self.xray_action, self.wire_action):
             top.addAction(a)
         self._build_layers_button(top)
+        top.addWidget(self._build_purpose_switch())
+        for a, menu in ((self.xray_action, self.mesh_menu), (self.wire_action, self.wire_menu)):
+            b = top.widgetForAction(a)
+            b.setContextMenuPolicy(Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda pos, b=b, m=menu: m.popup(b.mapToGlobal(pos)))
         top.addSeparator()
-        xray_button = top.widgetForAction(self.xray_action)
-        xray_button.setContextMenuPolicy(Qt.CustomContextMenu)
-        xray_button.customContextMenuRequested.connect(lambda pos: self.mesh_menu.popup(xray_button.mapToGlobal(pos)))
-        wire_button = top.widgetForAction(self.wire_action)
-        wire_button.setContextMenuPolicy(Qt.CustomContextMenu)
-        wire_button.customContextMenuRequested.connect(lambda pos: self.wire_menu.popup(wire_button.mapToGlobal(pos)))
-        self.xray_action.setToolTip(tr("X-Ray: everything semi-transparent, hidden parts softly visible – "
-        "right-click: opacity"))
-        top.addWidget(res_label)
-        top.addWidget(_spacer(4))
-        top.addWidget(self.res_slider)
-        top.addWidget(res_value)
-        top.addWidget(_spacer(8))
-        top.addSeparator()
-        top.addAction(self.color_view_action)  # color / black-and-white next to paper / chalkboard
-        top.addAction(self.dark_action)
-        if prefs.get("viewport_dark"):
-            self.dark_action.setChecked(True)
+        top.addAction(self.color_view_action)
+        top.addWidget(self._build_look_switch())
+        self._set_backdrop(self._stored_backdrop(), persist=False)
         self.addToolBar(Qt.TopToolBarArea, top)
         for a in top.actions():  # buttons with an icon show only the icon, mode switches only text
             w = top.widgetForAction(a)
-            if w is not None and a in (self.draw_mode_action, self.select_action, self.notes_mode_action):
+            if w is not None and a in (self.draw_mode_action, self.select_action, self.notes_mode_action,
+                                       self.review_tab_action):
                 w.setToolButtonStyle(Qt.ToolButtonTextOnly)
 
         # --- left: toolbar, depending on the mode ---
@@ -608,9 +663,8 @@ class MainWindow(QMainWindow):
                 lambda pos: self.magnet_menu.popup(magnet_button.mapToGlobal(pos)))
         sep(self.draw_items)
         # tool options: pen/brush = Smooth
-        self.smooth_slider = self._rail_slider(tr("Smooth: the pen tip trails behind the cursor on a string (0 = off)"))
+        self.smooth_slider = self._rail_slider(tr("Smooth: the pen tip trails behind the cursor on a string – its radius in world units, 1 mm to 10 m (0 = off)"))
         self.smooth_slider.valueChanged.connect(lambda v: self.viewport.set_smooth(v / 100))
-        self.viewport.smooth_max_factor = prefs.get("smooth_max_factor")
         self.viewport.set_pen_max_world(prefs.get("pen_max_world"))
         smooth_icon = QLabel()
         smooth_icon.setPixmap(ui.icon("smooth").pixmap(20, 20))
@@ -716,11 +770,107 @@ class MainWindow(QMainWindow):
         self.knot_sep = rail.addSeparator()
         for a in self.knot_actions.values():
             rail.addAction(a)
+        self._build_review_rail(rail)
         self.addToolBar(Qt.LeftToolBarArea, rail)
 
         self.ws.toggles_changed.connect(self._sync_toggles)
         self.ws.scene_changed.connect(self._sync_toggles)  # T/R/E, Esc etc. by key
         self._sync_toggles()
+
+    def _build_review_rail(self, rail):
+        """Left bar in the Review tab: the two ways to review, the Mark tool, the colors of the marker pen and its width
+        (Ctrl+wheel or Ctrl + right drag in the view, as with the brush)."""
+        from PySide6.QtWidgets import QToolButton
+        self.review_items = []
+
+        def button(icon_name, tip, slot, checkable=False, size=26):
+            # like the other rail buttons: a drawn icon (gray, copper when on), the rail's padding
+            b = QToolButton()
+            if icon_name:
+                b.setIcon(ui.icon(icon_name))
+            b.setIconSize(QSize(size, size))
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            b.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            b.clicked.connect(slot)
+            self.review_items.append(rail.addWidget(b))
+            return b
+        self.round_button = button("review_round", tr("Review Round – like the daily with your supervisor: everything in context, "
+                                            "sent once (Send Review), for the first brief and big changes. Click again: "
+                                            "stop"), lambda: self.toggle_review(), True)
+        self.live_button = button("review_live", tr("Live Review – like a live session: agents build, you watch, every click goes "
+                                           "straight to them. Click again: stop"),
+                                  lambda: self.live.stop() if self.live.recording else self.open_live(), True)
+        self.load_new_button = button("load_new", tr("Load Latest") + ": " + tr(
+            "every imported file that changed on disk (e.g. reworked in Houdini) is read again, and what the agents "
+            "delivered since comes in – no undo step, nothing recorded or sent. Stops by itself. Right click: choose "
+            "the live folder"),
+                                      lambda: self.live.end() if self.live.catching and not self.live.watching
+                                      else self.load_latest(), True)
+        self.load_new_button.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.load_new_button.customContextMenuRequested.connect(
+            lambda _pos: None if self.live.active else self.live_panel.load_new(ask=True))
+        self.watch_button = button("watch", tr("Watch Live Folder: new deliveries come in by themselves while the scene is "
+                                               "open – no review, nothing recorded or sent. Click again: stop"),
+                                   lambda on: self.live_panel.set_watching(on), True)
+        self.review_items.append(rail.addSeparator())
+        self.mark_rail_button = button("mark", tr("Mark (on while recording in the Review tab): a click sets a mark, drag "
+                                                "draws a stroke, right click paints on a picture of the view"),
+                                       lambda on: self.review.set_marking(on), True)
+        self.mark_color_buttons = []
+        for rgb, name in review.MARK_COLORS:
+            b = button(None, tr("Marker pen: {0}").format(tr(name)), lambda _=False, c=rgb: self.review.set_mark_color(c),
+                       size=24)
+            self.mark_color_buttons.append((b, rgb))
+        self.mark_width_label = QLabel()
+        self.mark_width_label.setAlignment(Qt.AlignCenter)
+        self.mark_width_label.setToolTip(tr("Width of the marker pen – Ctrl+wheel or Ctrl + right drag in the view, as "
+                                            "with the brush"))
+        self.mark_width_label.setStyleSheet(f"color: {ui.TEXT_DIM}; font-size: 11px; padding: 2px 0 6px 0;")
+        self.review_items.append(rail.addWidget(self.mark_width_label))
+        self.review.style_changed.connect(self._style_mark_pen)
+        self._style_mark_pen()
+
+    def _style_mark_pen(self):
+        from .note_board import _dot_icon
+        rv = self.review
+        for b, rgb in self.mark_color_buttons:
+            b.setIcon(_dot_icon(QColor(*rgb), tuple(rgb) == tuple(rv.mark_color), size=24))
+        self.mark_width_label.setText(f"{rv.mark_width:.3g} px")
+
+    def _build_look_switch(self):
+        """"Look: Bright ▾" at the top right - one large framed button with the current look and its icon; the menu
+        holds Bright, Dark and Sky (Felix 11.12.: a dropdown again, but a clear, framed button - a single paper icon
+        looked like a file to import, the row of three took too much room)."""
+        self.look_names = {"paper": tr("Bright"), "chalk": tr("Dark"), "sky": tr("Sky")}
+        menu = QMenu(self)
+        for name, text in self.look_names.items():
+            self.backdrop_actions[name].setText(text)
+            menu.addAction(self.backdrop_actions[name])
+        self.look_button = QToolButton()
+        self.look_button.setObjectName("look")
+        self.look_button.setMenu(menu)
+        self.look_button.setPopupMode(QToolButton.InstantPopup)
+        self.look_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.look_button.setToolTip(tr("Look of the view: bright (drawing paper), dark (chalkboard) or sky"))
+        self.look_button.setMinimumHeight(30)
+        self.look_button.setStyleSheet(
+            f"QToolButton#look {{ border: 1px solid {ui.LINE}; border-radius: 6px; padding: 4px 22px 4px 10px; "
+            f"color: {ui.TEXT}; }}"
+            f"QToolButton#look:hover {{ border-color: {ui.ACCENT}; background: {ui.ACCENT_SOFT}; }}"
+            "QToolButton#look::menu-indicator { subcontrol-position: right center; right: 7px; }")
+        self._show_look()
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(6, 0, 6, 0)
+        lay.addWidget(self.look_button)
+        return box
+
+    def _show_look(self):
+        """The look button names the current look: "Look: Dark" with its icon."""
+        name = next((n for n, a in self.backdrop_actions.items() if a.isChecked()), "paper")
+        self.look_button.setText(tr("Look") + ": " + self.look_names[name])
+        self.look_button.setIcon(self.backdrop_actions[name].icon())
 
     def _build_layers_button(self, top):
         """Next to X-Ray: show/hide lines, color lines and painting individually (check marks, the menu stays open).
@@ -747,17 +897,114 @@ class MainWindow(QMainWindow):
         button.setPopupMode(QToolButton.InstantPopup)
         button.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
 
+    def _build_purpose_switch(self):
+        """Right after Show/Hide: "Imports: Render ▾" - one framed dropdown like the look button, with the scene's
+        form and its symbol; the menu holds Render and Proxy (Felix 12.12.: a dropdown like Look, not two buttons
+        side by side; 11.12.: the choice hidden in the Show/Hide menu was not to be found). Greyed out with a tooltip
+        that says why when nothing in the scene has a proxy form; per import or live part: right-click in the
+        outliner."""
+        self.purpose_names = {"render": tr("Render"), "proxy": tr("Proxy")}
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        self.purpose_buttons = {}
+        for mode, icon_name in (("render", "form_render"), ("proxy", "form_proxy")):
+            a = menu.addAction(ui.icon(icon_name), self.purpose_names[mode])
+            a.setCheckable(True)
+            a.setActionGroup(group)
+            a.triggered.connect(lambda _=False, m=mode: (self.choose_purpose(m), self.viewport.setFocus()))
+            self.purpose_buttons[mode] = a
+        menu.setToolTipsVisible(True)
+        b = QToolButton()
+        b.setObjectName("purpose")
+        b.setMenu(menu)
+        b.setPopupMode(QToolButton.InstantPopup)
+        b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        b.setMinimumHeight(30)
+        b.setStyleSheet(
+            f"QToolButton#purpose {{ border: 1px solid {ui.LINE}; border-radius: 6px; padding: 4px 22px 4px 10px; "
+            f"color: {ui.TEXT}; }}"
+            f"QToolButton#purpose:hover {{ border-color: {ui.ACCENT}; background: {ui.ACCENT_SOFT}; }}"
+            f"QToolButton#purpose:disabled {{ color: {ui.LINE}; }}"
+            "QToolButton#purpose::menu-indicator { subcontrol-position: right center; right: 7px; }")
+        self.purpose_switch = b
+        self._purpose_seen = None
+        self.ws.scene_changed.connect(self._sync_purpose_if_changed)
+        self.ws.toggles_changed.connect(self._sync_purpose_if_changed)
+        self._sync_purpose()
+        holder = QWidget()
+        outer = QHBoxLayout(holder)
+        outer.setContentsMargins(6, 0, 6, 0)
+        outer.addWidget(b)
+        return holder
+
+    def choose_purpose(self, mode):
+        """Render or proxy form of the imports. Imports from before v0.99.345 first get their proxy forms
+        (refresh.add_proxy_forms) - in the same undo step as the switch. The step closes here in any case, also when
+        the scene's choice stays the same (set_purpose_view then writes nothing): an open step would keep every writer
+        waiting for a free core (Load Latest, the MCP) waiting for good."""
+        from . import refresh
+        sc = self.viewport.scene
+        if mode == "proxy" and refresh.unknown_purposes(sc.core, sc.basis):
+            n = refresh.add_proxy_forms(sc.core, sc.basis)
+            self.statusBar().showMessage(tr("{0} older import(s) got their proxy form").format(n), 8000)
+        self.viewport.set_purpose_view(mode)
+        if sc.core.open:  # (the proxy forms were added, the choice was already the scene's)
+            sc.core.step()
+            for vp in self.ws.viewports:
+                vp._changed()
+            self.viewport.toggles_changed.emit()
+        self._sync_purpose()  # (also when nothing changed: a click on the lit choice keeps it lit)
+
+    def _sync_purpose_if_changed(self):
+        """After a change of the scene: the switch is looked at again only when the core has changed since (a stroke
+        drawn, an import, Undo) - not on every mouse move that redraws."""
+        core = self.viewport.scene.core
+        if self._purpose_seen != (id(core), core.rev):
+            self._sync_purpose()
+
+    def _sync_purpose(self):
+        """The render/proxy switch shows the scene's state; greyed out if nothing in the scene switches form (older
+        imports, which may still get their forms, count as maybe) - its tooltip then says why."""
+        from . import refresh
+        sc = self.viewport.scene
+        core = sc.core
+        self._purpose_seen = (id(core), core.rev)
+        on = read.has_proxies(core) or refresh.unknown_purposes(core, sc.basis)
+        mode = read.purpose_view(core)
+        tip = tr("Imports and live parts: show the finished render form or the light proxy form (display only; "
+                 "pictures for the AI assistant always show the render form). Parts with the USD purpose \"render\" "
+                 "vanish from the proxy form, parts with \"proxy\" from the render form, parts without a purpose show "
+                 "in both. Live parts start in the proxy form until you switch here. Per import or live part: "
+                 "right-click in the outliner") if on else \
+            tr("Nothing to switch: nothing in this scene has the USD purpose \"render\" or \"proxy\" (on meshes or "
+               "point instancer prototypes) - imports and live parts alike. Everything shows in both forms.")
+        self.purpose_switch.setToolTip(tip)
+        self.purpose_switch.setEnabled(on)
+        self.purpose_switch.setText(tr("Imports") + ": " + self.purpose_names[mode])
+        self.purpose_switch.setIcon(self.purpose_buttons[mode].icon())
+        for m, b in self.purpose_buttons.items():
+            b.setChecked(m == mode)
+            b.setEnabled(on)
+            b.setToolTip(tip)
+        for m, a in getattr(self, "purpose_actions", {}).items():
+            a.setChecked(m == mode)
+            a.setEnabled(on)
+
     def _set_layer(self, name, on):
         self.viewport.set_layer_visible(name, on)
         self.layers_action.setChecked(not all(c.isChecked() for c in self.layer_checks.values()))
 
     def _build_cleanup_menu(self, top):
-        """Edit: "Cleanup" menu at the top - tidy-up functions for the selection; "Global" = on everything (button glows then)."""
+        """Edit: "Cleanup" at the top - a click welds and merges (what it is used for nearly always), the arrow opens
+        the menu: remove duplicates, snap distance, "Global" = on everything (button glows then), the rest under
+        "More"."""
         from PySide6.QtWidgets import QToolButton
         button = QToolButton()
-        button.setText("Cleanup")
-        button.setPopupMode(QToolButton.InstantPopup)
-        button.setToolTip(tr("Clean up – acts on the selection; with “Global” on the whole scene"))
+        button.setText(tr("Cleanup"))
+        button.setPopupMode(QToolButton.MenuButtonPopup)
+        button.setToolTip(tr("Click: weld + merge (close gaps, split lines back into one) – arrow: more cleanup. "
+                             "Acts on the selection; with “Global” on the whole scene"))
+        button.clicked.connect(lambda: self.viewport.run_cleanup("all"))
         menu = QMenu(button)
         self.cleanup_global_action = menu.addAction(tr("Global – apply to the whole scene"))
         self.cleanup_global_action.setCheckable(True)
@@ -785,17 +1032,20 @@ class MainWindow(QMainWindow):
         gap_holder.setDefaultWidget(gap_box)
         menu.addAction(gap_holder)
         menu.addSeparator()
-        for key, text in (("all", tr("Clean up: weld + merge")), ("weld", tr("Weld (close gaps)")),
+        menu.addAction(tr("Clean up: weld + merge"), lambda: self.viewport.run_cleanup("all"))
+        menu.addAction(tr("Remove duplicate lines"), lambda: self.viewport.run_cleanup("duplicates"))
+        more = menu.addMenu(tr("More"))  # (seldom used - the session protocols: 44 of 66 uses were weld + merge)
+        for key, text in (("weld", tr("Weld (close gaps)")),
                           ("crossings", tr("Connect ends and crossings (loose ends near lines, crossings in space)")),
                           ("fuse", tr("Merge (split lines back into one)")), (None, None),
                           ("straighten", tr("Straighten nearly straight pieces")), ("dissolve", tr("Dissolve inserted points")),
-                          ("duplicates", tr("Remove duplicate lines")), ("tiny", tr("Delete tiny lines and points")),
+                          ("tiny", tr("Delete tiny lines and points")),
                           ("empty", tr("Delete empty stroke objects")), (None, None),
                           ("relink", tr("Reattach surfaces to their lines"))):
             if key is None:
-                menu.addSeparator()
+                more.addSeparator()
                 continue
-            menu.addAction(text, lambda k=key: self.viewport.run_cleanup(k))
+            more.addAction(text, lambda k=key: self.viewport.run_cleanup(k))
         button.setMenu(menu)
         self.cleanup_menu = menu  # (also Edit → Cleanup)
         self.cleanup_button = button
@@ -815,6 +1065,42 @@ class MainWindow(QMainWindow):
         self.review_mark_action.setEnabled(False)
         return self.review_mark_action
 
+    def load_latest(self, only=None, imports=True, deliveries=True):
+        """Load Latest (Review bar, outliner reload symbol): changed imports again (refresh.py; only: these object ids),
+        then the newest deliveries of the scene's live folder - only a folder Mule knows for this scene; without one
+        nothing is asked. The button of the rail shows afterwards whether something keeps loading (the deliveries) -
+        otherwise it springs back at once, also while the imports still wait for a gesture to end."""
+        from . import refresh
+        sc = self.viewport.scene
+
+        def run():
+            n, warnings = refresh.reload(sc.core, sc.basis, only)
+            self.viewport._changed()
+            text = tr("{0} changed file(s) read again").format(n) if n else tr("Imports are up to date")
+            if warnings:
+                text += " – " + tr("{0} could not be read").format(len(warnings))
+            self.statusBar().showMessage(text, 8000)
+        try:
+            if imports:
+                sc.core.when_idle(run)
+            if deliveries and not self.live.active:  # (a live review or watching: deliveries come in by themselves)
+                self._catch_up_deliveries()
+        finally:
+            self._style_review()
+
+    def _catch_up_deliveries(self):
+        """The newest deliveries of the scene's live folder - only a folder Mule knows for this scene."""
+        try:
+            path = (live.parts_folder(self) or live.remembered_live(self) or live.brief_folder(self)
+                    or live.project_folder(self))
+        except OSError:
+            path = None
+        if path and os.path.isdir(path):
+            try:
+                self.live.catch_up(path)
+            except OSError as exc:
+                self.statusBar().showMessage(tr("The folder cannot be used: {0}").format(exc), 8000)
+
     def _build_review_button(self, top):
         """Notes: "Review" menu next to Shots - start/end, Here!, microphone, folder; visible in Notes mode and
         while a review is running (then red with elapsed time)."""
@@ -822,8 +1108,8 @@ class MainWindow(QMainWindow):
         button = QToolButton()
         button.setText(tr("Review"))
         button.setPopupMode(QToolButton.InstantPopup)
-        button.setToolTip(tr("Review: walk through the scene and talk your feedback – your AI assistant turns it "
-        "into draft notes"))
+        button.setToolTip(tr("Review: talk your feedback while you walk through the scene – as a Review Round (collect, "
+                             "then hand over) or as a Live Review (straight to the agents while they build)"))
         self.review_menu = QMenu(button)
         self.review_menu.aboutToShow.connect(self._fill_review_menu)
         button.setMenu(self.review_menu)
@@ -844,7 +1130,34 @@ class MainWindow(QMainWindow):
     def _fill_review_menu(self):
         menu = self.review_menu
         menu.clear()
-        menu.addAction(self.review_action)
+        rv, lv = self.review, self.live
+        if lv.recording:
+            menu.addAction(_Choice(menu, tr("Stop Live Review"), tr("The agents keep building; what you started to say "
+                                                                    "is sent first. Mule keeps loading what they still "
+                                                                    "deliver until every message is answered"), lv.stop))
+            menu.addAction(_Choice(menu, tr("Review Round"), tr("Stop the Live Review first"), None))
+        elif rv.active:
+            menu.addAction(_Choice(menu, tr("Stop Review Round"), tr("The recording is kept – Send Review hands it "
+                                                                     "over"), self.toggle_review))
+            menu.addAction(_Choice(menu, tr("Live Review …"), tr("Send or stop the Review Round first"), None))
+        else:
+            if lv.winding:
+                menu.addAction(_Choice(menu, "⏳  " + tr("Stop Waiting for the Agents"), tr(
+                    "{0} message(s) are not answered yet. Mule stops watching the live folder – what arrives later "
+                    "loads at the next Live Review").format(lv.open_messages()), lv.end))
+            menu.addAction(_Choice(menu, "●  " + tr("Start Review Round"), tr("Like the daily with your supervisor: "
+                "everything in context, sent once – for the first brief and for big changes. Your AI assistant then "
+                "works on its own"), self.toggle_review))
+            if lv.watching:
+                menu.addAction(_Choice(menu, "👁  " + tr("Stop Watching"), tr("Stops watching the live folder; "
+                    "what arrives later comes at the next Live Review, Load New Deliveries or Watch"),
+                    lambda: self.live_panel.set_watching(False)))
+            elif lv.catching:
+                menu.addAction(_Choice(menu, "⟳  " + tr("Stop Loading"), tr("Stops looking into the live folder; "
+                    "what is not loaded yet comes at the next Live Review or Load New Deliveries"), lv.end))
+            menu.addAction(_Choice(menu, "⚡  " + tr("Live Review …"), tr("Like a live session: agents build, you "
+                "watch – every click goes straight to them, like a screenshot in the chat"), self.open_live))
+        menu.addSeparator()
         menu.addAction(self.review_mark_action)
         menu.addAction(self.review_unmark_action)
         menu.addSeparator()
@@ -860,6 +1173,7 @@ class MainWindow(QMainWindow):
         menu.addAction(tr("Open Reviews Folder"), lambda: _open_folder(review.reviews_dir()))
 
     def send_review(self):
+        self._round_unsent = False
         if self.review_sender.phase == "working" and not self.review.active:  # click "Claude is working": off
             self.review_sender.stop_waiting()
             return
@@ -911,19 +1225,65 @@ class MainWindow(QMainWindow):
                                      "all at once in the open scene"))
                 button.setStyleSheet("")
         on = self.review.active
+        live_on = self.live.recording
+        if getattr(self, "review_action", None) is not None:  # (one at a time: the other would end it or lose its recording)
+            self.review_action.setEnabled(not live_on)
+            self.review_action.setText(tr("Stop Review Round") if on and not live_on else tr("Start Review Round"))
+        if getattr(self, "live_action", None) is not None:
+            self.live_action.setEnabled(live_on or not on)
+        if getattr(self, "load_new_action", None) is not None:
+            self.load_new_action.setEnabled(not self.live.active)
+            self.load_from_action.setEnabled(not self.live.active)
+            self.watch_action.blockSignals(True)
+            self.watch_action.setChecked(self.live.watching)
+            self.watch_action.blockSignals(False)
+            self.watch_action.setEnabled(not self.live.active or self.live.catching)
         if on:
             s = int(self.review.elapsed())
-            self.review_button.setText(f"● {tr('Review')} {s // 60:d}:{s % 60:02d}")
+            kind = tr("Live") if self.live.recording else tr("Review Round")
+            self.review_button.setText(f"● {kind} {s // 60:d}:{s % 60:02d}")
             self.review_button.setStyleSheet("QToolButton { background: rgba(210, 60, 60, 0.25); "
                                              "border: 1px solid #d23c3c; color: #d23c3c; font-weight: bold; }")
+        elif self.live.watching:  # Watch Live Folder: no review, everything new comes in until switched off
+            self.review_button.setText("👁 " + tr("Watching live folder"))
+            self.review_button.setStyleSheet(f"QToolButton {{ border: 1px solid {ui.ACCENT}; color: {ui.ACCENT}; }}")
+        elif self.live.catching:  # Load New Deliveries: no review, only loading
+            self.review_button.setText("⟳ " + tr("Loading new deliveries …"))
+            self.review_button.setStyleSheet(f"QToolButton {{ border: 1px solid {ui.ACCENT}; color: {ui.ACCENT}; }}")
+        elif self.live.winding:  # stopped, the agents still deliver: clearly not recording
+            self.review_button.setText("⏳ " + tr("Live Review: agents still working …"))
+            self.review_button.setStyleSheet(f"QToolButton {{ border: 1px solid {ui.ACCENT}; color: {ui.ACCENT}; }}")
         else:
             self.review_button.setText(tr("Review"))
             self.review_button.setStyleSheet("")
         vp = self.viewport
-        shown = on or sending or (vp.notes_mode and not vp.timing_mode)
-        self.review_item.setVisible(shown)
-        self.review_send_item.setVisible(shown)
-        self.review_mark_item.setVisible(on)
+        # The top bar shows only what is needed right now (Felix 05.12.): the tools live in the Review tab's rail.
+        # - the red "● Review Round 3:12" / "● Live 0:40" (or "⏳ agents still working") while something runs – in
+        #   every mode, with its menu to stop it; nothing while idle, not even in the tab
+        # - Send Review only for a Review Round: while it records, once it stopped and is not sent yet, while sending
+        round_on = on and not live_on
+        if round_on:
+            self._round_unsent = True  # (a stopped round waits for Send Review; send_review clears it)
+        unsent = self.__dict__.get("_round_unsent", False) and not live_on
+        self.review_item.setVisible(on or sending or self.live.winding or self.live.catching)
+        self.review_send_item.setVisible(round_on or sending or unsent)
+        self.review_mark_item.setVisible(on and not vp.ws.review_tab)  # (in the tab: the rail's Mark)
+        if getattr(self, "round_button", None) is not None:
+            for b, value, enabled in ((self.round_button, on and not live_on, not live_on),
+                                      (self.live_button, live_on, not (on and not live_on)),
+                                      # (Load Latest always: during a live review or while watching it reads the
+                                      # imports only - the deliveries come in by themselves)
+                                      (self.load_new_button, self.live.catching and not self.live.watching, True),
+                                      (self.watch_button, self.live.watching, not self.live.active
+                                       or self.live.catching),
+                                      (self.mark_rail_button, self.review.marking, on)):
+                b.blockSignals(True)
+                b.setChecked(value)
+                b.blockSignals(False)
+                b.setEnabled(enabled)
+            recording = "QToolButton:checked { background: rgba(210, 60, 60, 0.28); border: 1px solid #d23c3c; }"
+            self.round_button.setStyleSheet(recording)  # (red while it records, as the Review button)
+            self.live_button.setStyleSheet(recording)
         if on:
             self.review_mark_button.setStyleSheet(
                 "QToolButton:checked { background: rgba(225, 0, 160, 0.22); border: 1px solid #e100a0; "
@@ -1009,15 +1369,41 @@ class MainWindow(QMainWindow):
         if persist:
             prefs.put(f"pressure_{tool}", value / 100)
 
+    def _no_auto_repeat(self):
+        """A held key triggers a command once - also the buttons of the bars and F9 (Qt repeats a held shortcut about
+        every 40 ms: the session protocols counted 820 roundings from 143 presses). Undo/redo too: one step per press."""
+        for a in self.findChildren(QAction):
+            if a.shortcuts():  # (only keys repeat; buttons without a key stay as Qt makes them)
+                a.setAutoRepeat(False)
+
     def _set_dark(self, on, persist=True):
-        """Viewport light (drawing paper) or dark (chalkboard) - applies to all viewports."""
-        theme.set_dark(on)
-        if self.dark_action.isChecked() != on:
-            self.dark_action.blockSignals(True)
-            self.dark_action.setChecked(on)
-            self.dark_action.blockSignals(False)
+        """Chalkboard (True) or drawing paper (False)."""
+        self._set_backdrop("chalk" if on else "paper", persist)
+
+    @staticmethod
+    def _stored_backdrop():
+        """The look of last time. Until the look row there was only the chalkboard switch "viewport_dark": who had it
+        on gets Dark, once - the old key goes, a stored look wins over it."""
+        s = prefs.settings()
+        if s.contains("viewport_dark"):
+            dark = str(s.value("viewport_dark")).strip().lower() in ("true", "1")
+            s.remove("viewport_dark")
+            if dark and s.value("viewport_backdrop") is None:
+                prefs.put("viewport_backdrop", "chalk")
+        return prefs.get("viewport_backdrop") or "paper"
+
+    def _set_backdrop(self, name, persist=True):
+        """Viewport background - drawing paper, chalkboard or sky (follows the scene's sun) - for all viewports."""
+        name = name if name in theme.BACKDROPS else "paper"
+        theme.set_backdrop(name)
+        for n, a in self.backdrop_actions.items():
+            if a.isChecked() != (n == name):
+                a.blockSignals(True)
+                a.setChecked(n == name)
+                a.blockSignals(False)
+        self._show_look()
         if persist:
-            prefs.put("viewport_dark", bool(on))
+            prefs.put("viewport_backdrop", name)
         for vp in self.ws.viewports:
             vp.update()
 
@@ -1040,7 +1426,8 @@ class MainWindow(QMainWindow):
         sel = vp.select_mode
         notes = vp.notes_mode
         timing_on = vp.timing_mode
-        checks = [(self.timing_mode_action, timing_on), (self.notes_mode_action, notes), (self.notes_visible_action, vp.notes_visible), (self.multi_action, vp.multi_mode), (self.free_action, vp.free_draw),
+        review_tab = bool(vp.ws.review_tab)
+        checks = [(self.review_tab_action, review_tab), (self.notes_mode_action, notes and not review_tab), (self.timing_mode_action, timing_on), (self.notes_visible_action, vp.notes_visible), (self.multi_action, vp.multi_mode), (self.free_action, vp.free_draw),
                   (self.magnet_action, vp.ws.magnet), (self.planes_action, vp.planes_visible),
                   (self.xray_action, vp.xray), (self.wire_action, vp.ws.wireframe), (self.select_action, sel), (self.draw_mode_action, not sel and not notes and not timing_on),
                   (self.axis_action, vp.ws.axis_mode), (self.local_action, vp.gizmo.space == "local"),
@@ -1072,6 +1459,14 @@ class MainWindow(QMainWindow):
         self._style_cleanup(vp.ws.cleanup_global)
         for item in self.select_items:
             item.setVisible(sel)
+        for item in self.review_items:
+            item.setVisible(review_tab)
+        if review_tab != self.__dict__.get("_review_tab_was", False):  # into the tab: marking on, out: off (it records on)
+            self._review_tab_was = review_tab
+            if self.review.active:
+                self.review.set_marking(review_tab)
+        if review_tab != self.__dict__.get("_review_layout_on", False):
+            QTimer.singleShot(0, lambda on=review_tab: self._review_layout(on))
         if not sel and not notes:  # options only for the active tool
             for item in self.pen_option_items:
                 item.setVisible(tool in ("pen", "brush"))
@@ -1189,16 +1584,68 @@ class MainWindow(QMainWindow):
         elif not board.edited() and (note.board != board.loaded or note.title != board.loaded_title):
             board._load(note, keep_view=True)
 
+    def align_sketch(self, offered=None):
+        """Align Scale (align_scale.py): the sketch evenly to the size of the delivery. offered: the factor Mule found at
+        the first deliveries into the scene (it asks then by itself); None: asked for from the menu or the Live panel."""
+        from . import align_scale
+        core = self.viewport.scene.core
+        k = align_scale.factor(core, self.viewport._extent) if offered is None else offered
+        if k is None:
+            self.statusBar().showMessage(tr("Align Scale needs a sketch and delivered parts in the scene"), 8000)
+            return False
+        text = tr("The delivery is {0:.2f} times as large as your sketch. Scale the sketch to it – evenly in all "
+                  "directions, around the origin? The delivered parts stay as they are; Ctrl+Z takes it back.").format(k)
+        if offered is not None:
+            text = tr("The first delivery is in.") + " " + text
+        if QMessageBox.question(self, tr("Align Scale"), text) != QMessageBox.Yes:
+            return False
+        align_scale.apply(core, k)
+        self.viewport._changed()
+        self._update_title()
+        self.statusBar().showMessage(tr("Sketch scaled by {0:.2f}").format(k), 8000)
+        return True
+
+    def _review_layout(self, on):
+        """The panels of the Review tab (Felix 07.12.): Live on top – its switches at hand – the note board below it,
+        the outliner as a tab beside the note board. Leaving the tab puts the outliner back on top with the note board
+        below it. Panels the artist made float are left where they are."""
+        if on == self.__dict__.get("_review_layout_on", False) or on != bool(self.viewport.ws.review_tab):
+            return
+        self._review_layout_on = on
+        outliner = self.findChild(QDockWidget, "outliner_dock")
+        docks = (outliner, self.note_dock, self.live_dock)
+        if any(d.isFloating() or self.dockWidgetArea(d) != Qt.RightDockWidgetArea for d in docks):
+            if on:
+                self.live_dock.show()
+            return
+        if on:
+            self.live_dock.show()
+            self.note_dock.show()
+            self.splitDockWidget(self.live_dock, self.note_dock, Qt.Vertical)
+            self.tabifyDockWidget(self.note_dock, outliner)
+            self.note_dock.raise_()
+            h = max(self.live_dock.parentWidget().height(), 400)
+            self.resizeDocks([self.live_dock, self.note_dock], [int(h * 0.4), int(h * 0.6)], Qt.Vertical)
+            return
+        shown = self.note_dock.isVisibleTo(self)
+        self.removeDockWidget(self.note_dock)  # (out of the tab group: split under the outliner again)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.note_dock)
+        self.splitDockWidget(outliner, self.note_dock, Qt.Vertical)
+        self.note_dock.setVisible(shown)
+        outliner.show()
+        self.live_dock.setVisible(self.live.active)
+
     def reset_workspace(self):
         """View -> Reset workspace: all panels and bars docked again at their factory place. The
         outliner is always there; Note, Shots and timeline show as usual by mode (Notes or pin, Shots)."""
-        docks = [self.findChild(QDockWidget, "outliner_dock"), self.note_dock, self.timing_dock, self.timeline_dock]
+        docks = [self.findChild(QDockWidget, "outliner_dock"), self.note_dock, self.timing_dock, self.timeline_dock, self.live_dock]
         for dock in docks:
             dock.setFloating(False)
         self.restoreState(self._default_state)
         docks[0].show()
         for dock in docks[1:]:  # at the factory they were open when remembered: by mode again
             dock.hide()
+        self.live_dock.setVisible(self.live.active)
         self._notes_shown = False
         self._note_dock_sized = self._timing_docks_sized = False  # redistribute heights as on first opening
         self._sync_note_panel()
@@ -1239,7 +1686,40 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(tr("Recording saved: {0}").format(rec.folder), 10000)
 
     # --- Review (review.py) ---
+    def open_live(self):
+        """Brief → Live Review …: the panel, and the question for the folder if none is running."""
+        self.show_live()
+        if not self.live.recording:
+            self.live_panel.choose()
+
+    def show_live(self):
+        """The live panel, with room for a list of parts."""
+        fresh = not self.live_dock.isVisibleTo(self)
+        self.live_dock.show()
+        self.live_dock.raise_()
+        if fresh and self.live_dock.height() < 360 and not self.live_dock.isFloating():
+            self.resizeDocks([self.live_dock], [max(360, self.height() // 2)], Qt.Vertical)
+
+    def _live_delivered(self, name, version, answers):
+        """Right in the status bar: the last delivery (stays until the next one or until the live review ends)."""
+        import datetime
+        text = "✓ " + tr("{0} v{1} delivered").format(name, version) + (
+            " – " + tr("answers {0}").format(", ".join(answers)) if answers else "")
+        self._delivery_label.setText(f"{text}  ·  {datetime.datetime.now():%H:%M}")
+        self._delivery_label.show()
+
+    def _live_changed(self):
+        now = (self.live.active, self.live.recording, self.live.winding, self.live.catching, self.live.watching)
+        if self.live.active and not (self.__dict__.get("_live_was") or (False,))[0]:
+            self._delivery_label.hide()  # (after a live review the last delivery stays until the next one starts)
+        if self.__dict__.get("_live_was") != now:
+            self._live_was = now
+            self._style_review()
+
     def toggle_review(self):
+        if self.live.recording:
+            self.live.stop()
+            return
         if self.review.active:
             self.review.stop()
             return
@@ -1312,10 +1792,14 @@ class MainWindow(QMainWindow):
 
     def _review_changed(self):
         rv = self.review
-        self.review_action.setText(tr("Stop Review") if rv.active else tr("Start Review"))
+        self.review_action.setText(tr("Stop Review Round") if rv.active and not self.live.active else tr("Start Review Round"))
         self.review_mark_action.setEnabled(rv.active)
         self.review_unmark_action.setEnabled(rv.active)
         self._style_review()
+        if rv.active and not self.__dict__.get("_review_was_active"):  # a review starts: into the Review tab
+            self._review_tab_was = True
+            self.viewport.set_review_tab(True)
+        self._review_was_active = rv.active
         if rv.active:
             self._rec_label.show()
             self._rec_timer.start()
@@ -1457,7 +1941,9 @@ class MainWindow(QMainWindow):
             core = sc.core
             parts = [core.objects[i] for i in [top] + core.below(top) if core.objects[i].kind == "mesh"]
             tris = sum(read.mesh_net(m).triangle_count for m in parts)
+            copies = sum(read.mesh_net(m).scatter.instance_count for m in parts if read.mesh_net(m).scatter is not None)
             self.statusBar().showMessage(tr("Imported: {0} ({1:,} triangles").format(core.objects[top].name, tris)
+                                         + (tr(", {0:,} instances shown only").format(copies) if copies else "")
                                          + (tr(", {0} meshes in the file's hierarchy)").format(len(parts)) if len(parts) > 1 else ")"),
                                          5000)
 
@@ -1488,9 +1974,51 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("Save failed"), str(exc))
             return False
         backup.add_recent(self.path)
+        try:
+            project.prepare_scene(self.path)  # (in a Mule project: its brief and live folder are there from the start)
+        except OSError:
+            pass
         self._update_title()
         self.statusBar().showMessage(tr("Saved: {0}").format(self.path), 4000)
         return True
+
+    def init_project(self):
+        """File > New Mule Project: lay out a project folder (project.py) and save the open scene into its 04_mule."""
+        start = project.find(self.location)
+        start = os.path.dirname(start) if start else os.path.join(os.path.expanduser("~"), "Desktop")
+        root = QFileDialog.getExistingDirectory(self, tr("Choose or make the project folder (its name is the "
+                                                         "project's name)"), start)
+        if not root:
+            return False
+        if project.find(root) not in (None, os.path.abspath(root)):
+            QMessageBox.warning(self, tr("New Mule Project"), tr("„{0}“ lies inside the Mule project „{1}“ – "
+                                "choose a folder outside of it.").format(root, project.find(root)))
+            return False
+        fresh = not os.listdir(root) or os.path.isfile(os.path.join(root, project.MARKER))
+        if not fresh and QMessageBox.question(self, tr("New Mule Project"), tr("„{0}“ already has content. Add the "
+                "Mule folders to it? Nothing that is there is changed or moved.").format(root)) != QMessageBox.Yes:
+            return False
+        try:
+            root = project.create(root)
+        except OSError as exc:
+            QMessageBox.warning(self, tr("New Mule Project"), str(exc))
+            return False
+        self.statusBar().showMessage(tr("Mule project: {0}").format(root), 8000)
+        if self.path and project.find(self.path) == root:
+            return True  # (the scene already lies in it)
+        name = assoc.strip_ext(os.path.basename(self.path)) if self.path else os.path.basename(root)
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save the scene into the project"),
+                                              os.path.join(project.mule_folder(root), name + assoc.EXT), FILE_FILTER)
+        if not path:
+            return True
+        before, self.path = self.path, assoc.with_ext(path)
+        if not self.save_scene():
+            self.path = before
+        return True
+
+    def brief_start(self):
+        """Where the brief of the open scene goes by default: in a Mule project 05_built/<project>_brief, else beside it."""
+        return (project.brief_home(self.location) if self.path else None) or             os.path.join(self.scene_folder(), f"{self.scene_base()}_brief")
 
     @property
     def path(self):
@@ -1523,13 +2051,14 @@ class MainWindow(QMainWindow):
         task = brief.task_clean(read.brief(self.viewport.scene.core)[0])
         if folder is None and task.get("based_on"):  # review round
             return self._export_review_round(task, None, None)
-        target = folder or os.path.join(self.scene_folder(), f"{base}_brief")
+        target = folder or self.brief_start()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             brief.export(self.viewport.scene, self.viewport, target, base)
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = target
+        live.remember_brief(self.location, target)
         self.statusBar().showMessage(tr("Sketch Brief (via the AI assistant): {0}").format(target), 8000)
         return target
 
@@ -1541,7 +2070,7 @@ class MainWindow(QMainWindow):
     def export_brief(self):
         """Export the Sketch Brief (brief.md, brief.json, views, scene.usd, note images) into a folder."""
         from PySide6.QtWidgets import QDialog
-        from . import brief
+        from . import brief, review_round
         from .brief_dialog import BriefDialog
         scene = self.viewport.scene
         # selection as focus only if checked (otherwise a forgotten selection would narrow the brief)
@@ -1553,7 +2082,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         base = self.scene_base()
-        start = os.path.join(self.scene_folder(), f"{base}_brief")
+        start = self.brief_start()
         from . import timing_export
         old_task, clarified = read.brief(scene.core)  # (task and clarifications are in the core, object "brief")
         interp = read.shots(scene).interp
@@ -1561,7 +2090,7 @@ class MainWindow(QMainWindow):
                           clarified, interp if timing_export.has_cameras(scene) else None)
         if dlg.exec() != QDialog.Accepted:
             return
-        task = dlg.values()
+        task, switch = dlg.values(), dlg.switch_folder()
         if timing_export.has_cameras(scene) and dlg.timing_interp() != interp:
             self._set_timing_interp(dlg.timing_interp())  # remembered with the scene (also applies to the USD export)
         if task != old_task or dlg.clear_clarified:  # (Delete in the dialog: discard what was clarified with the AI)
@@ -1571,11 +2100,22 @@ class MainWindow(QMainWindow):
         copy_prompt = dlg.copy_prompt.isChecked()
         prefs.put("brief_copy_prompt", copy_prompt)
         if task.get("based_on"):  # review round for the running chat
-            return self._export_review_round(task, focus, data, copy_prompt, dlg)
-        folder = QFileDialog.getExistingDirectory(self, tr("Choose a folder for the Sketch Brief"), os.path.dirname(start))
-        if not folder:
-            return
-        target = os.path.join(folder, f"{base}_brief")
+            if not switch:
+                return self._export_review_round(task, focus, data, copy_prompt, dlg)
+            target = switch  # another type of brief in the same folder
+        else:
+            home = project.brief_home(self.location) if self.path else None  # (one brief per Mule project)
+            folder = QFileDialog.getExistingDirectory(self, tr("Choose a folder for the Sketch Brief"),
+                                                      home or os.path.dirname(start))
+            if not folder:
+                return
+            target = project.export_target(self.location, folder, base) if home else                 review_round.export_target(folder, base)
+            if target != home and os.path.basename(target) != f"{base}_brief" and review_round.is_brief(target):
+                # a brief with another name was picked (older version of the scene, or another object)
+                if QMessageBox.question(self, tr("Update brief"), tr("{0} already is a Sketch Brief. Update it with "
+                "the scene „{1}“? Its notes and pictures are replaced, results stay. (For a separate brief, choose a "
+                "folder outside of it.)").format(target, base)) != QMessageBox.Yes:
+                    return
         from . import brief_v4, recipes
         if task.get("recipe") and recipes.find(task["recipe"]) is None:
             # the chosen recipe went missing or broke after the dialog (e.g. edited meanwhile): never switch silently
@@ -1586,23 +2126,33 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, tr("Run in progress"), tr("A run is already going on in {0}. Rules, roles "
             "and hooks stay as they are; only content and "
             "pictures are rewritten (brief.md, project.md, "
-            "views, notes). Export anyway?").format(brief_v4.work_dir(target))) != QMessageBox.Yes:
+            "views, notes). Export anyway?").format(brief_v4.work_dir(target)) if not switch else
+            tr("A run is already going on in {0}. Changing the type of the brief ends its way of working: rules, roles "
+            "and hooks are replaced, results stay. Change it?").format(brief_v4.work_dir(target))) != QMessageBox.Yes:
                 return
         self.commit_boards()
+        saved = []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            files = brief.export(self.viewport.scene, self.viewport, target, base, focus=focus, data=data)
+            files = brief.export(self.viewport.scene, self.viewport, target, base, focus=focus, data=data,
+                                 switch=bool(switch), saved=saved)
         except Exception as exc:
             QMessageBox.warning(self, tr("Export failed"), str(exc))
             return
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = target
+        live.remember_brief(self.location, target)
         self.statusBar().showMessage(tr("Sketch Brief: {0} files in {1}").format(len(files), target), 8000)
         if copy_prompt and dlg.prompt_text():  # autoprompt for the AI chat (subscription): paste, the AI reads the brief
-            QApplication.clipboard().setText(dlg.prompt_text(target))
+            # (with a switch the sentence already names the brief's folder)
+            QApplication.clipboard().setText(dlg.prompt_text(None if switch else target))
             self.statusBar().showMessage(tr("Sketch Brief in {0} – autoprompt copied: start a new AI session in "
             "exactly this folder, then Ctrl+V").format(target), 10000)
+        if saved:  # nothing a run wrote is lost – say where it is
+            QMessageBox.information(self, tr("Update brief"), tr("{0} file(s) in this brief had been changed since the "
+            "last export. Mule saved them before replacing or removing them, in:\n{1}").format(
+                len(saved), os.path.join(brief_v4.work_dir(target), recipes.KEPT_DIR)))
 
     def _export_review_round(self, task, focus, data, copy_prompt=False, dlg=None):
         """"Builds on": export as a review round into the brief folder of the running chat (review_round.py) - without
@@ -1631,6 +2181,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         self.last_brief = base  # what was clarified (write_clarified) belongs into the brief of the running run
+        live.remember_brief(self.location, base)
         n = review_round.round_number(target)
         self.statusBar().showMessage(tr("Review round {0}: {1} files in {2}").format(n, len(files), target), 8000)
         if copy_prompt:
@@ -1772,8 +2323,13 @@ class MainWindow(QMainWindow):
         if self._confirm_discard():
             if self.recorder.active:
                 self.recorder.stop()
+            if self.live.active:
+                self.live.end()
             if self.review.active:
                 self.review.stop()  # Claude fetches the transcript later (review_read)
+            if self.__dict__.get("_review_layout_on"):
+                self.viewport.ws.review_tab = False
+                self._review_layout(False)  # (the next start begins in drawing: the outliner on top)
             prefs.settings().setValue("window_state", self.saveState())
             e.accept()
         else:

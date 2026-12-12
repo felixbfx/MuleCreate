@@ -35,7 +35,8 @@ from .lookup import (  # noqa: F401
 from .planes import (  # noqa: F401
     _drawings, drawing_images, drawing_plane, flipbook_planes, note_planes, painted_images, Plane, planes)
 from .meshes import (  # noqa: F401
-    mesh_frame, mesh_matrix, mesh_missing, mesh_net, mesh_normals, mesh_path)
+    has_proxies, mesh_frame, mesh_matrix, mesh_missing, mesh_net, mesh_normals, mesh_path, form_part,
+    proxy_twin, purpose_hidden, purpose_twin, purpose_holder, purpose_view, PURPOSE_KEY)
 from .notes import (  # noqa: F401
     _anchor_sources, _board, _note, _read, _Record, all_notes, Anchor, Arm, board_image, is_shot_note, Note, note,
     note_ids, note_location, note_size, notes, part_points, PROJECT_NOTE, project_note, SHOT_NOTE, videos)

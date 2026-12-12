@@ -687,7 +687,7 @@ def test_picture_caption_on_the_board_and_in_the_brief(h: H):
         assert "N1 Seat: 1 reference picture(s) without a caption" in md, "screenshot does not count"
         assert "N2 Shell: 1 reference picture(s) without a caption" in md
         project = open(os.path.join(folder, "project.md"), encoding="utf-8").read()  # Mule Default (light brief)
-        assert "the hero pictures `views/hero_*.png`" in project and "Say in your first message how many pictures you opened" in project
+        assert "the hero pictures `views/hero_*.png`" in project and "Note in `plan.md` how many pictures you opened" in project
         assert "2 reference picture(s) have no caption: propose one for each in your first message" in project
         ka.task(h.sc, {"recipe": "default"})  # Mule Legacy: first round with the picture list of the main chat
         brief.export(h.sc, h.v, folder, "note")

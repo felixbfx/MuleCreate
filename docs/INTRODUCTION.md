@@ -161,7 +161,7 @@ A loft is a curved surface through several cross-sections, like Skin in Houdini:
 
 - **1** Edit mode, edge mode: click the cross-sections one after another
 - **2** The click order is the order of the loft
-- **3** Shift+F: a curved surface through all of them (Ctrl+Shift+F: ring back to the first)
+- **3** Shift+F: a curved surface through all of them (Ctrl+Shift+F: straight from section to section, Ctrl+Alt+F: ring back to the first)
 - Closed sections give a tube, open ones a sheet; the surface follows its lines
 
 [← Extrude (X)](#9-extrude-x) · [Contents](#contents) · [Surface from lines (F) →](#11-surface-from-lines-f)
@@ -186,7 +186,7 @@ Points are where you can grab a line. Ctrl+click on a line adds a point exactly 
 ![Insert a point (Ctrl+click)](handbook/12_insert_point.png)
 
 - **1** Edit mode, point mode (key 1): line ends and corners show as points
-- **2** Ctrl+click on a line: a new point there, selected – drag it to reshape the line
+- **2** Ctrl+click on a line: a new point there, selected – keep dragging to reshape the line at once
 - Ctrl+click on a point deselects it; hold S and drag: slide points along their line
 
 [← Surface from lines (F)](#11-surface-from-lines-f) · [Contents](#contents) · [Delete points (point mode) →](#13-delete-points-point-mode)

@@ -6,8 +6,10 @@ Hardness is the angularity of the lines at a point (components.sharpness of the 
 shapes the lines at the point until they kink as strongly as set. Per continuing line (pair of edge pieces,
 hardness_pairs) the direction at the point is blended between soft (from neighbour to neighbour: the rounding runs
 through) and hard (each side straight toward the point) – one Hermite offset per side; the point itself and the
-neighbouring nodes stay put. Smoothing: edge pieces between two nodes are smoothed (components.smooth_points), fully
-smoothed every piece is the straight line between its nodes; the nodes stay."""
+neighbouring nodes stay put. Smoothing: edge pieces between two nodes are smoothed (components.smooth_points) with a
+radius in WORLD units (Felix 11.12.: the same value smooths the same, whatever object is selected – not relative to the
+edge length or the object's size); from a radius of the piece's length on it is the straight line between its nodes;
+the nodes stay."""
 from dataclasses import replace
 
 import numpy as np
@@ -31,12 +33,23 @@ def smooth_pieces(geo, lines=(), pieces=()):
     return list(dict.fromkeys(out))
 
 
-def smoothed(geo, pieces, value):
-    """The block with smoothed edge pieces (value 0 … 1; 1: straight lines between the nodes)."""
+SMOOTH_RADIUS_MIN, SMOOTH_RADIUS_MAX = 0.001, 10.0  # J slider 0 … 1: radius 1 mm … 10 m (logarithmic), world units
+
+
+def smooth_radius(value):
+    """Radius in world units for the J slider value 0 … 1 (0: unchanged) – a fixed scale, the same for every object."""
+    if value <= 0:
+        return 0.0
+    return SMOOTH_RADIUS_MIN * (SMOOTH_RADIUS_MAX / SMOOTH_RADIUS_MIN) ** min(float(value), 1.0)
+
+
+def smoothed(geo, pieces, radius, transform=model.ONE):
+    """The block with smoothed edge pieces: radius in world units (smooth_radius). The pieces are smoothed as world
+    points (transform: the object's – size, also non-uniform, counts) and written back relative to the object."""
     row_ids, locations = [], []
     for lid, a, b in pieces:
         rows = geo.line(lid).idx[a:b + 1]
-        new = components.smooth_points(geo.P[rows], value)
+        new = transform.local(components.smooth_points(transform.world(geo.P[rows]), radius))
         row_ids.extend(rows[1:-1].tolist())
         locations.extend(new[1:-1])
     return model.offset(geo, row_ids, np.array(locations).reshape(-1, 3)) if row_ids else geo

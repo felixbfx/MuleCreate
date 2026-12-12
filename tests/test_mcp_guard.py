@@ -82,3 +82,21 @@ def test_a_page_cannot_send_without_asking_first(h):
         assert _ask(mod, {}) == (415, 0)
         status, ran = _ask(mod, {"Origin": "https://example.com", "Access-Control-Request-Method": "POST"}, "OPTIONS")
         assert status >= 400 and ran == 0  # the question is never answered with a permission
+
+
+def test_houdini_keeps_the_answer_of_a_long_call(h):
+    """A call over the time limit says so and keeps running; the tool wait gets its answer, once."""
+    import threading
+    mod = _houdini()
+    mod.TIMEOUT = 0.05
+    box, done = {}, threading.Event()
+    for _twice in range(2):
+        try:
+            mod._answer(box, done)
+            raise AssertionError("not finished yet")
+        except TimeoutError as exc:
+            assert "wait" in str(exc)
+    box["result"] = ("built", False)
+    done.set()
+    assert mod._wait_late() == ("built", False)
+    assert "nothing is running" in mod._wait_late()[0][0]["text"]

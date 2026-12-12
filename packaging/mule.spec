@@ -20,7 +20,7 @@ datas = [(os.path.join(ROOT, "bible", "sketch_machine_bible.md"), "bible"),
          (os.path.join(ROOT, "sketch_machine", "review_transcribe.py"), "sketch_machine")]
 # Brief recipes that come with Mule – the export copies them into the brief folder: Mule Legacy (brief_package: rules,
 # roles, hooks, measuring tools) and brief_recipes/ (Mule Default = the light brief, which borrows Legacy's tools; Mule Image)
-for folder in ("brief_package", "brief_recipes"):
+for folder in ("brief_package", "brief_recipes", "live_kit"):
     for base, _dirs, files in os.walk(os.path.join(ROOT, "sketch_machine", folder)):
         if os.sep + "tests" in base or "__pycache__" in base:
             continue

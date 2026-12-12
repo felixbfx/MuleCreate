@@ -47,7 +47,7 @@ def test_final_still_frame_is_waited_for(h: H):
     anim.movie.setSpeed(400)
     t0 = time.monotonic()
     assert anim.play()
-    _wait(lambda: calls, 3)
+    _wait(lambda: calls, 8)  # (a coarse system timer plays it slower)
     assert calls and calls[0] - t0 > 1.0, "four times as fast: 4.6 s become a good 1.1 s"
     _wait(lambda: not anim.isVisible(), 1)
 

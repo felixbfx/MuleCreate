@@ -33,6 +33,13 @@ def _root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def side_copy(root=None):
+    """A side working copy (.claude/worktrees/<name>: prototypes, agents) never takes the double-click: once registered,
+    every double-click would start it again and it would register itself again - the scenes then open in old code."""
+    parts = os.path.normcase(os.path.abspath(root or _root())).replace("\\", "/").split("/")
+    return any(a == ".claude" and b == "worktrees" for a, b in zip(parts, parts[1:]))
+
+
 def command():
     """Command with which Windows opens a scene (%1 = file)."""
     if getattr(sys, "frozen", False):  # finished program
@@ -63,7 +70,7 @@ def entries():
 def register():
     """Register the association if it is missing or points to another Mule -> True if something was written.
     Windows only; errors (locked registry) have no consequences."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or (not getattr(sys, "frozen", False) and side_copy()):
         return False
     try:
         import winreg

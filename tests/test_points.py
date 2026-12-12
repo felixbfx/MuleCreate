@@ -255,8 +255,8 @@ def test_export_with_hardness(h: H):
 
 
 def test_smoothing_down_to_straight(h: H):
-    """J: half smoothed, the jitter disappears (the shape stays roughly), fully smoothed the edge is straight; the ends
-    stay. One undo step per drag, Esc leaves nothing."""
+    """J: radius 10 cm (world), the jitter disappears (the 4 m arc stays roughly), fully smoothed (10 m) the edge is
+    straight; the ends stay. One undo step per drag, Esc leaves nothing."""
     h.new_scene()
     oid = ka.object(h)
     t = np.linspace(0, 1, 121)
@@ -274,12 +274,12 @@ def test_smoothing_down_to_straight(h: H):
     h.key(Qt.Key_J)
     assert h.v.ws.value_tool == "smooth"
     QTest.mousePress(h.v, Qt.LeftButton, Qt.NoModifier, p0.toPoint())
-    h.move(QPointF(p0.x() + 30, p0.y()), Qt.LeftButton)
-    h.move(QPointF(p0.x() + 60, p0.y()), Qt.LeftButton)  # 0,3
+    h.move(QPointF(p0.x() + 50, p0.y()), Qt.LeftButton)
+    h.move(QPointF(p0.x() + 100, p0.y()), Qt.LeftButton)  # 0.5: radius 10 cm in the world (shapes.smooth_radius)
     jitter = lambda p: float(np.abs(np.diff(p[:, 2], 2)).mean())
     assert jitter(ref.points) < 0.3 * jitter(pts) and ref.points[:, 2].max() > 0.5, "jitter gone, arc stays"
     h.key(Qt.Key_Escape)
-    QTest.mouseRelease(h.v, Qt.LeftButton, Qt.NoModifier, QPoint(int(p0.x()) + 60, int(p0.y())))
+    QTest.mouseRelease(h.v, Qt.LeftButton, Qt.NoModifier, QPoint(int(p0.x()) + 100, int(p0.y())))
     h.pump(0.02)
     assert np.allclose(ref.points, pts), "Esc: unchanged"
     steps = len(h.sc.core._undo)

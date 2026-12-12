@@ -64,6 +64,14 @@ def _absolute(settings, basis):
     return settings
 
 
+def _own(settings):
+    """A copy of a part of the live review (live.py) is a mesh like any other: newer versions go to the original."""
+    if "live" in settings or "live_root" in settings or "live_fixed" in settings:  # (a copy of a fixed part is no fixed part)
+        settings = {("live_copy" if k == "live" else k): v for k, v in settings.items()
+                    if k not in ("live_root", "live_fixed", "live_version", "live_folder")}
+    return settings
+
+
 def copied(core, ids, lines=None, basis=None):
     """What is selected -> clipboard. ids: selected objects and surfaces; lines: {object id: [line id]}. A null
     comes with everything below it, a line object with its surfaces and its painting (they belong to it). basis: folder
@@ -86,7 +94,7 @@ def copied(core, ids, lines=None, basis=None):
             tree.update(under)
             whole += under
     whole = [i for i in core.objects if i in set(whole)]  # (scene order)
-    objects = [_snapshot(core.objects[i], settings=_absolute(core.objects[i].settings, basis)) for i in whole]
+    objects = [_snapshot(core.objects[i], settings=_own(_absolute(core.objects[i].settings, basis))) for i in whole]
     parts = []
     for oid in dict.fromkeys(list(surfaces) + list(lines or {})):
         if oid in whole:
@@ -221,7 +229,7 @@ def _with_new_ids(snapshot, ue):
         surfaces.append(replace(fl, id=card[fl.id], border=tuple(_entry(e, ue) for e in fl.border), data=data))
     paint = tuple(replace(s, id=card[s.id], data=_data_flipped(s.data, ue),
                         on_surface=(card[s.on_surface[0]], s.on_surface[1]) if s.on_surface is not None else None) for s in snapshot["paint"])
-    return model.Geo(geo.P, lines, geo.A), tuple(surfaces), paint
+    return model.Geo(geo.P, lines, geo.A, net=geo.net), tuple(surfaces), paint
 
 
 def copy_name(core, name, kind):

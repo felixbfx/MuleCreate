@@ -9,12 +9,14 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-                               QInputDialog, QLabel, QMenu, QSlider, QWidget, QWidgetAction)
+                               QGridLayout, QInputDialog, QLabel, QMenu, QPushButton, QSlider, QWidget,
+                               QWidgetAction)
 
 from ..camera import Camera, view_for_back
 from ..gizmo import TOOLS, TransformGizmo
 from ..note_tool import NotesTool
 from .. import light as light_mod
+from .. import look as look_mod
 from ..renderer import Renderer, ortho_matrix, projection_matrix
 from .. import components, fill, network, shapes
 from ..workspace import SHARED, Workspace

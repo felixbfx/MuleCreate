@@ -28,6 +28,28 @@ def base_of(folder):
     return folder
 
 
+def brief_around(folder):
+    """The brief a folder belongs to – itself, a round, or any folder inside it (image/, views/ …) – or None."""
+    if not folder:
+        return None
+    here = base_of(folder)
+    if os.path.isfile(os.path.join(here, "brief.json")):
+        return here
+    while os.path.dirname(here) != here:
+        here = os.path.dirname(here)
+        if all(os.path.isfile(os.path.join(here, f)) for f in ("brief.json", "brief.md")):
+            return here
+    return None
+
+
+def export_target(folder, name):
+    """Where a normal export goes when the artist picked `folder`: a brief (or a folder inside one) is updated in
+    place, never a second brief inside it (2026-12-04); any other folder gets <name>_brief."""
+    if os.path.basename(os.path.normpath(folder)) == f"{name}_brief":
+        return folder  # (its own brief folder, still empty – a Mule project makes it when the scene is saved)
+    return brief_around(folder) or os.path.join(folder, f"{name}_brief")
+
+
 def is_brief(folder):
     return bool(folder) and os.path.isfile(os.path.join(base_of(folder), "brief.json"))
 
@@ -62,14 +84,16 @@ def previous(base, skip=None):
     """(brief.json of the last export: last round, otherwise the brief, folder) or (None, None). skip: not this round
     (it is being written right now)."""
     base = base_of(base)
-    for _, f in reversed(rounds(base)):
-        if skip and os.path.abspath(f) == os.path.abspath(skip):
+    whole = _load(base)
+    # rounds from before the brief itself was exported anew (e.g. the image brief became a build brief) are older than it
+    after = (whole or {}).get("rounds_before") or 0
+    for n, f in reversed(rounds(base)):
+        if n <= after or (skip and os.path.abspath(f) == os.path.abspath(skip)):
             continue
         data = _load(f)
         if data is not None:
             return data, f
-    data = _load(base)
-    return (data, base) if data is not None else (None, None)
+    return (whole, base) if whole is not None else (None, None)
 
 
 def _load(folder):

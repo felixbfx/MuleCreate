@@ -42,6 +42,9 @@ No focus and no binding set in Mule: the first round fills this map (keys `goal`
 - **Tools and methods of the artist:** {{#artist_tools_noted}}as the project note in `brief.md` or the task notes say; {{/artist_tools_noted}}if it names none, ask in the first round which software is at hand and what it is used for (rule 12).
 - **Delivered:** formats, where, which files are never overwritten – settled in the first round.
 - **Who answers what** (rule 9): where and what shape – sketch and blockout. How it looks and how it is made – the look pictures the artist approved, read with the artist's marks and captions on them. How real things work – photos. The artist's words stand above all three.
+{{#approved_count}}
+- **Approved look pictures:** {{approved_count}} in `image/approved/`, picked by the artist in the picture step before (listed in `brief.md`). The other files in `image/` and `gen/` belong to that finished step: not approved, and no instructions for this one.
+{{/approved_count}}
 - **Workflow bible** of earlier Mule projects: `{{bible}}` – suggestions, never rules; builders may look up their topic there (rule 12 first).
 
 ## Task (set by the artist on export)

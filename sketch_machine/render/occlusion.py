@@ -4,7 +4,7 @@ import moderngl
 import numpy as np
 
 from .. import counters
-from .common import OCCL_LIB, OCCL_VIEW, SURF_DATA
+from .common import OCCL_LIB, OCCL_VIEW, PLACED_LIB, SURF_DATA
 
 
 # Coverage map: per pixel the frontmost covering layer (surfaces, meshes). Drawing aids and
@@ -38,9 +38,11 @@ uniform mat4 mvp;
 uniform mat4 model;
 in vec3 in_pos;
 out vec3 v_world;
+""" + PLACED_LIB + """
 void main() {
-    v_world = (model * vec4(in_pos, 1.0)).xyz;
-    gl_Position = mvp * vec4(in_pos, 1.0);
+    vec4 p = placed(in_pos);
+    v_world = (model * p).xyz;
+    gl_Position = mvp * p;
 }
 """
 
@@ -149,7 +151,9 @@ assert "v_slot" in OCCL_SURF_FS and "acc_value = surf" in OCCL_ACC_SURF_FS
 
 class OcclusionMixin:
     def _occl_uniforms(self, prog, owner=None, under=None):
-        """Coverage map to a program: owner = surface id (drawing aids), under = opacity on a surface."""
+        """Coverage map to a program: owner = surface id (drawing aids), under = opacity on a surface. (Also the haze: every
+        program that draws visible colour comes through here or _light_uniforms.)"""
+        self._fog_uniforms(prog)
         if "occl_on" not in prog:
             return
         prog["occl_on"].value = 1.0 if self._occl_on else 0.0
@@ -186,12 +190,23 @@ class OcclusionMixin:
         """Coverage map: per pixel the frontmost covering layer - surfaces and meshes - with distance to the camera
         (world units), |cos| between view and normal, radius (tolerance) and surface id. Surfaces, drawing aids
         and strokes compare themselves against it (cover() in OCCL_LIB): what belongs to the frontmost surface or lies in front of it
-        is drawn, everything clearly behind it is not (X-Ray: softly) - independent of order and zoom level."""
-        self._occl_on = False
-        meshes = [(m, t) for m, t in meshes if m.geo.triangle_count]
+        is drawn, everything clearly behind it is not (X-Ray: softly) - independent of order and zoom level.
+        Made anew only when something it depends on has changed (_occl_frame_key): a repaint with still camera and the
+        same scene (hover, outliner, overlay) keeps the map of the last frame."""
+        meshes = [(m, t) for m, t in meshes if meshes_mod.drawn(m.geo)]
         surfaces = [s for s in surfaces if s["count"] and s.get("occlude", True)]  # helper surfaces hide nothing
         if not meshes and not surfaces:
+            self._occl_on, self._occl_key = False, None
             return
+        key = self._occl_frame_key(vp, size, meshes, surfaces)
+        old = self._occl_key
+        if old is not None and self._occl is not None and self._occl[2] == size and len(old[0]) == len(key[0]) \
+                and all(a is b for a, b in zip(old[0], key[0])) and old[1] == key[1]:
+            self._occl_on, self._occl_dense_on = True, True
+            return
+        self._occl_key = None  # (until the map is complete)
+        self._occl_on = False
+        counters.C["verdeckung_neu"] += 1
         ctx = self.ctx
         if self._occl is None or self._occl[2] != size:
             if self._occl is not None:
@@ -226,7 +241,7 @@ class OcclusionMixin:
                 # large mesh (a whole airplane) a small sketch behind it would shine through far
                 prog["radius"].value = MESH_OCCL_RADIUS
                 prog["mesh_id"].value = float(mesh.id)
-                self._mesh_buffers(mesh.geo).occl.render(moderngl.TRIANGLES)
+                self._render_mesh("occl", prog, mesh.geo)
         if surfaces:  # surfaces cover like meshes (lines on them belong to them: tolerance via their id)
             prog = self.occl_surf_prog
             prog["vp"].write(common_mod._mat_bytes(vp))
@@ -255,7 +270,7 @@ class OcclusionMixin:
                 self._occl_owner(prog, owner=mesh.id)
                 prog["mvp"].write(common_mod._mat_bytes(vp @ mesh.xform))
                 prog["model"].write(common_mod._mat_bytes(mesh.xform))
-                self._mesh_buffers(mesh.geo).occl_acc.render(moderngl.TRIANGLES)
+                self._render_mesh("occl_acc", prog, mesh.geo)
         if surfaces:
             prog = self.occl_acc_surf_prog
             prog["vp"].write(common_mod._mat_bytes(vp))
@@ -266,6 +281,29 @@ class OcclusionMixin:
             vao.render(moderngl.TRIANGLES, vertices=self._surface_corners())
             counters.C["zeichenaufrufe"] += 1
         self._occl_dense_on = True
+        self._occl_key = key
+
+    def _occl_frame_key(self, vp, size, meshes, surfaces):
+        """What the coverage map is made of -> (objects compared by identity, values compared by value). Meshes: the
+        geometry (with its scatter) by identity, matrix and id by value - the block by identity with its vis_rev
+        (visibility and placement of its parts). Surfaces: their buffer, slot numbers and table by identity (each is
+        a new object when written), shape and transform table by their revisions. The tint of a mesh, light, haze and
+        X-Ray do not go into the map (X-Ray only through the mesh list: the renderer passes the meshes only when they
+        cover)."""
+        eye, back, ortho = self._view
+        refs, vals = [], [size, np.asarray(vp, "f8").tobytes(), np.asarray(eye, "f8").tobytes(),
+                          np.asarray(back, "f8").tobytes(), bool(ortho)]
+        for m, _t in meshes:
+            if isinstance(m, meshes_mod._MeshBlock):
+                refs.append(m)
+                vals.append(m.vis_rev)
+            else:
+                refs.append(m.geo)
+                vals.append((np.asarray(m.xform, "f8").tobytes(), float(m.id)))
+        if surfaces:
+            refs += [self._surface_buf, self._slot_buf, self._surf_table, self._transform_tex]
+            vals += [self._surface_geo_rev, self._transform_rev, self._surface_end]
+        return refs, tuple(vals)
 
     # --- Picking ---
     def update_pick(self, size, cam, proj, meshes):
@@ -305,12 +343,12 @@ class OcclusionMixin:
             if in_block:
                 self._draw_block(block, "pick", vp, vis_col=2)
         for i, mesh in enumerate(meshes):
-            if i in in_block or mesh.geo.triangle_count == 0:
+            if i in in_block or not meshes_mod.drawn(mesh.geo):
                 continue
             prog["mvp"].write(common_mod._mat_bytes(vp @ mesh.xform))
             prog["model"].write(common_mod._mat_bytes(mesh.xform))
             prog["mesh_index"].value = float(i + 1)
-            self._mesh_buffers(mesh.geo).pick.render(moderngl.TRIANGLES)
+            self._render_mesh("pick", prog, mesh.geo)
         ctx.enable_only(moderngl.NOTHING)
         self._pick_meshes = list(meshes)
         self._pick_key = key

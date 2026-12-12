@@ -23,9 +23,12 @@ Without a window: the camera comes as `Projection`, the nets of the surfaces via
 """
 from dataclasses import dataclass
 
+import time
+
 import numpy as np
 
 from . import model
+from .. import geometry
 from .tool import node as node_from
 
 EQUAL_PX = 1.5  # lines that lie this close together in the image count as on top of each other: the front one wins
@@ -116,6 +119,11 @@ class Nets:
     snapshot: changes when the same records yield a different net (e.g. the display resolution)."""
     snapshot = None
 
+    @staticmethod
+    def scatter(o):
+        """The scatter of an imported mesh – the core's own nets know none (meshes are not in the core)."""
+        return None
+
     def __call__(self, o, fl):
         if fl is None:
             return None
@@ -148,6 +156,12 @@ class DisplayNets(Nets):
 
     def __init__(self, quality=1.0, fine=True):
         self.snapshot = (float(quality), bool(fine))
+
+    @staticmethod
+    def scatter(o):
+        """The scatter of an imported mesh (geometry.Scatter: copies that are only shown) – one hits what one sees."""
+        g = o.geo.net
+        return None if g is None else g.scatter
 
     def __call__(self, o, fl):
         from . import read
@@ -280,12 +294,12 @@ class Triangles:
     def __init__(self, points, triangles):
         v = np.asarray(points, float)
         t = np.asarray(triangles, np.int64).reshape(-1, 3)
-        corners = v[t]
-        self.v0, self.e1, self.e2 = corners[:, 0], corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+        c0, c1, c2 = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]  # (three flat tables: a third of the time of one (M, 3, 3))
+        self.v0, self.e1, self.e2 = c0, c1 - c0, c2 - c0
         if len(t):
             start = np.arange(0, len(t), BLOCK)
-            self.lo = np.minimum.reduceat(corners.min(axis=1), start, axis=0)
-            self.hi = np.maximum.reduceat(corners.max(axis=1), start, axis=0)
+            self.lo = np.minimum.reduceat(np.minimum(np.minimum(c0, c1), c2), start, axis=0)
+            self.hi = np.maximum.reduceat(np.maximum(np.maximum(c0, c1), c2), start, axis=0)
             self.box = (self.lo.min(axis=0), self.hi.max(axis=0))
         else:
             self.lo = self.hi = np.zeros((0, 3))
@@ -319,25 +333,82 @@ class Triangles:
         return float(s[k]), int(i[k])
 
 
+class ScatterRays:
+    """The copies of a scatter (geometry.Scatter) prepared for a ray: first the box of every instance (all at once),
+    then front to back the ray taken into the instance (inverse placement – the parameter on the ray stays the same)
+    and cut with the triangles of its prototype, prepared once per prototype. Exact: what is hit is a triangle that is
+    drawn, never empty space in a box."""
+    __slots__ = ("sc", "inv", "shift", "protos", "box")
+
+    def __init__(self, sc):
+        self.sc = sc
+        m = sc.matrices.astype(np.float64)
+        self.inv = np.linalg.inv(m[:, :, :3]) if len(m) else np.zeros((0, 3, 3))
+        self.shift = m[:, :, 3]
+        self.protos = {}
+        self.box = sc.bbox if sc.instance_count else None
+
+    def _proto(self, k):
+        t = self.protos.get(k)
+        if t is None:
+            (a, n), (fa, fn) = self.sc.proto_vertices[k], self.sc.proto_faces[k]
+            t = self.protos[k] = Triangles(self.sc.vertices[a:a + n], self.sc.faces[fa:fa + fn] - a)
+        return t
+
+    def cut(self, u, r, half=()):
+        """The frontmost intersection of the ray u + s·r (s > 0) with an instance -> (s, number of the instance) or
+        None. half: half-spaces (n, c) in object space, as Triangles.cut."""
+        best = None
+        for a, i in _from_front(self.sc.lo, self.sc.hi, u, r):
+            if best is not None and a > best[0]:
+                break
+            inv, b = self.inv[i], self.shift[i]
+            m = self.sc.matrices[i].astype(np.float64)
+            local_half = tuple((m[:, :3].T @ n, float(n @ b) + c) for n, c in half)
+            hit = self._proto(int(self.sc.proto[i])).cut(inv @ (u - b), inv @ r, local_half)
+            if hit is not None and (best is None or hit[0] < best[0]):
+                best = (hit[0], i)
+        return best
+
+
+def scatter_rays(sc):
+    """ScatterRays of a scatter – made once, at the first ray (it is immutable)."""
+    if sc.rays is None:
+        sc.rays = ScatterRays(sc)
+    return sc.rays
+
+
 class _NetBundle:
     """The nets of an object for the ray: per shown surface (or for the mesh: holder = the object) its net
-    and its box. A net is prepared for intersection (triangles) only when a ray hits its box –
+    and its box; a mesh with scatter has it as a second entry (the geometry.Scatter itself, same holder and id). A net is prepared for intersection (triangles) only when a ray hits its box –
     and then once: derived on the record, holds as long as the net is the same."""
     __slots__ = ("ids", "holder", "nets", "lo", "hi", "box")
 
     def __init__(self, ids, holder, nets):
         self.ids, self.holder, self.nets = ids, holder, nets
         if nets:
-            self.lo = np.array([np.min(n[0], axis=0) for n in nets], float)
-            self.hi = np.array([np.max(n[0], axis=0) for n in nets], float)
+            # (a mesh knows its box from loading: not every point looked at again – harbour 05.12.: 2.7 s at the first pick)
+            boxes = [n.bbox if isinstance(n, geometry.Scatter) else
+                     _known_box(h, n[0]) or (np.min(n[0], axis=0), np.max(n[0], axis=0)) for h, n in zip(holder, nets)]
+            self.lo = np.array([b[0] for b in boxes], float)
+            self.hi = np.array([b[1] for b in boxes], float)
             self.box = (self.lo.min(axis=0), self.hi.max(axis=0))
         else:
             self.lo = self.hi = np.zeros((0, 3))
             self.box = None
 
     def triangles(self, j):
+        """What a ray is cut with: Triangles – or ScatterRays for a mesh's scatter (then the number is an instance)."""
         n = self.nets[j]
+        if isinstance(n, geometry.Scatter):
+            return scatter_rays(n)
         return model.derived(self.holder[j], "auswahl.dreiecke", (n[0], n[1]), lambda: Triangles(n[0], n[1]))
+
+
+def _known_box(holder, points):
+    """The box of an imported mesh's points as its geometry block knows it, None if these are other points."""
+    g = getattr(getattr(holder, "geo", None), "net", None)
+    return g.bbox if g is not None and g.vertices is points else None
 
 
 def _surface_shown(fl, sw):
@@ -353,6 +424,9 @@ def _net_bundle(o, sw, nets):
             n = nets(o, None)
             if n is not None and len(n[1]):
                 ids, holder, out = [None], [o], [n]
+            sc = nets.scatter(o)
+            if sc is not None and sc.instance_count:
+                ids, holder, out = ids + [None], holder + [o], out + [sc]
             return _NetBundle(ids, holder, out)
         for fl in o.surfaces:
             if not _surface_shown(fl, sw):
@@ -501,7 +575,8 @@ def vis(scene, switches=Switches(), copies=None, nets=None):
 @dataclass(frozen=True, eq=False)
 class Hit:
     """What was hit. kind: "line" (part = line id, position = piece), "point" (part = line id, position =
-    position in the line), "surface" (part = surface id), "mesh", "plane". who: a copy was hit – the
+    position in the line), "surface" (part = surface id), "mesh" (position: its triangle; -1 - k: instance k of
+    its scatter), "plane". who: a copy was hit – the
     id of whoever produces it."""
     kind: str
     object: int
@@ -683,11 +758,25 @@ def ray_hit(si, u, r, only=None, copies=None, parts=None):
                 continue
             hit = bundle.triangles(j).cut(ul, rl, e.half)
             if hit is not None and (best is None or hit[0] < best[0]):
-                best = (hit[0], e, bundle.ids[j], hit[1])
+                scattered = isinstance(bundle.nets[j], geometry.Scatter)
+                best = (hit[0], e, bundle.ids[j], -1 - hit[1] if scattered else hit[1])
     if best is None:
         return None
     s, e, fid, triangle = best
     return Hit("mesh" if e.o.kind == "mesh" else "surface", e.o.id, fid, triangle, u + s * r, 0.0, s, e.who)
+
+
+def warm(si, stop=lambda: False):
+    """Prepare every net of the scene for the ray ahead of time (a review, a live review: the first pick in the harbor
+    built them all at once – 3.3 s frozen, Felix 05.12.). Safe in a thread of its own: it only fills the derived cache,
+    the first one to finish keeps it; stop() -> True ends it early."""
+    for e in list(si.entries):
+        bundle = _net_bundle(e.o, si.switches, si.nets)
+        for j in range(len(bundle.nets)):
+            if stop():
+                return
+            bundle.triangles(j)
+            time.sleep(0.002)  # (in a thread: the window keeps its share of the time)
 
 
 def surface_at_ray(si, projection, x, y, only=None, copies=None, parts=None):

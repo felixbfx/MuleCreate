@@ -140,12 +140,26 @@ class Camera:
 
     MIN_DIST, MAX_DIST = 0.2, 100000.0  # 100 km: clip planes grow along (vp._near/_far), the limit only protects the numbers
 
-    def dolly(self, amount):
+    def dolly(self, amount, point=None):
         """Zoom continuously (same factor per mouse distance) - never a jump: if the camera is already outside the
-        limits (e.g. after framing), it continues from there."""
-        dist = self.dist * math.exp(-amount)
-        lo, hi = min(self.MIN_DIST, self.dist), max(self.MAX_DIST, self.dist)
-        self.dist = max(lo, min(hi, dist))
+        limits (e.g. after framing), it continues from there. Without point: towards the orbit centre (target). With
+        point (in the world): this point stays where it is in the image and the orbit centre moves to its depth, so
+        however far away the thing under the cursor is, the zoom gets there (orthographic: the image does not depend on
+        the depth, but orbiting on from there does not jump)."""
+        off = np.zeros(3)  # from the target to the point, across the view
+        if point is not None:
+            off = np.asarray(point, float) - self.target
+            ahead = float(off @ self.back)
+            off = off - ahead * self.back
+            if self.ortho:
+                self.target = self.target + ahead * self.back
+            elif self.dist - ahead > 1e-6:  # (behind the camera: the old depth)
+                self.target = self.target + ahead * self.back
+                self.dist -= ahead
+        before = self.dist
+        lo, hi = min(self.MIN_DIST, before), max(self.MAX_DIST, before)
+        self.dist = max(lo, min(hi, before * math.exp(-amount)))
+        self.target = self.target + (1.0 - self.dist / before) * off
 
     # --- Fahrten ---
     def state(self):

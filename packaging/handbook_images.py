@@ -784,7 +784,7 @@ def loft(h, s):
     s.save("10_loft", "Loft (Shift+F)",
            [(1, "Edit mode, edge mode: click the cross-sections one after another"),
             (2, "The click order is the order of the loft"),
-            (3, "Shift+F: a curved surface through all of them (Ctrl+Shift+F: ring back to the first)"),
+            (3, "Shift+F: a curved surface through all of them (Ctrl+Shift+F: straight from section to section, Ctrl+Alt+F: ring back to the first)"),
             (None, "Closed sections give a tube, open ones a sheet; the surface follows its lines")],
            "A loft is a curved surface through several cross-sections, like Skin in Houdini: draw the sections, select "
            "them in order, press Shift+F.")
@@ -843,7 +843,7 @@ def insert_point(h, s):
     s.snap("Step 2 · Ctrl+click on the line", crop)
     s.save("12_insert_point", "Insert a point (Ctrl+click)",
            [(1, "Edit mode, point mode (key 1): line ends and corners show as points"),
-            (2, "Ctrl+click on a line: a new point there, selected – drag it to reshape the line"),
+            (2, "Ctrl+click on a line: a new point there, selected – keep dragging to reshape the line at once"),
             (None, "Ctrl+click on a point deselects it; hold S and drag: slide points along their line")],
            "Points are where you can grab a line. Ctrl+click on a line adds a point exactly there.")
 
@@ -1063,7 +1063,7 @@ def brief_dialog(h, s):
             (4, "Brief recipe with one line on what the brief is – Mule Default, Mule Image (look pictures "
                 "first) or your own (…)"),
             (5, "Autoprompt: a ready sentence for the AI chat lands on the clipboard (its text folded below)"),
-            (None, "Then choose a folder; start your AI assistant (Claude Code, Codex …) in that brief folder")],
+            (None, "Then choose a folder; start your AI assistant in that brief folder")],
            "The Sketch Brief is the hand-over to the AI: a folder with pictures, notes, the scene as USD and working "
            "rules. The dialog asks only for what the AI cannot read from the scene.")
 

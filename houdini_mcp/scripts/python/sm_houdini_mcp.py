@@ -1,14 +1,16 @@
 """Slim MCP server for Houdini: Claude/Astra work through Python (hou) and VEX instead of hundreds of single tools.
 Runs in Houdini on http://127.0.0.1:PORT/mcp (local only, Streamable HTTP, answers as JSON) – same pattern as
-sketch_machine/mcp_server.py. Every call runs in the main thread (hdefereval); in hython directly, behind a lock.
+sketch_machine/mcp_server.py. Every call runs in the main thread (hdefereval; in hython: serve()).
 
 Start: automatically via the Houdini package (uiready.py), by hand: import sm_houdini_mcp; sm_houdini_mcp.start()
+– without the UI, in hython: sm_houdini_mcp.serve()
 Hooking up (.mcp.json): {"mcpServers": {"houdini_code": {"type": "http", "url": "http://127.0.0.1:8771/mcp"}}}"""
 import base64
 import contextlib
 import io
 import json
 import os
+import queue
 import tempfile
 import threading
 import traceback
@@ -34,6 +36,9 @@ Houdini, driven by code. Work in Python (hou) and VEX – no node-by-node tool c
 - Keep networks readable for the artist, not as one lump of code: one wrangle / Python SOP per purpose, named by what
   it does (e.g. cable_path, bolt_pattern), a short comment header in the code, a network box per group of parts,
   an OUT null at the end. A dozen well-named nodes beat a hundred anonymous ones – and beat one 800-line wrangle.
+- Layout: new nodes that nobody placed are arranged by the server after the call, without moving what was there. Check
+  a network you built with the network tool (picture + overlaps) and arrange it yourself where it can read better.
+- Before using a node you are not sure about, look it up with node_type (parameter names, menu tokens, inputs).
 - Hard-surface polygon modelling belongs in Blender unless the artist says otherwise; Houdini is for procedural parts
   (cables, hoses, patterns, arrays, scattering), rigs, assembly and export.
 - Look before changing: inspect (networks, rigs, HDAs) and geo (geometry) give compact summaries. Never move nodes
@@ -74,6 +79,23 @@ TOOLS = [
          "run_over": {"type": "string", "enum": ["points", "prims", "vertices", "detail", "numbers"]},
          "display": {"type": "boolean", "description": "set display/render flag on it (default: only when created)"}},
          "required": ["path", "code"], "additionalProperties": False}},
+    {"name": "network",
+     "description": "Picture of a network as the artist sees it in the network editor (nodes with names, types, flags, "
+                    "wires, network boxes, sticky notes; errors red) plus what is wrong with the layout: overlapping "
+                    "nodes, wires that run upwards. Works without the UI.",
+     "inputSchema": {"type": "object", "properties": {"path": _S}, "required": ["path"], "additionalProperties": False}},
+    {"name": "node_type",
+     "description": "Look up a node type before using it: inputs, outputs, parameters with label, default and menu tokens. "
+                    "name = type name (copytopoints) or the path of a node; an unknown name returns similar ones. "
+                    "search: only parameters whose name or label contains this.",
+     "inputSchema": {"type": "object", "properties": {
+         "name": _S, "search": _S,
+         "category": {"type": "string", "description": "Sop (default), Object, Lop, Dop, Vop, Driver, Cop, Chop, Top …"}},
+         "required": ["name"], "additionalProperties": False}},
+    {"name": "wait",
+     "description": "After a call that took longer than the time limit and kept running in Houdini: wait for it and get "
+                    "its answer (call again while it is still running).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "problems",
      "description": "All nodes with errors or warnings below a path (default /), with their messages.",
      "inputSchema": {"type": "object", "properties": {"path": _S}, "additionalProperties": False}},
@@ -281,21 +303,222 @@ def problems(path="/"):
     return "\n".join(out) or f"no errors or warnings below {path}"
 
 
+# --- Layout -----------------------------------------------------------------------------------------------------
+
+def _box(item):
+    """(x0, y0, x1, y1) of a network item. A node's name stands to the right of it and needs its room."""
+    p, s = item.position(), item.size()
+    name = 0.13 * len(item.name()) if isinstance(item, hou.Node) else 0.0
+    return p[0], p[1], p[0] + s[0] + name, p[1] + s[1]
+
+
+def _hit(a, b, gap=0.0):
+    return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
+
+
+def _newest():
+    """(scene file, highest session id): nodes with a higher one are newer."""
+    return hou.hipFile.path(), max((n.sessionId() for n in hou.root().allSubChildren(recurse_in_locked_nodes=False)),
+                                   default=0)
+
+
+def _place_new(before):
+    """Arrange the nodes made since _newest() that still lie at the origin, as nobody placed them: among themselves like
+    the L key, then as a block below what feeds them, otherwise beside the network. Nothing that was there moves.
+    -> how many. Placing is cosmetic: it never makes a call fail."""
+    if hou.hipFile.path() != before[0]:
+        return 0  # (another scene was opened: its nodes are the artist's)
+    fresh = {}
+    for n in hou.root().allSubChildren(recurse_in_locked_nodes=False):
+        if n.sessionId() > before[1] and tuple(n.position()) == (0.0, 0.0) and n.parent().path() != "/":
+            fresh.setdefault(n.parent().path(), []).append(n)
+    done = 0
+    for path, nodes in fresh.items():
+        with contextlib.suppress(hou.Error):
+            parent = hou.node(path)
+            ids = {n.sessionId() for n in nodes}
+            others = [i for i in parent.allItems() if not (isinstance(i, hou.Node) and i.sessionId() in ids)
+                      and not isinstance(i, hou.SubnetIndirectInput)]
+            if len(nodes) == 1 and not others:
+                continue
+            if len(nodes) > 1:
+                parent.layoutChildren(items=nodes)
+            done += len(nodes)
+            if not others:
+                continue
+            boxes, old = [_box(n) for n in nodes], [_box(i) for i in others]
+            x0, y1 = min(b[0] for b in boxes), max(b[3] for b in boxes)
+            feeds = [(n, s) for n in nodes for s in n.inputs() if s is not None and s.sessionId() not in ids]
+            if feeds:
+                n, s = feeds[0]
+                dx = s.position()[0] - n.position()[0]
+                dy = min(s.position()[1] for _n, s in feeds) - 1.0 - y1
+            else:
+                dx, dy = max(b[2] for b in old) + 1.5 - x0, max(b[3] for b in old) - y1
+            for _try in range(200):  # (to the right until nothing lies in the way)
+                moved = [(b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy) for b in boxes]
+                if not any(_hit(m, o, 0.2) for m in moved for o in old):
+                    break
+                dx += 1.0
+            for n in nodes:
+                n.move((dx, dy))
+    return done
+
+
+def layout_problems(path):
+    """Overlapping nodes and wires that run upwards in a network, as text."""
+    nodes = _node(path).children()
+    boxes = [(n, n.position(), n.size()) for n in nodes]
+    over, up = [], []
+    for i, (a, p, s) in enumerate(boxes):
+        for b, q, t in boxes[i + 1:]:
+            if _hit((p[0], p[1], p[0] + s[0], p[1] + s[1]), (q[0], q[1], q[0] + t[0], q[1] + t[1])):
+                over.append(f"{a.name()} / {b.name()}")
+        up += [f"{src.name()} → {a.name()}" for src in a.inputs() if src is not None and src.parent() == a.parent()
+               and src.position()[1] <= p[1]]
+    show = lambda what, xs: [f"{what}: {len(xs)} (" + ", ".join(xs[:12]) + (" …" if len(xs) > 12 else "") + ")"] if xs else []
+    lines = show("overlapping nodes", over) + show("wires running upwards", up)
+    return f"{path}: {len(nodes)} nodes; " + ("; ".join(lines) or "no overlaps, all wires run downwards")
+
+
+def _qt_app():
+    """hython: drawing text needs an application. A full QApplication: with a plain QGuiApplication the OpenGL ROP
+    crashes Houdini."""
+    from PySide6.QtWidgets import QApplication
+    if QApplication.instance() is None:
+        _qt_app.app = QApplication(["hython"])
+
+
+def network_image(path, out):
+    """Draw a network to a PNG file - from positions, wires and colors, so it also works without the UI."""
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+    net = _node(path)
+    items = [i for i in net.allItems() if not isinstance(i, hou.SubnetIndirectInput)]
+    if not items:
+        raise ValueError(f"{path} is empty")
+    _qt_app()
+    boxes = [_box(i) for i in items]
+    x0, y0 = min(b[0] for b in boxes) - 0.5, min(b[1] for b in boxes) - 0.5
+    x1, y1 = max(b[2] for b in boxes) + 1.0, max(b[3] for b in boxes) + 0.5
+    k = min(60.0, (IMAGE_MAX * 1.5) / max(x1 - x0, y1 - y0))
+    img = QImage(max(320, int((x1 - x0) * k)), max(120, int((y1 - y0) * k)), QImage.Format_RGB888)
+    img.fill(QColor(58, 58, 58))
+    at = lambda x, y: QPointF((x - x0) * k, (y1 - y) * k)
+    color = lambda c: QColor.fromRgbF(*(min(1.0, max(0.0, v)) for v in c.rgb()))
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    font = QFont("Arial")
+    font.setPixelSize(max(8, int(0.26 * k)))
+    p.setFont(font)
+    for i in items:  # boxes and notes lie behind
+        if isinstance(i, (hou.NetworkBox, hou.StickyNote)):
+            pos, s = i.position(), i.size()
+            rect = QRectF(at(pos[0], pos[1] + s[1]), at(pos[0] + s[0], pos[1]))
+            c = color(i.color())
+            c.setAlpha(70 if isinstance(i, hou.NetworkBox) else 200)
+            p.fillRect(rect, c)
+            p.setPen(QColor(230, 230, 230) if isinstance(i, hou.NetworkBox) else QColor(20, 20, 20))
+            p.drawText(rect.adjusted(4, 2, -4, -2), Qt.TextWordWrap,
+                       i.comment() if isinstance(i, hou.NetworkBox) else i.text())
+    nodes = [i for i in items if isinstance(i, hou.Node)]
+    p.setPen(QPen(QColor(190, 190, 190), max(1.0, 0.03 * k)))
+    for n in nodes:
+        for c in n.inputConnections():
+            src = c.inputItem()
+            if src is None or src.parent() != net or isinstance(src, hou.SubnetIndirectInput):
+                continue
+            a, b = src.position() + hou.Vector2(src.size()[0] / 2, 0), n.position() + hou.Vector2(
+                n.size()[0] * (c.inputIndex() + 1) / (len(n.inputs()) + 1), n.size()[1])
+            way = QPainterPath(at(*a))
+            bend = max(0.3, abs(a[1] - b[1]) / 2)
+            way.cubicTo(at(a[0], a[1] - bend), at(b[0], b[1] + bend), at(*b))
+            p.drawPath(way)
+    for n in nodes:
+        pos, s = n.position(), n.size()
+        rect = QRectF(at(pos[0], pos[1] + s[1]), at(pos[0] + s[0], pos[1]))
+        bad = False
+        with contextlib.suppress(hou.Error):
+            bad = bool(n.errors())
+        p.setPen(QPen(QColor(255, 60, 60) if bad else QColor(20, 20, 20), 3 if bad else 1))
+        p.setBrush(color(n.color()))
+        p.drawRoundedRect(rect, 4, 4)
+        if "display" in _flags(n):
+            p.fillRect(QRectF(rect.right() - 0.12 * k, rect.top(), 0.12 * k, rect.height()), QColor(60, 140, 255))
+        p.setPen(QColor(255, 120, 120) if bad else QColor(235, 235, 235))
+        p.drawText(QPointF(rect.right() + 4, rect.center().y() + 0.09 * k), n.name())
+    p.end()
+    img.save(out)
+    return img
+
+
+def node_type(name, search=None, category="Sop"):
+    """Inputs, outputs and parameters of a node type (or of the type of a node, by its path) as text."""
+    if name.startswith("/"):
+        t = _node(name).type()
+    else:
+        cats = {k.lower(): v for k, v in hou.nodeTypeCategories().items()}
+        cat = cats.get(category.lower())
+        if cat is None:
+            raise ValueError(f"no category {category} – there are: " + ", ".join(sorted(hou.nodeTypeCategories())))
+        # (without a version: the one createNode takes)
+        t = (hou.preferredNodeType(f"{cat.name()}/{name}") if "::" not in name else None) or hou.nodeType(cat, name)
+        if t is None:
+            import difflib
+            types = {k: v.description() for k, v in cat.nodeTypes().items()}
+            low = name.lower().replace("_", "").replace(" ", "")
+            like = [k for k, d in types.items() if low in k.lower() or low in d.lower().replace(" ", "")]
+            like += [k for k in difflib.get_close_matches(name, types, 12, 0.6) if k not in like]
+            return f"no {cat.name()} node type {name}" + (" – similar: " + ", ".join(
+                f"{k} ({types[k]})" for k in like[:20]) if like else "")
+    lines = [f"{t.nameWithCategory()} – {t.description()}; inputs {t.minNumInputs()}–{t.maxNumInputs()}, "
+             f"outputs {t.maxNumOutputs()}"]
+
+    def walk(templates, folder):
+        for p in templates:
+            if isinstance(p, hou.FolderParmTemplate):
+                walk(p.parmTemplates(), f"{folder} / {p.label()}".strip(" /"))
+                continue
+            if p.type() in (hou.parmTemplateType.Label, hou.parmTemplateType.Separator, hou.parmTemplateType.FolderSet):
+                continue
+            if search and search.lower() not in p.name().lower() and search.lower() not in p.label().lower():
+                continue
+            size = p.numComponents()
+            text = f"{p.name()}{'[%d]' % size if size > 1 else ''} {p.type().name().lower()} “{p.label()}”"
+            with contextlib.suppress(AttributeError):
+                d = p.defaultValue()
+                text += f" = {_val(d[0] if isinstance(d, tuple) and len(d) == 1 else d)}"
+            with contextlib.suppress(AttributeError):
+                items = p.menuItems()
+                if items:
+                    text += " | " + ", ".join(f"{a} ({b})" if a != b else a for a, b in zip(items, p.menuLabels()))
+            lines.append(text + (f"   [{folder}]" if folder else ""))
+    walk(t.parmTemplateGroup().parmTemplates(), "")
+    return "\n".join(lines)
+
+
 # --- Tools (run in the main thread) ----------------------------------------------------------------------------
 
 class Tools:
     def __init__(self):
-        self.ns = {"hou": hou, "inspect": inspect, "geo": geo, "problems": problems}
+        self.ns = {"hou": hou, "inspect": inspect, "geo": geo, "problems": problems, "node_type": node_type,
+                   "layout_problems": layout_problems}
 
     def run_python(self, code):
         self.ns.pop("result", None)
+        before = _newest()
         buf = io.StringIO()
         err = None
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), hou.undos.group("MCP run_python"):
             try:
                 exec(compile(code, "<mcp>", "exec"), self.ns)
-            except Exception:
+            except Exception as exc:
                 err = traceback.format_exc(limit=6)
+                if "Invalid menu item" in err or "Invalid node type name" in err or \
+                        isinstance(exc, AttributeError) and "'NoneType'" in err:
+                    err += "Hint: node_type(name or node path) lists type names, parameter names and menu tokens."
+            with contextlib.suppress(Exception):
+                _place_new(before)
         parts = []
         if buf.getvalue().strip():
             parts.append("output:\n" + buf.getvalue().rstrip())
@@ -315,12 +538,28 @@ class Tools:
     def geo(self, path):
         return [{"type": "text", "text": _cut(geo(path), "geo")}], False
 
+    def network(self, path):
+        os.makedirs(OUT_DIR, exist_ok=True)
+        out = os.path.join(OUT_DIR, "network.png").replace("\\", "/")
+        network_image(path, out)
+        with open(out, "rb") as f:
+            data = base64.standard_b64encode(f.read()).decode("ascii")
+        return [{"type": "image", "mimeType": "image/png", "data": data},
+                {"type": "text", "text": layout_problems(path)}], False
+
+    def node_type(self, name, search=None, category="Sop"):
+        return [{"type": "text", "text": _cut(node_type(name, search, category), "node_type")}], False
+
+    def wait(self):
+        raise RuntimeError("nothing is running")  # (answered in Server.handle, not in the main thread)
+
     def problems(self, path="/"):
         return [{"type": "text", "text": _cut(problems(path), "problems")}], False
 
     def vex(self, path, code, input=None, run_over=None, display=None):
         node = hou.node(path)
         created = node is None
+        before = _newest()
         with hou.undos.group("MCP vex"):
             if created:
                 parent_path, name = path.rstrip("/").rsplit("/", 1)
@@ -328,7 +567,7 @@ class Tools:
                 node = parent.createNode("attribwrangle", name)
                 if input:
                     node.setInput(0, _node(input))
-                    node.moveToGoodPosition()
+                _place_new(before)
             if node.parm("snippet") is None:
                 raise ValueError(f"{path} has no VEX snippet (not a wrangle)")
             node.parm("snippet").set(code)
@@ -408,15 +647,18 @@ class Tools:
 
 # --- Main thread --------------------------------------------------------------------------------------------------
 
-_lock = threading.Lock()
+_jobs = queue.Queue()  # hython: what serve() runs in the main thread
+_late = []  # calls that went over the time limit: [(result box, finished)] - their answer is fetched with the tool wait
 
 
 def _in_main(fn):
-    """Run fn in the main thread (UI: hdefereval, with a time limit); in hython directly behind a lock."""
-    if not hou.isUIAvailable():
-        with _lock:
-            return fn()
-    import hdefereval
+    """Run fn in the main thread, with a time limit (UI: hdefereval; hython: the loop of serve()). Drawing from
+    another thread crashes Houdini."""
+    if hou.isUIAvailable():
+        import hdefereval
+        later = hdefereval.executeDeferred
+    else:
+        later = _jobs.put
     box, done = {}, threading.Event()
 
     def job():
@@ -427,13 +669,27 @@ def _in_main(fn):
         finally:
             done.set()
 
-    hdefereval.executeDeferred(job)
+    later(job)
+    return _answer(box, done)
+
+
+def _answer(box, done):
     if not done.wait(TIMEOUT):
+        if not any(d is done for _b, d in _late):
+            _late.append((box, done))
         raise TimeoutError(f"Houdini did not answer within {TIMEOUT:.0f} s (still cooking, or a dialog is open) – "
-                           "the call keeps running in Houdini")
+                           "the call keeps running in Houdini; do not repeat it, get its answer with the tool wait")
+    _late[:] = [x for x in _late if x[1] is not done]
     if "error" in box:
         raise RuntimeError(box["error"])
     return box["result"]
+
+
+def _wait_late():
+    """Answer of the oldest call that went over the time limit."""
+    if not _late:
+        return [{"type": "text", "text": "nothing is running and no answer is waiting"}], False
+    return _answer(*_late[0])
 
 
 # --- MCP over HTTP ------------------------------------------------------------------------------------------------
@@ -551,7 +807,7 @@ class Server:
                 if fn is None:
                     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"unknown tool {name}"}}
                 try:
-                    content, is_err = _in_main(lambda: fn(**args))
+                    content, is_err = _wait_late() if name == "wait" else _in_main(lambda: fn(**args))
                     result = {"content": content, "isError": is_err}
                 except Exception as exc:
                     result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
@@ -576,6 +832,15 @@ def start(port=PORT):
     except OSError as exc:
         print(f"[houdini_code] port {port} busy, not started ({exc})")
     return _server
+
+
+def serve(port=PORT):
+    """Without the UI (hython): start the server and work through the calls here in the main thread, until stop()."""
+    _qt_app()
+    start(port)
+    while _server is not None:
+        with contextlib.suppress(queue.Empty):
+            _jobs.get(timeout=0.1)()
 
 
 def stop():

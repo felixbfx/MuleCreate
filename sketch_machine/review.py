@@ -11,6 +11,9 @@ Per review a folder under <user folder>/Reviews/<scene>_<date_time>/:
   which is on during the review; a preview ring shows beforehand what will be hit), brettmarke (n, bild, brett = note id, x, y - the same click on an open
   board; on an image additionally datei = image stored in the scene, uv = spot in the image 0..1 from top left, unterschrift),
   marke_weg (n - Ctrl+Z while marking took it back; read_log omits both), ende.
+  A marke can also be a drawn stroke (dragging instead of clicking: strich = world points, strich_xy = view
+  fractions; obj/point = what most of it lies on; the picture shows the stroke) or a picture the artist painted on
+  (right click: skizze = true, the picture is the painted one).
   What the artist changes during it (compared every CHANGE_TICKS ticks): notiz_neu (id,
   titel), brett (id, growth bilder/texte/striche, new titel), notiz_weg (ids), linien (anzahl, neu = line ids,
   objekte), linien_weg (anzahl).
@@ -22,6 +25,7 @@ No video: Mule knows the camera at every point in time and re-renders each momen
 """
 import datetime
 import json
+import math
 import os
 import re
 import subprocess
@@ -32,7 +36,7 @@ import wave
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
 from . import paths
 from .i18n import tr
@@ -49,6 +53,33 @@ REST_SNAP = (2.0, 3.0)  # ... otherwise to a cursor rest up to this far before/a
 WORD_SNAP = 3.0  # ... or to a spoken "here" up to this far away (cursor still, camera still)
 POINT_WORDS = {"hier", "hierhin", "hierher", "dort", "dorthin", "here", "there"}
 AIM_MS = 50  # update the preview while marking (ring at the cursor) this often
+AIM_REST_S = 0.12  # … and look at what lies beneath it once the cursor rests this long
+DRAG_PX = 8  # marking: a press that moves further than this draws a stroke instead of setting a mark
+STROKE_PICKS = 8  # a drawn stroke looks this often at the depth beneath it (the rest in between follows; 24 cost the
+# harbor 1.5 s per stroke) – surfaces and meshes only, what it lies on is looked up once, in its middle
+STROKE_POINTS = 64  # … and is kept with at most this many points
+BUFFER_S = 4.0  # microphone buffer: sound kept while Mule is busy
+GAP_S = 0.25  # the sound is this far behind the clock: what is missing was lost – filled with silence
+SERIES_S = 4.0  # strokes drawn without a pause this long belong together: one picture with all of them afterwards
+COLLECTED = "sammel_{0}.jpg"  # picture of the view with every stroke still there (after a series, at the end)
+MARK_COLOR = (225, 0, 160)  # marks and the marker pen at first (magenta)
+# colors of the marker pen (dots in the Review tab): magenta first, then the colors of the note board
+MARK_COLORS = ((MARK_COLOR, "Magenta"), ((205, 56, 51), "Red"), ((51, 107, 204), "Blue"), ((61, 148, 77), "Green"),
+               ((235, 143, 41), "Orange"), ((250, 250, 250), "White"))
+MARK_WIDTH = 3.0  # width of the marker pen at first (pixels of the view), Ctrl+wheel / Ctrl+right drag as with the brush
+MARK_WIDTH_RANGE = (1.5, 24.0)
+
+
+def hex_color(rgb):
+    return "#%02x%02x%02x" % tuple(int(c) for c in rgb)
+
+
+def color_of(text, default=MARK_COLOR):
+    """"#rrggbb" -> (r, g, b), otherwise default."""
+    try:
+        return tuple(int(text[i:i + 2], 16) for i in (1, 3, 5)) if isinstance(text, str) and len(text) == 7 else default
+    except ValueError:
+        return default
 TRANSCRIPT = "transkript.json"
 AUDIO = "ton.wav"
 LOG = "protokoll.jsonl"
@@ -129,15 +160,23 @@ class AudioWriter(QObject):
         self._int32 = fmt.sampleFormat() == QAudioFormat.Int32
         self._uint8 = fmt.sampleFormat() == QAudioFormat.UInt8
         self.rate, self.channels = fmt.sampleRate(), max(fmt.channelCount(), 1)
-        self.wav = wave.open(path, "wb")
+        self.path = path
+        self._fh = open(path, "wb")
+        self.wav = wave.open(self._fh, "wb")
         self.wav.setnchannels(self.channels)
         self.wav.setsampwidth(2)
         self.wav.setframerate(self.rate)
         self.source = QAudioSource(device, fmt, self)
+        # the microphone keeps BUFFER_S of sound while Mule is busy (rendering a stroke's picture took the harbor
+        # ~0.5 s each: the old small buffer lost it, the sound ran 30 s behind the log – Felix 05.12.)
+        self.source.setBufferSize(int(fmt.bytesForDuration(int(BUFFER_S * 1e6))))
         self.io = self.source.start()
+        self._t0 = time.perf_counter()  # (the sound is kept in step with this clock: what got lost becomes silence)
+        self.padded = 0.0
         if self.io is None:
             self.error = tr("the microphone cannot be opened")
             self.wav.close()
+            self._fh.close()
             return
         self.io.readyRead.connect(self._read)
         self.device_name = device.description()
@@ -156,8 +195,16 @@ class AudioWriter(QObject):
         elif self._uint8:
             a = np.frombuffer(data, np.uint8).astype(np.int16)
             data = ((a - 128) << 8).astype("<i2").tobytes()
+        new = len(data) // (2 * self.channels)
+        # In step with the clock of the log: sound that never arrived (the system dropped it) comes back as silence
+        # before what arrives now – so a sentence stays at the second of the mark it belongs to
+        behind = int((time.perf_counter() - self._t0) * self.rate) - (self.frames + new)
+        if behind > self.rate * GAP_S:
+            self.wav.writeframes(bytes(2) * self.channels * behind)
+            self.frames += behind
+            self.padded += behind / self.rate
         self.wav.writeframes(data)
-        self.frames += len(data) // (2 * self.channels)
+        self.frames += new
 
     def stop(self):
         if not self.ok:
@@ -165,14 +212,99 @@ class AudioWriter(QObject):
         self._read()
         self.source.stop()
         self.wav.close()
+        self._fh.close()
         self.ok = False
 
+    def clip(self, start, end, target, now=None):
+        """The piece start..end (seconds) of the running recording as a WAV file of its own -> seconds in it. now: how long
+        the recording runs – if the microphone lost sound on the way, the places are counted back from here."""
+        if not self.ok:
+            return 0.0
+        self._read()
+        self._fh.flush()
+        width = 2 * self.channels
+        lost = now - self.frames / self.rate if now is not None else 0.0
+        if abs(lost) > 0.5:
+            start, end = start - lost, end - lost
+        a, b = (min(max(int(t * self.rate), 0), self.frames) for t in (start, end))
+        with open(self.path, "rb") as f:
+            f.seek(44 + a * width)  # (44: header of a plain WAV file, as the wave module writes it)
+            data = f.read((b - a) * width)
+        with wave.open(target, "wb") as w:
+            w.setnchannels(self.channels)
+            w.setsampwidth(2)
+            w.setframerate(self.rate)
+            w.writeframes(data)
+        return len(data) / width / self.rate
 
-def pick_at(vp, pos):
-    """What lies under a screen spot of the view: {"curve", "obj", "point"} (line before surface, like when attaching
-    a note) or None."""
+
+def stroke_on_picture(data, xy, n, color=MARK_COLOR, width=None, view_width=None):
+    """A picture (JPEG bytes) with a drawn stroke on it (xy: fractions of the picture) and its number -> JPEG bytes.
+    width: of the marker pen in pixels of a view view_width wide (the picture scales it along); None: the default."""
+    return strokes_on_picture(data, [(xy, n, color, width, view_width)])
+
+
+def strokes_on_picture(data, strokes):
+    """A picture (JPEG bytes) with several strokes on it: [(xy, n, color, width, view_width)] -> JPEG bytes."""
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QImage
+    img = QImage.fromData(data).convertToFormat(QImage.Format_RGB32)
+    if not img.isNull():
+        for st in strokes:
+            paint_stroke(img, *st)
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "JPG", 88)
+    return bytes(buf.data())
+
+
+def paint_stroke(img, xy, n, color=MARK_COLOR, width=None, view_width=None):
+    """Draw one stroke (xy: fractions of the picture; points outside it are cut where the line leaves) on a QImage."""
+    from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+    if len(xy) >= 2 and not img.isNull():
+        g = QPainter(img)
+        g.setRenderHint(QPainter.Antialiasing)
+        path = QPainterPath(QPointF(xy[0][0] * img.width(), xy[0][1] * img.height()))
+        for x, y in xy[1:]:
+            path.lineTo(QPointF(x * img.width(), y * img.height()))
+        unit = max(img.width(), img.height()) / 320
+        width = width * img.width() / view_width if width and view_width else unit
+        for c, w in ((QColor(255, 255, 255), width + 2 * max(unit * 0.7, width * 0.35)), (QColor(*color), width)):
+            g.setPen(QPen(c, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            g.drawPath(path)
+        if n:
+            font = QFont()
+            font.setPixelSize(int(unit * 6))
+            font.setBold(True)
+            g.setFont(font)
+            g.setPen(QColor(*color))
+            g.drawText(QPointF(xy[-1][0] * img.width() + width * 3, xy[-1][1] * img.height() - width * 2), str(n))
+        g.end()
+
+
+def warm_picking(vp):
+    """What lies under the cursor is found fast from the first mark on: the nets are prepared in the background."""
+    import threading
+    from .core import selection
     try:
-        ref, point, _ = vp._front_curve(pos, exact_over_surface=True)  # (("line", object id, line id), point, …)
+        si = vp._vis()
+    except Exception:
+        return
+    threading.Thread(target=lambda: _quietly(selection.warm, si), daemon=True).start()
+
+
+def _quietly(fn, *a):
+    try:
+        fn(*a)
+    except Exception:  # (the scene changed underneath: the pick does it itself then)
+        pass
+
+
+def pick_at(vp, pos, lines=True):
+    """What lies under a screen spot of the view: {"curve", "obj", "point"} (line before surface, like when attaching
+    a note) or None. lines False: surfaces and meshes only (cheaper: the depth beneath a stroke)."""
+    try:
+        ref, point, _ = vp._front_curve(pos, exact_over_surface=True) if lines else (None, None, None)
         if ref is not None:
             return {"curve": ref[2], "obj": ref[1], "point": _r3(point)}
         obj, hit, _ = vp._mesh_under(pos)  # (id of the surface or mesh, point, …)
@@ -214,6 +346,7 @@ class ReviewSession(QObject):
     unmarked = Signal(int)  # mark taken back (0: none left)
     aiming = Signal(str)  # while aiming: what would be hit ("" = nothing; None replacement "-": aim missed)
     marking_changed = Signal(bool)  # "Mark" tool on/off
+    style_changed = Signal()  # color or width of the marker pen
 
     def __init__(self, window):
         super().__init__(window)
@@ -221,6 +354,7 @@ class ReviewSession(QObject):
         self.active = False
         self.folder = None
         self.audio = None
+        self.listener = None  # live review (live.py): gets every entry of the log as it is written
         self._file = None
         self._t0 = 0.0
         self._timer = QTimer(self, interval=SAMPLE_MS)
@@ -232,6 +366,21 @@ class ReviewSession(QObject):
         self.marking = False  # "Mark" tool (on at start): left click sets marks
         self._aim = None  # while marking: {"pos"} (last checked cursor position) - otherwise None
         self._swallow = False  # do not pass the release click after a mark click to the tool
+        self._press = None  # left button down in a view while marking: {"vp", "k", "local", "points"} – click or stroke
+        self.sketch_board = None  # the window painting on a picture of the view (right click)
+        from . import prefs
+        self.mark_color = color_of(prefs.settings().value("mark_color", ""))  # the marker pen (Review tab)
+        try:
+            self.mark_width = float(prefs.settings().value("mark_width", MARK_WIDTH))
+        except (TypeError, ValueError):
+            self.mark_width = MARK_WIDTH
+        self._width_drag = None  # Ctrl + right drag in a view while marking: {"y", "x", "start"}
+        # a picture for every stroke (Review Round: with all strokes so far). The Live Review turns it off: there the
+        # message gets one picture with all its strokes when it is sent (Felix 05.12.: five strokes, five pictures)
+        self.stroke_pictures = True
+        self._series, self._collected = [], 0  # strokes since the last collected picture; pictures so far
+        self._series_timer = QTimer(self, singleShot=True, interval=int(SERIES_S * 1000))
+        self._series_timer.timeout.connect(lambda: self.collect("serie", least=2))
         self._aim_timer = QTimer(self, interval=AIM_MS)
         self._aim_timer.timeout.connect(self._aim_tick)
 
@@ -249,6 +398,7 @@ class ReviewSession(QObject):
         self.audio = AudioWriter(os.path.join(self.folder, AUDIO), self)
         self._t0 = time.perf_counter()  # the clock starts with the sound
         self._last, self._marks = {}, 0
+        self._series, self._collected = [], 0
         self._state, self._ticks = None, 0
         self.last_mark = None
         self.window.viewport.ws.review_pins = []
@@ -261,15 +411,21 @@ class ReviewSession(QObject):
         QApplication.instance().installEventFilter(self)
         self.changed.emit()
         self.set_marking(True)
+        warm_picking(self.window.viewport)
         return self.folder
 
     def stop(self, transcribe=True):
         if not self.active:
             return None
+        if self.sketch_board is not None:
+            self.sketch_board.cancel()
+        self._press = None
         self._timer.stop()
         self.set_marking(False)
         QApplication.instance().removeEventFilter(self)
         self._changes()  # what was added since the last comparison
+        self._series_timer.stop()
+        self.collect("ende")  # (strokes since the last collected picture: one more with all of them)
         dur = self.elapsed()
         self.write("ende")
         self.active = False
@@ -294,7 +450,10 @@ class ReviewSession(QObject):
     def write(self, typ, **data):
         if self._file is None:
             return
-        self._file.write(json.dumps({"t": round(self.elapsed(), 3), "typ": typ, **data}, ensure_ascii=False) + "\n")
+        entry = {"t": round(self.elapsed(), 3), "typ": typ, **data}
+        self._file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if self.listener is not None:
+            self.listener(entry)
 
     # --- Recording the log ---
     def _viewport(self):
@@ -370,6 +529,29 @@ class ReviewSession(QObject):
             self._last["notiz"] = note
             self.write("notiz", id=note)
 
+    # --- The marker pen: color and width (Review tab; Ctrl+wheel / Ctrl+right drag as with the brush) ---
+    def set_mark_color(self, rgb):
+        from . import prefs
+        self.mark_color = tuple(int(c) for c in rgb)
+        prefs.settings().setValue("mark_color", hex_color(self.mark_color))
+        self._aim_style()
+        self.style_changed.emit()
+        self._repaint()
+
+    def set_mark_width(self, px):
+        from . import prefs
+        lo, hi = MARK_WIDTH_RANGE
+        self.mark_width = round(min(max(float(px), lo), hi), 2)
+        prefs.settings().setValue("mark_width", self.mark_width)
+        self._aim_style()
+        self.style_changed.emit()
+        self._repaint()
+
+    def _aim_style(self):
+        aim = getattr(self.window.viewport.ws, "review_aim", None)
+        if aim is not None:
+            aim["color"], aim["width"] = self.mark_color, self.mark_width
+
     # --- Marking: own tool while the review runs ---
     def set_marking(self, on):
         """"Mark" tool on/off (on at start): every simple left click into a view or onto an open
@@ -410,26 +592,238 @@ class ReviewSession(QObject):
         if not self.marking:
             return False
         t = e.type()
+        if self.sketch_board is not None and isinstance(obj, QWidget) and \
+                (obj is self.sketch_board or self.sketch_board.isAncestorOf(obj)):
+            return False  # (the painting window has keys and clicks of its own)
         if t in (QEvent.ShortcutOverride, QEvent.KeyPress) and e.key() == Qt.Key_Z                 and (e.modifiers() & ~Qt.KeypadModifier) == Qt.ControlModifier:
+            typing = QApplication.focusWidget()
+            if isinstance(typing, QLineEdit) and typing.isUndoAvailable():
+                return False  # (words being typed: their own undo)
+            if self.sketch_board is not None and typing is not None and self.sketch_board.isAncestorOf(typing):
+                return False
             e.accept()  # Ctrl+Z is otherwise the scene undo
             if t == QEvent.KeyPress and not e.isAutoRepeat():
                 self.undo_mark()
             return True
+        if self._press is not None and t in (QEvent.MouseMove, QEvent.MouseButtonRelease):
+            self._press_moved(obj, e)
+            if t == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton:
+                self._press_ended()
+            return True
+        if self._width_drag is not None and t in (QEvent.MouseMove, QEvent.MouseButtonRelease):
+            if t == QEvent.MouseMove:
+                d = self.cursor() - self._width_drag["at"]
+                self.set_mark_width(self._width_drag["start"] * math.exp((d.x() - d.y()) * 0.01))
+            elif e.button() == Qt.RightButton:
+                self._width_drag = None
+            return True
+        if t == QEvent.Wheel and e.modifiers() & Qt.ControlModifier and not e.modifiers() & Qt.ShiftModifier:
+            where = self._target(obj)
+            if where is not None and where[0] == "ansicht":  # as with the brush: Ctrl+wheel = width of the marker pen
+                steps = (e.angleDelta().y() or e.angleDelta().x()) / 120
+                self.set_mark_width(self.mark_width * 1.15 ** steps)
+                return True
+        if t == QEvent.MouseButtonPress and e.button() == Qt.RightButton and e.modifiers() == Qt.ControlModifier:
+            where = self._target(obj)
+            if where is not None and where[0] == "ansicht":  # Ctrl + right drag: width, as with the brush
+                self._width_drag = {"at": self.cursor(), "start": self.mark_width}
+                return True
         if self._swallow and t in (QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.MouseMove):
             if t == QEvent.MouseButtonRelease:
                 self._swallow = False
             return True
-        if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton and e.modifiers() == Qt.NoModifier:
+        if t == QEvent.MouseButtonPress and e.button() in (Qt.LeftButton, Qt.RightButton) \
+                and e.modifiers() == Qt.NoModifier:
             where = self._target(obj)
             if where is None or (where[0] == "ansicht" and getattr(where[1], "_space", False)):
                 return False
-            self._swallow = True
+            if e.button() == Qt.RightButton:  # a picture of the view to paint on
+                if where[0] != "ansicht":
+                    return False
+                self._swallow = True
+                self.open_sketch(*where[1:])
+                return True
             if where[0] == "brett":
+                self._swallow = True
                 self.mark_board(*where[1:])
-            else:
-                self.mark(*where[1:])
+            else:  # a click sets a mark, dragging draws a stroke: decided when the mouse moves or comes up
+                vp, k, local = where[1:]
+                self._press = {"vp": vp, "k": k, "local": QPointF(local), "points": [QPointF(local)], "stroke": None}
             return True
         return False
+
+    # --- Strokes: dragging while marking ---
+    def _press_moved(self, obj, e):
+        p = self._press
+        vp = p["vp"]
+        if isinstance(obj, QWidget) and (obj is vp or vp.isAncestorOf(obj)):
+            at = QPointF(obj.mapTo(vp, e.position().toPoint())) if obj is not vp else QPointF(e.position())
+        else:
+            at = QPointF(vp.mapFromGlobal(self.cursor()))
+        if p["stroke"] is None:
+            if (at - p["local"]).manhattanLength() <= DRAG_PX:
+                return
+            p["stroke"] = {"n": None, "vp": vp, "screen": [p["local"]], "point": None, "at": time.monotonic(),
+                           "color": self.mark_color, "width": self.mark_width}
+            vp.ws.review_pins.append(p["stroke"])
+        last = p["stroke"]["screen"][-1]
+        if (at - last).manhattanLength() >= 3:
+            p["stroke"]["screen"].append(at)
+            vp.update()
+
+    def _press_ended(self):
+        p, self._press = self._press, None
+        if p["stroke"] is None:
+            self.mark(p["vp"], p["k"], p["local"])
+            return
+        pins = p["vp"].ws.review_pins
+        if p["stroke"] in pins:
+            pins.remove(p["stroke"])
+        if len(p["stroke"]["screen"]) >= 2:
+            self.mark_stroke(p["vp"], p["k"], p["stroke"]["screen"])
+        self._repaint()
+
+    def stroke_in_world(self, vp, screen):
+        """Points of a stroke drawn on the view -> (world points (N, 3), what it lies on: pick_at of the spot most of
+        it covers or None). Where it runs beside everything, it keeps the depth of its neighbors on it."""
+        n = len(screen)
+        picks = sorted(set(np.linspace(0, n - 1, min(STROKE_PICKS, n)).astype(int)))
+        proj = vp._cam_projection()
+        rays = [proj.ray(q.x(), q.y()) for q in screen]
+        depth, hits = {}, []
+        mid = picks[len(picks) // 2]
+        for k in picks:
+            hit = pick_at(vp, screen[k], lines=k == mid)  # (only the middle one also looks for lines)
+            if hit is not None and hit.get("point") is not None:
+                u, r = rays[k]
+                depth[k] = float(np.dot(np.asarray(hit["point"], float) - u, r) / max(np.dot(r, r), 1e-12))
+                hits.append(hit)
+        if depth:
+            known = sorted(depth)
+            t = np.interp(np.arange(n), known, [depth[k] for k in known])
+        else:
+            t = np.full(n, float(vp.cam.dist))
+        pts = np.array([u + r * d for (u, r), d in zip(rays, t)], float)
+        if not hits:
+            return pts, None
+        objs = [h.get("obj") for h in hits]
+        main = max(set(objs), key=objs.count)
+        mine = [h for h in hits if h.get("obj") == main]
+        return pts, mine[len(mine) // 2]
+
+    def mark_stroke(self, vp, k, screen):
+        """A stroke drawn while marking: a mark of its own – picture with the stroke, its points in the world."""
+        if not self.active:
+            return None
+        from .note_board import snapshot
+        self._marks += 1
+        n = self._marks
+        pts, hit = self.stroke_in_world(vp, screen)
+        w, h = max(vp.width(), 1), max(vp.height(), 1)
+        keep = sorted(set(np.linspace(0, len(screen) - 1, min(STROKE_POINTS, len(screen))).astype(int)))
+        name = f"marke_{n}.jpg" if self.stroke_pictures else None
+        if name:
+            try:  # (with every stroke still there: they tell the improvement together)
+                data, _ = snapshot(vp)
+                with open(os.path.join(self.folder, name), "wb") as f:
+                    f.write(self.strokes_on(vp, data, [([(q.x() / w, q.y() / h) for q in screen], n, self.mark_color,
+                                                         self.mark_width, w)]))
+            except Exception:
+                name = None
+        mid = screen[len(screen) // 2]
+        extra = {"x": round(mid.x() / w, 4), "y": round(mid.y() / h, 4), **(hit or {})}
+        self.write("marke", n=n, vp=k, bild=name, strich=[_r3(pts[i]) for i in keep],
+                   strich_xy=[[round(screen[i].x() / w, 4), round(screen[i].y() / h, 4)] for i in keep],
+                   farbe=hex_color(self.mark_color), breite=self.mark_width, **extra)
+        self.last_mark = {"n": n, "hit": hit is not None, "name": read.name(vp.scene.core, (hit or {}).get("obj"))}
+        vp.ws.review_pins.append({"n": n, "point": None, "stroke": pts, "at": time.monotonic(), "vp": vp,
+                                  "screen": None, "color": self.mark_color, "width": self.mark_width})
+        if self.stroke_pictures:
+            self._series.append(n)
+            self._series_timer.start()  # (a pause after a series: one picture with all of them)
+        self.marked.emit(n, self.last_mark["hit"], self.last_mark["name"])
+        return n
+
+    def strokes_on(self, vp, data, extra=()):
+        """A picture of the view vp (JPEG bytes) with every stroke still drawn in it, plus extra (strokes not yet pins:
+        (xy, n, color, width, view_width))."""
+        w, h = max(vp.width(), 1), max(vp.height(), 1)
+        strokes = []
+        for q in vp.ws.review_pins:
+            if q.get("stroke") is not None:
+                xy, ok = vp.project(np.asarray(q["stroke"], float))
+                strokes.append(([(a[0] / w, a[1] / h) for a, good in zip(xy, ok) if good], q["n"],
+                                q.get("color", MARK_COLOR), q.get("width"), w))
+        strokes += list(extra)
+        return strokes_on_picture(data, strokes) if strokes else data
+
+    def collect(self, reason, least=1):
+        """A picture of the view with every stroke still there (after a series of strokes, at the end of the review) –
+        so the strokes that belong together are seen together. Log entry sammelbild."""
+        series, self._series = self._series, []
+        if not self.active or not self.stroke_pictures or len(series) < least:
+            self._series = series if len(series) < least else []
+            return None
+        from .note_board import snapshot
+        pins = [q for q in self.window.viewport.ws.review_pins if q.get("stroke") is not None]
+        if not pins:
+            return None
+        vps = list(getattr(self.window.viewport.ws, "viewports", None) or [self.window.viewport])
+        vp = pins[-1].get("vp") if pins[-1].get("vp") in vps else self.window.viewport  # (where the last was drawn)
+        k = vps.index(vp) if vp in vps else 0
+        self._collected += 1
+        name = COLLECTED.format(self._collected)
+        try:
+            data, _ = snapshot(vp)
+            with open(os.path.join(self.folder, name), "wb") as f:
+                f.write(self.strokes_on(vp, data))
+        except Exception:
+            return None
+        self.write("sammelbild", bild=name, grund=reason, vp=k if k is not None else 0,
+                   striche=[q["n"] for q in pins], neu=series,
+                   farben={str(q["n"]): hex_color(q.get("color", MARK_COLOR)) for q in pins})
+        return name
+
+    # --- Painting on a picture of the view: right click while marking ---
+    def open_sketch(self, vp=None, k=None, local=None):
+        """A picture of the view (with the strokes drawn so far) in a window that paints like the note board; Enter
+        adds it as a mark, Esc throws it away."""
+        if not self.active:
+            return None
+        from .note_board import SketchBoard, snapshot
+        if vp is None:
+            vp, k, local = self._viewport()
+        if self.sketch_board is not None:
+            self.sketch_board.cancel()
+        data = self.strokes_on(vp, snapshot(vp)[0])
+        w, h = max(vp.width(), 1), max(vp.height(), 1)
+        hit = pick_at(vp, QPointF(local)) if local is not None else None
+        where = {"x": round(local.x() / w, 4), "y": round(local.y() / h, 4)} if local is not None else {}
+
+        def done(painted):
+            self.sketch_board = None
+            if painted is not None:
+                self.mark_sketch(vp, k, painted, {**where, **(hit or {})})
+        self.sketch_board = SketchBoard(self.window.views, vp, data, done,
+                                        read.name(vp.scene.core, (hit or {}).get("obj")) if hit else None,
+                                        color=tuple(c / 255 for c in self.mark_color))
+        return self.sketch_board
+
+    def mark_sketch(self, vp, k, data, extra):
+        if not self.active:
+            return None
+        self._marks += 1
+        n = self._marks
+        name = f"marke_{n}.jpg"
+        with open(os.path.join(self.folder, name), "wb") as f:
+            f.write(data)
+        self.write("marke", n=n, vp=k, bild=name, skizze=True, **extra)
+        self.last_mark = {"n": n, "hit": extra.get("point") is not None, "name": read.name(vp.scene.core, extra.get("obj"))}
+        vp.ws.review_pins.append({"n": n, "point": extra.get("point"), "at": time.monotonic(), "vp": vp, "screen": None,
+                                  "sketch": True})
+        self._repaint()
+        self.marked.emit(n, self.last_mark["hit"], self.last_mark["name"])
+        return n
 
     def _aim_clear(self):
         if self._aim is None:
@@ -463,12 +857,23 @@ class ReviewSession(QObject):
                 self._repaint()
             return
         key = (id(vp), local.x(), local.y(), json.dumps(camera_entry(vp)))
-        if key == self._aim["pos"]:
+        now = time.monotonic()
+        if key != self._aim["pos"]:  # moving: the ring follows at once, what lies beneath is looked up when it rests
+            self._aim["pos"], self._aim["since"], self._aim["looked"] = key, now, False
+            old = getattr(ws, "review_aim", None) or {}
+            ws.review_aim = {"vp": vp, "screen": QPointF(local), "hit": old.get("hit", False),
+                             "name": old.get("name", ""), "color": self.mark_color, "width": self.mark_width}
+            self._repaint()
             return
-        self._aim["pos"] = key
+        # (picking a big scene takes ~50 ms – 20 times a second while moving dropped the frame rate, Felix 05.12.;
+        # not at all while a stroke is being drawn)
+        if self._aim.get("looked") or self._press is not None or now - self._aim.get("since", now) < AIM_REST_S:
+            return
+        self._aim["looked"] = True
         hit = pick_at(vp, QPointF(local))
         name = (read.name(vp.scene.core, hit.get("obj")) or "?") if hit else ""
-        ws.review_aim = {"vp": vp, "screen": QPointF(local), "hit": hit is not None, "name": name}
+        ws.review_aim = {"vp": vp, "screen": QPointF(local), "hit": hit is not None, "name": name,
+                         "color": self.mark_color, "width": self.mark_width}
         self.aiming.emit(name)
         self._repaint()
 
@@ -544,7 +949,7 @@ class ReviewSession(QObject):
         try:
             data, _ = snapshot(vp)
             with open(os.path.join(self.folder, name), "wb") as f:
-                f.write(data)
+                f.write(self.strokes_on(vp, data))  # (the strokes drawn so far are part of what is shown)
         except Exception:
             name = None
         extra = {}
@@ -762,7 +1167,23 @@ def transcribe_now(folder, timeout=1800):
 
 
 # --- Reading ------------------------------------------------------------------------------------------------------
-def read_log(folder):
+def strokes_at(raw, t):
+    """The strokes still drawn at second t of a review (raw: read_log(folder, raw=True)): drawn before t and not taken
+    back by then (marke_weg) – the strokes the artist saw at that moment. -> marke entries with strich."""
+    gone = {e.get("n"): e["t"] for e in raw if e["typ"] == "marke_weg"}
+    return [e for e in raw if e["typ"] == "marke" and e.get("strich") and e["t"] <= t + 0.05
+            and not (e["n"] in gone and gone[e["n"]] <= t)]
+
+
+def taken_back(raw):
+    """Marks taken back with Ctrl+Z: [(n, drawn at, taken back at, color or None)]."""
+    drawn = {e.get("n"): e for e in raw if e["typ"] == "marke"}
+    return [(e["n"], drawn[e["n"]]["t"], e["t"], drawn[e["n"]].get("farbe")) for e in raw
+            if e["typ"] == "marke_weg" and e.get("n") in drawn]
+
+
+def read_log(folder, raw=False):
+    """The log of a review. Marks taken back (Ctrl+Z) are left out with their marke_weg – raw: everything, as written."""
     out = []
     with open(os.path.join(folder, LOG), encoding="utf-8") as f:
         for line in f:
@@ -772,6 +1193,8 @@ def read_log(folder):
                     out.append(json.loads(line))
                 except ValueError:
                     pass  # aborted last line (crash during recording)
+    if raw:
+        return out
     gone = {e.get("n") for e in out if e["typ"] == "marke_weg"}  # Ctrl+Z: marks that were taken back do not exist
     return [e for e in out if e["typ"] != "marke_weg" and not (e["typ"] in ("marke", "brettmarke") and e.get("n") in gone)]
 

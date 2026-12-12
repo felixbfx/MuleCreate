@@ -144,10 +144,13 @@ class PickingMixin:
         return [p for p in planes if not p.hidden]
 
     def _visible_meshes(self):
-        """The imported meshes that are shown [object of kind "mesh"]."""
+        """The imported meshes that are shown [object of kind "mesh"] - of an import with proxies the form the view
+        shows (render or proxy, read.purpose_hidden); pictures without controls (for the agents) always the render form."""
         core = self.scene.core
+        clean = getattr(self, "_clean_frame", False)
         return [o for o in core.objects.values()
-                if o.kind == "mesh" and not read.mesh_missing(o) and not read.is_hidden(core, o)]
+                if o.kind == "mesh" and not read.mesh_missing(o) and not read.is_hidden(core, o)
+                and not (read.purpose_hidden(core, o) if not clean else o.settings.get("purpose") == "proxy")]
 
     def _plane_under(self, pos):
         """(plane (read.Plane), point, distance) of the nearest visible plane within its limits."""
@@ -155,6 +158,21 @@ class PickingMixin:
         if tr is None:
             return None, None, None
         return read.drawing_plane(self.scene.core.objects[tr.object]), tr.point, tr.depth
+
+    def _plane_border_under(self, pos):
+        """id of the own drawing plane whose border lies under the cursor (PICK_PX), not clearly behind a surface -
+        otherwise None. (Editing points and edges the inside of a plane is empty space, as is a base plane.)"""
+        frames = []
+        for plane in self._visible_planes():
+            if not plane.preset:
+                c = plane.corners()
+                frames.append((plane.id, np.vstack([np.linspace(a, b, 33) for a, b in zip(c, np.roll(c, -1, axis=0))])))
+        points = dict(frames)
+        for _d, id, i, t in self._near_segments(pos, frames, PICK_PX):
+            at = self._segment_point(pos, points[id][i], points[id][i + 1], t)
+            if self.xray or not selection.occluded(self._vis(), self._cam_projection(), at):
+                return id
+        return None
 
     def _physical(self, pos):
         dpr = self.devicePixelRatioF()

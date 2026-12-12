@@ -170,3 +170,12 @@ def test_frame_includes_the_copies_of_generators(h: H):
     assert data["focus"]["bounds"]["min"][0] < -1.9, "also the focus"
     lo, hi = h.v._extent(h.sc.core.objects[oid])
     assert lo[0] < -1.9 and hi[0] > 1.9, "aim camera takes the copy along"
+
+
+def test_degenerate_triangles_do_not_catch_anchors(h: H):
+    """A mesh with triangles without area (common in imported props) must not lie at distance 0 from every point:
+    in the harbour such a mesh came first and took every note anchor within reach."""
+    v = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
+    assert abs(brief._tri_dist(np.array([500.0, 300.0, 0.0]), v, np.array([[0, 1, 2]])) - np.hypot(498, 300)) < 1e-6, \
+        "a flat triangle counts by its edges"
+    assert abs(brief._tri_dist(np.array([0.2, 0.2, 5.0]), v, np.array([[3, 4, 5]])) - 5.0) < 1e-9, "normal triangle"

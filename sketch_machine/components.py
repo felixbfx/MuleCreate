@@ -332,14 +332,16 @@ def widths_between(points, lines_a, lines_b, fallback):
                                 (len(pts) - 1, width_near(lines_b, pts[-1], fallback))], fallback)
 
 
-def smooth_points(seg, amount):
-    """Smooth edge (J): amount 0 = unchanged … 1 = straight line between the two ends. In between the deviation
-    from this straight line is smoothly filtered (Gaussian by arc length, odd-mirrored at the ends – the ends stay) and
-    at the same time reduced: first small wobbles disappear, then the large arcs. Closed pieces (start = end)
-    are filtered all around and only gently smoothed."""
+def smooth_points(seg, radius):
+    """Smooth edge (J): Gaussian filter by arc length with the ABSOLUTE radius (sigma) radius, in the units of seg
+    (the caller passes world points – the same radius smooths the same in the world, whatever the object, its
+    size or its edge length). Open pieces: the deviation from the straight line between the two ends is filtered,
+    odd-mirrored at both ends (the ends stay) – first small wobbles disappear, then the large arcs; from a radius of
+    the piece's length on it is the straight line (the remainder would be below 1 %). Closed pieces (start = end)
+    are filtered all around, at most with an eighth of their length (they do not shrink to a point)."""
     seg = np.asarray(seg, float)
     n = len(seg)
-    if n < 3 or amount <= 0:
+    if n < 3 or radius <= 0:
         return seg.copy()
     arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(seg, axis=0), axis=1))])
     length = arc[-1]
@@ -347,24 +349,28 @@ def smooth_points(seg, amount):
         return seg.copy()
     ds = np.gradient(arc)  # weight per point: distance to the neighbors (unevenly distributed points)
     if np.linalg.norm(seg[0] - seg[-1]) < 1e-9 * max(length, 1.0):
-        sigma = max(amount * 0.12 * length, 1e-12)
+        sigma = min(float(radius), 0.12 * length)
         dx = np.abs(arc[:, None] - arc[None, :])
         dx = np.minimum(dx, length - dx)
         w = np.exp(-0.5 * (dx / sigma) ** 2) * ds[None, :]
         out = (w @ seg) / w.sum(axis=1, keepdims=True)
         out[-1] = out[0]
         return out
-    if amount >= 1:
-        return seg[0] + (arc / length)[:, None] * (seg[-1] - seg[0])
     chord = seg[0] + (arc / length)[:, None] * (seg[-1] - seg[0])
+    if radius >= length:
+        return chord
     dev = seg - chord
-    sigma = max(amount ** 1.5 * 0.3 * length, 1e-12)
-    k = lambda d: np.exp(-0.5 * (d / sigma) ** 2)
+    sigma = float(radius)
     x, y = arc[:, None], arc[None, :]
-    direct, left, right = k(x - y), k(x + y), k(x - (2 * length - y))  # mirrored at the ends
-    num = (direct - left - right) * ds[None, :]
-    den = ((direct + left + right) * ds[None, :]).sum(axis=1, keepdims=True)
-    out = chord + (num @ dev) / den * (1 - amount ** 3)
+    num = np.zeros((n, n))
+    den = np.zeros((n, n))
+    reach = int(np.ceil(4 * sigma / (2 * length))) + 1  # images of the odd 2L-periodic continuation within 4 sigma
+    for k in range(-reach, reach + 1):
+        direct = np.exp(-0.5 * ((x - y - 2 * k * length) / sigma) ** 2)
+        mirror = np.exp(-0.5 * ((x + y - 2 * k * length) / sigma) ** 2)
+        num += direct - mirror
+        den += direct + mirror
+    out = chord + ((num * ds[None, :]) @ dev) / (den * ds[None, :]).sum(axis=1, keepdims=True)
     out[0], out[-1] = seg[0], seg[-1]
     return out
 
