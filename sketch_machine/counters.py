@@ -40,6 +40,7 @@ NAMES = {
     "suche_besitzer": "owner of a line found by searching all objects (owner_of)",
     "linien_index": "lines over which the id → line directory was rebuilt",
     "verdeckung_neu": "coverage (occlusion) maps that were drawn anew",
+    "strahl_instanzen": "instance boxes of scatters a view ray was tested against (only the groups it passes)",
 }
 
 

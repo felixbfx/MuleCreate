@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.99.353 (2026-12-12)
+
+**Orbit and zoom start at once in heavy scenes.** Orbit and zoom turn around the point under the cursor; finding it
+tested every instance of every point instancer (millions in a scattered landscape: about 0.4 s at every start, pan
+was smooth). The instances are now grouped in space when they are loaded, a ray tests the groups first and only the
+instances of the groups it passes - the same point as before, in a few milliseconds.
+
 ## v0.99.352 (2026-12-12)
 
 **Render-only parts vanish from the proxy view.** As in USD, only parts without a purpose (purpose "default") show

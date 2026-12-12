@@ -28,7 +28,7 @@ import time
 import numpy as np
 
 from . import model
-from .. import geometry
+from .. import counters, geometry
 from .tool import node as node_from
 
 EQUAL_PX = 1.5  # lines that lie this close together in the image count as on top of each other: the front one wins
@@ -334,19 +334,28 @@ class Triangles:
 
 
 class ScatterRays:
-    """The copies of a scatter (geometry.Scatter) prepared for a ray: first the box of every instance (all at once),
-    then front to back the ray taken into the instance (inverse placement – the parameter on the ray stays the same)
-    and cut with the triangles of its prototype, prepared once per prototype. Exact: what is hit is a triangle that is
-    drawn, never empty space in a box."""
-    __slots__ = ("sc", "inv", "shift", "protos", "box")
+    """The copies of a scatter (geometry.Scatter) prepared for a ray: first the boxes of the instances, then front to
+    back the ray taken into the instance (inverse placement – the parameter on the ray stays the same) and cut with
+    the triangles of its prototype, prepared once per prototype. Exact: what is hit is a triangle that is drawn, never
+    empty space in a box. Not every instance box is tested: first the group boxes of the scatter (geometry.ray_groups),
+    then only the instances of the groups the ray passes."""
+    __slots__ = ("sc", "protos", "box")
 
     def __init__(self, sc):
         self.sc = sc
-        m = sc.matrices.astype(np.float64)
-        self.inv = np.linalg.inv(m[:, :, :3]) if len(m) else np.zeros((0, 3, 3))
-        self.shift = m[:, :, 3]
         self.protos = {}
         self.box = sc.bbox if sc.instance_count else None
+
+    def _from_front(self, u, r):
+        """[(s at entry, number of the instance)] of the instance boxes the ray hits, the frontmost first."""
+        order, glo, ghi = self.sc.groups
+        ch = np.flatnonzero(_box_hit(glo, ghi, u, r))
+        if not len(ch):
+            return []
+        i = (ch[:, None] * geometry.RAY_GROUP + np.arange(geometry.RAY_GROUP)[None, :]).ravel()
+        idx = np.sort(order[i[i < len(order)]])  # (file order: of two boxes at the same depth the first wins, as before)
+        counters.C["strahl_instanzen"] += len(idx)
+        return [(a, int(idx[j])) for a, j in _from_front(self.sc.lo[idx], self.sc.hi[idx], u, r)]
 
     def _proto(self, k):
         t = self.protos.get(k)
@@ -359,11 +368,15 @@ class ScatterRays:
         """The frontmost intersection of the ray u + s·r (s > 0) with an instance -> (s, number of the instance) or
         None. half: half-spaces (n, c) in object space, as Triangles.cut."""
         best = None
-        for a, i in _from_front(self.sc.lo, self.sc.hi, u, r):
+        for a, i in self._from_front(u, r):
             if best is not None and a > best[0]:
                 break
-            inv, b = self.inv[i], self.shift[i]
             m = self.sc.matrices[i].astype(np.float64)
+            try:
+                inv = np.linalg.inv(m[:, :3])
+            except np.linalg.LinAlgError:
+                continue  # flattened instance: no area to hit
+            b = m[:, 3]
             local_half = tuple((m[:, :3].T @ n, float(n @ b) + c) for n, c in half)
             hit = self._proto(int(self.sc.proto[i])).cut(inv @ (u - b), inv @ r, local_half)
             if hit is not None and (best is None or hit[0] < best[0]):

@@ -72,6 +72,41 @@ SCATTER_ARRAYS = ("vertices", "faces", "colors", "edges", "proto_vertices", "pro
                   "matrices", "proto")
 
 
+RAY_GROUP = 256  # instances per group box (ray_groups)
+
+
+def _spread10(x):
+    """The lower 10 bits of x (uint32) spread to every third bit (Morton order)."""
+    u = np.uint32
+    x = x & u(0x3FF)
+    x = (x | (x << u(16))) & u(0x30000FF)
+    x = (x | (x << u(8))) & u(0x300F00F)
+    x = (x | (x << u(4))) & u(0x30C30C3)
+    return (x | (x << u(2))) & u(0x9249249)
+
+
+def ray_groups(lo, hi):
+    """The instance boxes lo/hi (N, 3) grouped for a view ray: (order (N,) - the instances along a space-filling curve
+    (Morton, cubic cells: a flat field stays 2D) -, box per RAY_GROUP consecutive ones in that order (G, 3), (G, 3)).
+    A ray tests the group boxes and only the instances of the groups it passes (core/selection.ScatterRays).
+    Farm 12.12.: millions of instances, every ray against all boxes cost ~0.4 s at every orbit/zoom start (turns
+    around the point under the cursor); building this costs about as much once - here, at loading, not at the
+    first ray. Instances whose box is not finite (NaN in the file) are in no group: no ray can hit them anyway, and
+    they must not spoil the box of their group."""
+    ok = np.flatnonzero(np.isfinite(lo).all(axis=1) & np.isfinite(hi).all(axis=1))
+    n = len(ok)
+    if not n:
+        return np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3))
+    lo, hi = lo[ok], hi[ok]
+    base = lo.min(axis=0)
+    scale = 1023.0 / max(float((hi.max(axis=0) - base).max()), 1e-30)
+    cell = np.clip(((lo + hi) * 0.5 - base) * scale, 0, 1023).astype(np.uint32)
+    key = _spread10(cell[:, 0]) | (_spread10(cell[:, 1]) << np.uint32(1)) | (_spread10(cell[:, 2]) << np.uint32(2))
+    order = np.argsort(key)  # (order within a cell does not matter)
+    start = np.arange(0, n, RAY_GROUP)
+    return ok[order], np.minimum.reduceat(lo[order], start, axis=0), np.maximum.reduceat(hi[order], start, axis=0)
+
+
 class Scatter:
     """Copies that are only shown: the prototypes of point instancers once, and per instance where it stands (3x4:
     object point = A·p + b) and which prototype it is. Immutable, rides on its Geometry (undo, copies and the clipboard
@@ -119,6 +154,7 @@ class Scatter:
         else:
             self.lo = self.hi = np.zeros((0, 3))
             self.bbox = (np.zeros(3), np.zeros(3))
+        self.groups = ray_groups(self.lo, self.hi)  # with the boxes, never at the first ray (= orbit start)
         self.rays = None  # (core/selection.ScatterRays, made at the first view ray)
 
     @property

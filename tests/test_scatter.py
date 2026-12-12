@@ -140,3 +140,70 @@ def test_scatter_rays_are_exact_and_fast(h: H):
     assert np.allclose(sc.matrices[k, :, 3], (20, 0, 30)), sc.matrices[k]
     assert rays.cut(np.array([21.0, 10.0, 31.0]), np.array([0.0, -1.0, 0.0])) is None  # between the blades
     assert took < 0.25, took
+
+
+def test_scatter_ray_tests_only_the_instances_it_passes(h: H):
+    """Orbit and zoom start turn around the point under the cursor - a view ray against the scatters. Farm 12.12.
+    (millions of instances): every ray tested ALL instance boxes, ~0.4 s at every orbit/zoom start (pan has no ray, it
+    ran smoothly). Now the ray tests group boxes first and only the instances of the groups it passes - and still finds
+    exactly what testing all boxes finds (also at a slant, through many blades)."""
+    import time
+    from sketch_machine import counters
+    n = 500
+    v = np.array(PYRAMID[0], np.float32)
+    faces = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4], [3, 2, 1], [3, 1, 0]])
+    rng = np.random.default_rng(3)
+    m = np.zeros((n * n, 3, 4), np.float32)
+    m[:, 0, 0] = m[:, 1, 1] = m[:, 2, 2] = 1
+    m[:, 0, 3], m[:, 2, 3] = rng.uniform(0, 2 * n, n * n), rng.uniform(0, 2 * n, n * n)  # unordered, like a real scatter
+    sc = geometry.Scatter(v, faces, np.ones_like(v), np.zeros((0, 2)), [[0, 5]], [[0, 6]], [[0, 0]], [0], m, np.zeros(n * n))
+    rays = selection.scatter_rays(sc)
+
+    def brute(u, r):  # every instance box, front to back - what the ray must find
+        best = None
+        for a, i in selection._from_front(sc.lo, sc.hi, u, r):
+            if best is not None and a > best[0]:
+                break
+            mm = sc.matrices[i].astype(np.float64)
+            inv = np.linalg.inv(mm[:, :3])
+            hit = rays._proto(0).cut(inv @ (u - mm[:, 3]), inv @ r)
+            if hit is not None and (best is None or hit[0] < best[0]):
+                best = (hit[0], i)
+        return best
+
+    down = (np.array([m[777, 0, 3], 10.0, m[777, 2, 3]]), np.array([0.0, -1.0, 0.0]))
+    slant = (np.array([-50.0, 30.0, 400.0]), np.array([1.0, -0.06, 0.3]) / np.linalg.norm([1.0, -0.06, 0.3]))
+    graze = (np.array([-50.0, 0.5, 10.0]), np.array([1.0, 0.0, 0.9]) / np.linalg.norm([1.0, 0.0, 0.9]))
+    tested, took = [], []
+    for u, r in (down, slant, graze):
+        with counters.measure() as got:
+            t = time.perf_counter()
+            hit = rays.cut(u, r)
+            took.append(round((time.perf_counter() - t) * 1000, 2))
+        tested.append(got["strahl_instanzen"])
+        want = brute(u, r)
+        assert (hit is None) == (want is None) and (hit is None or (abs(hit[0] - want[0]) < 1e-9 and hit[1] == want[1])), (
+            hit, want)
+    # (a ray grazing along the flat field passes a long strip of it: more groups, still a small part)
+    assert all(0 < k < n * n / lim for k, lim in zip(tested, (100, 100, 5))), (
+        f"instance boxes tested per ray {tested} of {n * n} (ms {took}) - a ray must not test every instance")
+
+def test_scatter_ray_groups_skip_broken_and_keep_file_order(h: H):
+    """Review 12.12.: an instance with NaN in its matrix must not spoil the group box of its neighbours (they stayed
+    unpickable), and of two instances at the same place the ray finds the first in the file - as before the groups."""
+    v = np.array(PYRAMID[0], np.float32)
+    faces = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4], [3, 2, 1], [3, 1, 0]])
+    n = 600
+    m = np.zeros((n, 3, 4), np.float32)
+    m[:, 0, 0] = m[:, 1, 1] = m[:, 2, 2] = 1
+    m[:, 0, 3] = np.arange(n) * 3.0
+    m[5] = np.nan  # broken instance
+    m[400, :, 3] = m[401, :, 3] = (900.0, 0.0, 50.0)  # (two at the same place, off the row: 400 comes first)
+    sc = geometry.Scatter(v, faces, np.ones_like(v), np.zeros((0, 2)), [[0, 5]], [[0, 6]], [[0, 0]], [0], m, np.zeros(n))
+    rays = selection.scatter_rays(sc)
+    for k in (3, 4, 6, 7):  # the neighbours of the broken one
+        u = np.array([m[k, 0, 3], 10.0, 0.0])
+        hit = rays.cut(u, np.array([0.0, -1.0, 0.0]))
+        assert hit is not None and hit[1] == k, (k, hit)
+    hit = rays.cut(np.array([900.0, 10.0, 50.0]), np.array([0.0, -1.0, 0.0]))
+    assert hit is not None and hit[1] == 400, hit
